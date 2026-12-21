@@ -99,9 +99,22 @@ def pack_recovery(
 
         _run([str(magiskboot), "unpack", "-h", str(stock_copy)], cwd=work)
 
+        # Support both classic recovery.img (ramdisk.cpio) and GKI A/B vendor_boot v4
+        # (ramdisk.cpio or vendor_ramdisk/recovery.cpio)
         ramdisk = work / "ramdisk.cpio"
         if not ramdisk.is_file():
-            raise RuntimeError("magiskboot unpack did not produce ramdisk.cpio")
+            v4_rec = work / "vendor_ramdisk" / "recovery.cpio"
+            if v4_rec.is_file():
+                ramdisk = v4_rec
+                print("[meridian] Detected GKI A/B vendor_boot v4 (vendor_ramdisk/recovery.cpio)", flush=True)
+            else:
+                v4_dir = work / "vendor_ramdisk"
+                cpios = sorted(v4_dir.glob("*.cpio")) if v4_dir.is_dir() else []
+                if cpios:
+                    ramdisk = cpios[0]
+                    print(f"[meridian] Detected vendor_boot v4 ramdisk: {ramdisk.name}", flush=True)
+                else:
+                    raise RuntimeError("magiskboot unpack did not produce ramdisk.cpio or vendor_ramdisk/*.cpio")
 
         _patch_header_permissive(work / "header")
 

@@ -95,6 +95,22 @@ pub struct BackupSnapshot {
     pub summary: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct WifiStatus {
+    pub available: bool,
+    pub connected: bool,
+    pub ssid: String,
+    pub ip: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub rssi: i32,
+    pub secured: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoonAdvice {
     /// 11:30 - 13:30: Prime flashing window ("午时已到，宜刷机")
@@ -241,6 +257,30 @@ pub trait PlatformBackend {
     }
     fn restore_backup(&mut self, path: &Path) -> anyhow::Result<String> {
         Ok(format!("已恢复备份 {}", path.display()))
+    }
+    fn is_ab_device(&self) -> bool {
+        false
+    }
+    fn active_slot(&self) -> Option<String> {
+        None
+    }
+    fn set_active_slot(&mut self, slot: &str) -> anyhow::Result<String> {
+        Ok(format!("已切换槽位至 {slot}（模拟模式）"))
+    }
+    fn wifi_status(&self) -> WifiStatus {
+        WifiStatus {
+            available: false,
+            connected: false,
+            ssid: String::new(),
+            ip: String::new(),
+            detail: "预览模式：未接入真实无线网卡".into(),
+        }
+    }
+    fn wifi_scan(&mut self) -> anyhow::Result<Vec<WifiNetwork>> {
+        Ok(Vec::new())
+    }
+    fn wifi_connect(&mut self, ssid: &str, _password: &str) -> anyhow::Result<String> {
+        Ok(format!("已尝试连接 {ssid}（模拟模式）"))
     }
 }
 

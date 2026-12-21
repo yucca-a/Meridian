@@ -83,6 +83,7 @@ const EV_ABS: u16 = 0x03;
 const EV_FF: u16 = 0x15;
 const FF_RUMBLE: u16 = 0x50;
 const FF_PERIODIC: u16 = 0x51;
+const FF_CONSTANT: u16 = 0x52;
 const FF_SINE: u16 = 0x5a;
 const FF_CUSTOM: u16 = 0x5d;
 const FF_GAIN: u16 = 0x60;
@@ -409,6 +410,12 @@ impl Haptics {
                 fw_status = cur.trim().to_string();
             }
         }
+        // 5-tier universal Android haptics backend:
+        //   Tier 1: Samsung CS40L26 FF_CUSTOM RAM waveform bank (crisp One UI ticks)
+        //   Tier 2: Qualcomm qcom-hv-haptics / Awinic EV_FF FF_CONSTANT
+        //   Tier 3: Standard EV_FF FF_PERIODIC (FF_SINE)
+        //   Tier 4: Standard EV_FF FF_RUMBLE
+        //   Tier 5: Universal sysfs (/sys/class/leds/vibrator or /sys/class/timed_output/vibrator)
         if let Ok(entries) = std::fs::read_dir("/dev/input") {
             for e in entries.flatten() {
                 let path = e.path();
@@ -429,7 +436,13 @@ impl Haptics {
                     let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
                     let raw_name = String::from_utf8_lossy(&name_buf[..end]).to_string();
                     let name = raw_name.to_lowercase();
-                    if name.contains("vibrator") || name.contains("haptic") {
+                    if name.contains("vibrator")
+                        || name.contains("haptic")
+                        || name.contains("aw86")
+                        || name.contains("awinic")
+                        || name.contains("qcom-hv")
+                        || name.contains("richtap")
+                    {
                         return Self {
                             file: Some(file),
                             device_name: raw_name,
@@ -441,9 +454,16 @@ impl Haptics {
                 }
             }
         }
+        let fallback_name = if std::path::Path::new("/sys/class/leds/vibrator/activate").exists() {
+            "sysfs:leds/vibrator"
+        } else if std::path::Path::new("/sys/class/timed_output/vibrator/enable").exists() {
+            "sysfs:timed_output/vibrator"
+        } else {
+            "none"
+        };
         Self {
             file: None,
-            device_name: "none".into(),
+            device_name: fallback_name.into(),
             fw_status,
             effect_id: -1,
             logged_pulse: false,
@@ -454,11 +474,31 @@ impl Haptics {
         format!("{} (fw_load={})", self.device_name, self.fw_status)
     }
 
+    fn pulse_sysfs(strength_pct: u8, duration_ms: u16) -> bool {
+        let dur = duration_ms.clamp(10, 120);
+        let leds_act = std::path::Path::new("/sys/class/leds/vibrator/activate");
+        if leds_act.exists() {
+            let gain_path = std::path::Path::new("/sys/class/leds/vibrator/gain");
+            if gain_path.exists() {
+                let g = ((strength_pct.min(100) as u32 * 0x80) / 100).max(0x18);
+                let _ = std::fs::write(gain_path, format!("{g:x}"));
+            }
+            let _ = std::fs::write("/sys/class/leds/vibrator/duration", dur.to_string());
+            return std::fs::write(leds_act, "1").is_ok();
+        }
+        let timed = std::path::Path::new("/sys/class/timed_output/vibrator/enable");
+        if timed.exists() {
+            return std::fs::write(timed, dur.to_string()).is_ok();
+        }
+        false
+    }
+
     pub fn pulse(&mut self, strength_pct: u8, duration_ms: u16) {
         if strength_pct == 0 {
             return;
         }
         let Some(file) = self.file.as_mut() else {
+            let _ = Self::pulse_sysfs(strength_pct, duration_ms);
             return;
         };
         let is_sec = self.device_name.to_lowercase().contains("sec_vib");
@@ -503,17 +543,10 @@ impl Haptics {
         // 1. On Samsung CS40L26 (143 RAM waveforms loaded), try native FF_CUSTOM RAM bank (bank=0)
         //    first for crisp One UI "tick" feedback; keep custom_buf alive across ioctl!
         if is_sec && self.fw_status == "1" {
-            // Map duration buckets to crisp Samsung CS40L26 RAM waveform indices:
-            //   <=16ms: subtle crisp click (RAM idx 1)
-            //   17..=24ms: firm switch / edge-back tick (RAM idx 2)
-            //   >24ms: heavier confirmation / wake tick (RAM idx 5)
-            let ram_idx: i16 = if duration_ms <= 16 {
-                1
-            } else if duration_ms <= 24 {
-                2
-            } else {
-                5
-            };
+            // Crisp short RAM waveform indices on Samsung CS40L26:
+            //   <=18ms: ultra-crisp light tap (RAM idx 1)
+            //   >18ms: firm tick / confirm / wake (RAM idx 3)
+            let ram_idx: i16 = if duration_ms <= 18 { 1 } else { 3 };
             let mut custom_buf: [i16; 2] = [0, ram_idx]; // [bank=0 (RAM), index]
             let per = FfPeriodicEffect {
                 waveform: FF_CUSTOM,
@@ -536,7 +569,21 @@ impl Haptics {
             }
         }
 
-        // 2. Fallback to FF_PERIODIC + FF_SINE (0x5a, 200Hz LRA; Samsung requires mag in 0..=255)
+        // 2. On non-Samsung Qualcomm/Awinic EV_FF devices, try FF_CONSTANT (native QTI hv-haptics path)
+        if !uploaded && !is_sec {
+            let level = ((strength_pct.min(100) as u32 * 0x7fff) / 100).max(0x1800) as u16;
+            eff.effect_type = FF_CONSTANT;
+            eff.id = self.effect_id;
+            eff.replay = FfReplay { length: dur, delay: 0 };
+            eff.u = [0u64; 4];
+            eff.u[0] = level as u64;
+            if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0 {
+                uploaded = true;
+                path_used = "FF_CONSTANT";
+            }
+        }
+
+        // 3. Fallback to FF_PERIODIC + FF_SINE (0x5a, 200Hz LRA; Samsung requires mag in 0..=255)
         if !uploaded {
             let mag = if is_sec {
                 ((strength_pct.min(100) as u32 * 255) / 100).clamp(32, 255) as u16

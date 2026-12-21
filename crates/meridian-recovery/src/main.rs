@@ -1,12 +1,15 @@
+mod ab;
 mod display;
 mod input;
+mod mtp;
+mod wifi;
 
 use anyhow::Result;
 use display::{set_backlight_percent, Display};
 use input::{Haptics, HardwareKey, InputAction, TouchInput};
 use meridian_core::{
     BackupPartition, BackupSnapshot, DeviceInfo, FileEntry, ModuleEntry, PartitionEntry,
-    PlatformBackend, RebootTarget,
+    PlatformBackend, RebootTarget, WifiNetwork, WifiStatus,
 };
 use meridian_ui::canvas::FontPack;
 use meridian_ui::theme::SkinStyle;
@@ -163,6 +166,7 @@ fn statvfs_gb(path: &str) -> (f32, f32) {
 
 struct AndroidBackend {
     haptics: Haptics,
+    mtp_daemon: Option<mtp::MtpDaemon>,
     cached_info: RefCell<(DeviceInfo, Instant)>,
 }
 
@@ -171,6 +175,7 @@ impl AndroidBackend {
         let info = Self::read_full_device_info();
         Self {
             haptics,
+            mtp_daemon: None,
             cached_info: RefCell::new((info, Instant::now())),
         }
     }
@@ -418,10 +423,8 @@ impl PlatformBackend for AndroidBackend {
             } else {
                 anyhow::bail!("无法从文件名识别目标分区: {fname}");
             };
-            let dev = format!("/dev/block/by-name/{part}");
-            if !Path::new(&dev).exists() {
-                anyhow::bail!("目标分区节点不存在: {dev}");
-            }
+            let dev = ab::resolve_partition_block(part)
+                .ok_or_else(|| anyhow::anyhow!("目标分区节点不存在: /dev/block/by-name/{part}"))?;
             let total_bytes = std::fs::metadata(path)?.len().max(1);
             emit(format!(
                 "[Meridian] 直刷镜像 -> {dev} ({:.1} MB)",
@@ -696,21 +699,43 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn mtp_enabled(&self) -> bool {
-        Command::new("getprop")
-            .arg("sys.usb.config")
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("mtp"))
-            .unwrap_or(false)
+        self.mtp_daemon.is_some()
+            || Command::new("getprop")
+                .arg("sys.usb.config")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains("mtp"))
+                .unwrap_or(false)
     }
 
     fn toggle_mtp(&mut self) -> Result<bool> {
         let next = !self.mtp_enabled();
-        let target = if next { "mtp,adb" } else { "adb" };
-        let _ = Command::new("setprop").args(["sys.usb.config", target]).status();
-        let _ = Command::new("setprop").args(["persist.sys.usb.config", target]).status();
-        log_line(&format!("USB MTP toggled -> {target}"));
-        Ok(next)
+        if next {
+            let root = if Path::new("/data/media/0").is_dir() {
+                std::path::PathBuf::from("/data/media/0")
+            } else {
+                std::path::PathBuf::from("/sdcard")
+            };
+            let dev_name = self.cached_info.borrow().0.marketing_name.clone();
+            let daemon = mtp::MtpDaemon::start(root, dev_name)?;
+            self.mtp_daemon = Some(daemon);
+            let _ = Command::new("setprop").args(["sys.usb.config", "none"]).status();
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = Command::new("setprop").args(["sys.usb.config", "mtp,adb"]).status();
+            let _ = Command::new("setprop").args(["persist.sys.usb.config", "mtp,adb"]).status();
+            log_line("USB MTP standalone Rust FunctionFS daemon started -> mtp,adb");
+            Ok(true)
+        } else {
+            if let Some(d) = self.mtp_daemon.take() {
+                d.stop();
+            }
+            let _ = Command::new("setprop").args(["sys.usb.config", "none"]).status();
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
+            let _ = Command::new("setprop").args(["persist.sys.usb.config", "adb"]).status();
+            log_line("USB MTP daemon stopped -> adb");
+            Ok(false)
+        }
     }
 
     fn list_modules(&self) -> Vec<ModuleEntry> {
@@ -970,6 +995,32 @@ impl PlatformBackend for AndroidBackend {
             }
         }
         Ok(format!("已恢复 {restored} 个分区镜像"))
+    }
+
+    fn is_ab_device(&self) -> bool {
+        ab::is_ab_device()
+    }
+
+    fn active_slot(&self) -> Option<String> {
+        ab::current_slot_suffix()
+    }
+
+    fn set_active_slot(&mut self, slot: &str) -> Result<String> {
+        let msg = ab::set_active_slot(slot)?;
+        log_line(&format!("A/B slot switch: {msg}"));
+        Ok(msg)
+    }
+
+    fn wifi_status(&self) -> WifiStatus {
+        wifi::wifi_status()
+    }
+
+    fn wifi_scan(&mut self) -> Result<Vec<WifiNetwork>> {
+        wifi::scan_networks()
+    }
+
+    fn wifi_connect(&mut self, ssid: &str, password: &str) -> Result<String> {
+        wifi::connect_network(ssid, password)
     }
 }
 
@@ -1356,8 +1407,8 @@ fn run() -> Result<()> {
             }
             if !qp_prewarmed && app.page == Page::Home {
                 qp_prewarmed = true;
-                app.prewarm_quick_panel(display.width(), display.height(), &fonts, &backend);
-                log_line("quick panel offscreen cache pre-warmed");
+                app.prewarm_quick_panel(&pixmap, &fonts, &backend);
+                log_line("quick panel offscreen + backdrop cache pre-warmed");
             }
             if perf_logs < 30 && app.page != Page::Splash {
                 perf_logs += 1;

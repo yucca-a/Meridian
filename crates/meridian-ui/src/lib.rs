@@ -22,6 +22,7 @@ pub enum Page {
     Avb,
     Modules,
     Backup,
+    Wifi,
     About,
     Reboot,
     Settings,
@@ -58,6 +59,10 @@ pub enum Action {
     CreateBackup,
     RestoreBackup(PathBuf),
     StartAdbSideload,
+    SwitchSlot(String),
+    WifiScan,
+    WifiSelect(String),
+    WifiConnect,
     TermKey(&'static str),
     TermBackspace,
     TermExec,
@@ -110,6 +115,7 @@ pub struct App {
     pub qp_anim: f32,
     pub qp_dragging: bool,
     pub qp_backdrop: Option<Vec<u8>>,
+    pub qp_backdrop_prewarm: Option<Vec<u8>>,
     pub qp_sheet: Option<Pixmap>,
     pub qp_sheet_key: Option<(u32, u32, u8, u8, bool, bool, ColorMode, SkinStyle, String)>,
     pub backup_selected: Vec<String>,
@@ -136,6 +142,8 @@ pub struct App {
     pub pending_flash: Option<PathBuf>,
     pub pending_backup: Option<Vec<String>>,
     pub pending_sideload: bool,
+    pub wifi_networks: Vec<meridian_core::WifiNetwork>,
+    pub wifi_selected_ssid: Option<String>,
     pub last_asleep_tap: Option<std::time::Instant>,
     pub hitboxes: Vec<HitBox>,
 }
@@ -158,6 +166,7 @@ impl Default for App {
             qp_anim: 0.0,
             qp_dragging: false,
             qp_backdrop: None,
+            qp_backdrop_prewarm: None,
             qp_sheet: None,
             qp_sheet_key: None,
             backup_selected: vec![
@@ -193,6 +202,8 @@ impl Default for App {
             pending_flash: None,
             pending_backup: None,
             pending_sideload: false,
+            wifi_networks: Vec::new(),
+            wifi_selected_ssid: None,
             last_asleep_tap: None,
             hitboxes: Vec::new(),
         }
@@ -481,6 +492,33 @@ impl App {
                 self.pending_sideload = true;
                 self.toast = Some("已进入 ADB Sideload 模式".into());
             }
+            Action::SwitchSlot(slot) => match backend.set_active_slot(&slot) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("槽位切换失败: {e}")),
+            },
+            Action::WifiScan => match backend.wifi_scan() {
+                Ok(list) => {
+                    let cnt = list.len();
+                    self.wifi_networks = list;
+                    self.toast = Some(format!("扫描完成，发现 {cnt} 个网络"));
+                }
+                Err(e) => self.toast = Some(format!("{e}")),
+            },
+            Action::WifiSelect(ssid) => {
+                self.wifi_selected_ssid = Some(ssid.clone());
+                self.toast = Some(format!("已选择 {ssid}，点击连接"));
+            }
+            Action::WifiConnect => {
+                if let Some(ssid) = self.wifi_selected_ssid.clone() {
+                    let pw = self.term_input.trim().to_string();
+                    match backend.wifi_connect(&ssid, &pw) {
+                        Ok(msg) => self.toast = Some(msg),
+                        Err(e) => self.toast = Some(format!("连接失败: {e}")),
+                    }
+                } else {
+                    self.toast = Some("请先扫描并选择一个 Wi-Fi 网络".into());
+                }
+            }
             Action::RestoreBackup(dir) => match backend.restore_backup(&dir) {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("恢复失败: {e}")),
@@ -551,13 +589,11 @@ impl App {
                     ColorMode::Light => ColorMode::Dark,
                 };
                 self.qp_backdrop = None;
+                self.qp_backdrop_prewarm = None;
             }
             Action::ToggleSkinStyle => {
-                self.skin = match self.skin {
-                    SkinStyle::OneUi => SkinStyle::OxygenOs,
-                    SkinStyle::OxygenOs => SkinStyle::OneUi,
-                };
-                self.qp_backdrop = None;
+                // UI style is locked automatically by device brand to avoid shallow recoloring
+                self.toast = Some("界面风格已按设备品牌自动锁定".into());
             }
             Action::CycleTimezone => {
                 self.tz_hours = match self.tz_hours {
@@ -806,16 +842,21 @@ impl App {
         changed
     }
 
-    /// Pre-warm the offscreen Quick Panel Pixmap cache during idle boot so the very first
-    /// pull-down frame hits the 8.2ms fast path instead of spending ~27ms building the sheet.
+    /// Pre-warm both the offscreen Quick Panel sheet AND the backdrop buffer during idle boot
+    /// so the very first pull-down frame (qp=0.05) hits the 8.2ms fast path with zero redraw.
     pub fn prewarm_quick_panel(
         &mut self,
-        width: u32,
-        height: u32,
+        current_pixmap: &Pixmap,
         fonts: &FontPack,
         backend: &dyn PlatformBackend,
     ) {
-        if self.qp_sheet.is_some() || width == 0 || height == 0 {
+        let width = current_pixmap.width();
+        let height = current_pixmap.height();
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.qp_backdrop_prewarm = Some(current_pixmap.data().to_vec());
+        if self.qp_sheet.is_some() {
             return;
         }
         let pal = Palette::resolve(self.skin, self.mode);
@@ -860,9 +901,18 @@ impl App {
         let qp_active = self.qp_anim > 0.01 || self.qp_dragging;
         if !qp_active {
             self.qp_backdrop = None;
-        } else if let Some(bg_bytes) = &self.qp_backdrop {
-            if bg_bytes.len() != pixmap.data().len() {
-                self.qp_backdrop = None;
+        } else {
+            if self.qp_backdrop.is_none() {
+                if let Some(pre) = self.qp_backdrop_prewarm.take() {
+                    if pre.len() == pixmap.data().len() {
+                        self.qp_backdrop = Some(pre);
+                    }
+                }
+            }
+            if let Some(bg_bytes) = &self.qp_backdrop {
+                if bg_bytes.len() != pixmap.data().len() {
+                    self.qp_backdrop = None;
+                }
             }
         }
 
@@ -889,8 +939,9 @@ impl App {
                 Page::Avb => self.render_avb(&mut c, &pal, backend),
                 Page::Modules => self.render_modules(&mut c, &pal, backend),
                 Page::Backup => self.render_backup(&mut c, &pal, backend),
+                Page::Wifi => self.render_wifi(&mut c, &pal, backend),
                 Page::About => self.render_about(&mut c, &pal, &info, advice),
-                Page::Reboot => self.render_reboot(&mut c, &pal),
+                Page::Reboot => self.render_reboot(&mut c, &pal, backend),
                 Page::Settings => self.render_settings(&mut c, &pal, &info),
             }
             // Layer 2: Status Bar ALWAYS painted on top of page content & header
@@ -1857,6 +1908,13 @@ impl App {
                     Action::ToggleMtp,
                 ),
                 (
+                    IconKind::Info,
+                    Color::from_rgba8(34, 197, 94, 255),
+                    "Wi-Fi 无线网络",
+                    "扫描并连接无线网络（需底包含 wlan0 驱动）",
+                    Action::Navigate(Page::Wifi),
+                ),
+                (
                     IconKind::Tools,
                     Color::from_rgba8(75, 85, 99, 255),
                     "终端（Terminal）",
@@ -2307,10 +2365,45 @@ impl App {
         self.render_sub_header_overlay(c, pal, "分区挂载");
     }
 
-    fn render_reboot(&mut self, c: &mut Canvas, pal: &Palette) {
-        let y = self.sub_content_y(c);
+    fn render_reboot(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
+        let mut y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+
+        // A/B Slot Card (shows live slot switcher on A/B devices; informational on Non-A/B)
+        if backend.is_ab_device() {
+            let cur = backend.active_slot().unwrap_or_else(|| "_a".into());
+            let card_h = c.dp(92.0);
+            c.fill_round_rect(pad, y, cw, card_h, r, pal.card);
+            c.draw_text(
+                &format!("A/B 活动槽位：Slot {}", if cur == "_b" { "B" } else { "A" }),
+                pad + c.dp(18.0),
+                y + c.dp(14.0),
+                c.dp(15.0),
+                pal.text_primary,
+                true,
+            );
+            let bw = (cw - c.dp(48.0)) * 0.5;
+            let bh = c.dp(34.0);
+            let by = y + c.dp(46.0);
+            for (i, (lbl, val)) in [("切换 Slot A", "_a"), ("切换 Slot B", "_b")].iter().enumerate() {
+                let bx = pad + c.dp(18.0) + i as f32 * (bw + c.dp(12.0));
+                let active = cur == *val;
+                c.fill_round_rect(bx, by, bw, bh, bh * 0.5, if active { pal.accent } else { pal.card_alt });
+                c.draw_text_centered(
+                    lbl,
+                    bx + bw * 0.5,
+                    by + c.dp(9.0),
+                    c.dp(12.5),
+                    if active { Color::WHITE } else { pal.text_primary },
+                    true,
+                );
+                self.hitboxes.push(HitBox { x: bx, y: by, w: bw, h: bh, action: Action::SwitchSlot((*val).into()) });
+            }
+            y += card_h + c.dp(14.0);
+        }
+
         let _ = self.render_settings_group(
             c,
             pal,
@@ -2318,7 +2411,7 @@ impl App {
             y,
             cw,
             &[
-                (IconKind::Reboot, Color::from_rgba8(52, 184, 101, 255), "重启系统", "正常启动至 Android 系统", Action::Reboot(RebootTarget::System)),
+                (IconKind::Reboot, Color::from_rgba8(52, 184, 101, 255), "重启系统", "正常启动至 Android / Meridian OS", Action::Reboot(RebootTarget::System)),
                 (IconKind::Reboot, Color::from_rgba8(59, 130, 246, 255), "重启至 Recovery", "重新进入 Meridian Recovery", Action::Reboot(RebootTarget::Recovery)),
                 (IconKind::Reboot, Color::from_rgba8(24, 184, 153, 255), "重启至 Download 模式", "进入 Odin / Brokkr 线刷模式", Action::Reboot(RebootTarget::Download)),
                 (IconKind::Reboot, Color::from_rgba8(123, 97, 255, 255), "重启至 Fastbootd", "进入用户态 Fastboot 模式", Action::Reboot(RebootTarget::Fastbootd)),
@@ -2328,15 +2421,75 @@ impl App {
         self.render_sub_header_overlay(c, pal, "电源与重启");
     }
 
+    fn render_wifi(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
+        let mut y = self.sub_content_y(c);
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+        let st = backend.wifi_status();
+
+        // Status Card
+        let sh = c.dp(82.0);
+        c.fill_round_rect(pad, y, cw, sh, r, pal.card);
+        c.draw_text(
+            if st.connected { "Wi-Fi 已连接" } else if st.available { "Wi-Fi 就绪" } else { "Wi-Fi 不可用" },
+            pad + c.dp(18.0),
+            y + c.dp(16.0),
+            c.dp(16.0),
+            pal.text_primary,
+            true,
+        );
+        c.draw_text(&st.detail, pad + c.dp(18.0), y + c.dp(44.0), c.dp(12.0), pal.text_secondary, false);
+        y += sh + c.dp(12.0);
+
+        // Scan button
+        let bh = c.dp(46.0);
+        c.fill_round_rect(pad, y, cw, bh, bh * 0.5, pal.accent);
+        c.draw_text_centered("扫描附近 Wi-Fi 网络", pad + cw * 0.5, y + c.dp(13.0), c.dp(14.5), Color::WHITE, true);
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: bh, action: Action::WifiScan });
+        y += bh + c.dp(14.0);
+
+        if !self.wifi_networks.is_empty() {
+            let row_h = c.dp(58.0);
+            let nets = self.wifi_networks.clone();
+            c.fill_round_rect(pad, y, cw, row_h * nets.len() as f32, r, pal.card);
+            for (i, n) in nets.iter().enumerate() {
+                let ry = y + i as f32 * row_h;
+                if i > 0 {
+                    c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+                }
+                let sel = self.wifi_selected_ssid.as_deref() == Some(n.ssid.as_str());
+                c.draw_text(&n.ssid, pad + c.dp(18.0), ry + c.dp(11.0), c.dp(14.5), if sel { pal.accent } else { pal.text_primary }, sel);
+                c.draw_text(
+                    &format!("{} dBm · {}", n.rssi, if n.secured { "加密" } else { "开放" }),
+                    pad + c.dp(18.0),
+                    ry + c.dp(33.0),
+                    c.dp(11.8),
+                    pal.text_secondary,
+                    false,
+                );
+                self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::WifiSelect(n.ssid.clone()) });
+            }
+            y += row_h * nets.len() as f32 + c.dp(14.0);
+
+            if self.wifi_selected_ssid.is_some() {
+                c.fill_round_rect(pad, y, cw, bh, bh * 0.5, pal.success);
+                c.draw_text_centered("连接已选网络", pad + cw * 0.5, y + c.dp(13.0), c.dp(14.5), Color::WHITE, true);
+                self.hitboxes.push(HitBox { x: pad, y, w: cw, h: bh, action: Action::WifiConnect });
+            }
+        }
+        self.render_sub_header_overlay(c, pal, "Wi-Fi 无线网络");
+    }
+
     fn render_settings(&mut self, c: &mut Canvas, pal: &Palette, _info: &DeviceInfo) {
         let y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let mode_sub = if pal.is_dark { "当前：深色模式 (AMOLED)" } else { "当前：浅色模式 (One UI 9 默认)" };
         let skin_sub = if self.skin == SkinStyle::OneUi {
-            "当前：One UI 9（原生组件规范）"
+            "已按品牌自动锁定：One UI 9"
         } else {
-            "当前：OxygenOS（实验性配色）"
+            "已按品牌自动锁定：OxygenOS"
         };
         let tz_sub = format!("当前：UTC{:+}", self.tz_hours);
         let _ = self.render_settings_group(
@@ -2356,7 +2509,7 @@ impl App {
                 (
                     IconKind::Settings,
                     Color::from_rgba8(123, 97, 255, 255),
-                    "界面外观风格",
+                    "系统界面规范",
                     skin_sub,
                     Action::ToggleSkinStyle,
                 ),
