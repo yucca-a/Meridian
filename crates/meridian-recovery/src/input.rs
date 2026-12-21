@@ -92,6 +92,7 @@ pub enum InputAction {
         y: f32,
         dy: f32,
     },
+    Release,
     Key(HardwareKey),
 }
 
@@ -168,6 +169,8 @@ impl EvdevDevice {
                 self.down = false;
                 if !self.dragged {
                     out.push(InputAction::Tap(self.cur_x, self.cur_y));
+                } else {
+                    out.push(InputAction::Release);
                 }
                 self.dragged = false;
             }

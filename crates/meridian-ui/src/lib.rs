@@ -18,6 +18,8 @@ pub enum Page {
     Wipe,
     Mount,
     Tools,
+    Terminal,
+    Avb,
     About,
     Reboot,
     Settings,
@@ -47,6 +49,10 @@ pub enum Action {
     DeleteFile(PathBuf),
     ExportLogs,
     ToggleSelinux,
+    TermKey(&'static str),
+    TermBackspace,
+    TermExec,
+    TermQuickCmd(&'static str),
     ToolPlaceholder(&'static str),
     DismissToast,
 }
@@ -81,6 +87,13 @@ pub struct App {
     pub noon_override: Option<NoonAdvice>,
     pub egg_taps: u8,
     pub quick_panel_open: bool,
+    pub qp_anim: f32,
+    pub edge_back_side: i8, // -1 left, 1 right, 0 none
+    pub edge_back_y: f32,
+    pub edge_back_progress: f32,
+    pub edge_back_ticked: bool,
+    pub term_input: String,
+    pub term_lines: Vec<String>,
     pub brightness_pct: u8,
     pub haptic_pct: u8,
     pub haptic_enabled: bool,
@@ -110,6 +123,16 @@ impl Default for App {
             noon_override: None,
             egg_taps: 0,
             quick_panel_open: false,
+            qp_anim: 0.0,
+            edge_back_side: 0,
+            edge_back_y: 0.0,
+            edge_back_progress: 0.0,
+            edge_back_ticked: false,
+            term_input: String::new(),
+            term_lines: vec![
+                "Meridian Shell v0.5.0 (AGPL-3.0)".into(),
+                "点击下方快捷命令或软键盘输入 Shell 指令".into(),
+            ],
             brightness_pct: 65,
             haptic_pct: 60,
             haptic_enabled: true,
@@ -258,6 +281,48 @@ impl App {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("SELinux 切换失败: {e}")),
             },
+            Action::TermKey(s) => {
+                if self.term_input.len() < 96 {
+                    self.term_input.push_str(s);
+                }
+            }
+            Action::TermBackspace => {
+                self.term_input.pop();
+            }
+            Action::TermExec => {
+                let cmd = self.term_input.trim().to_string();
+                self.term_input.clear();
+                if cmd == "clear" {
+                    self.term_lines.clear();
+                } else if !cmd.is_empty() {
+                    match backend.run_shell(&cmd) {
+                        Ok(lines) => {
+                            self.term_lines.extend(lines);
+                            if self.term_lines.len() > 80 {
+                                let drain = self.term_lines.len() - 80;
+                                self.term_lines.drain(0..drain);
+                            }
+                        }
+                        Err(e) => self.term_lines.push(format!("ERR: {e}")),
+                    }
+                }
+            }
+            Action::TermQuickCmd(cmd) => {
+                if cmd == "clear" {
+                    self.term_lines.clear();
+                } else {
+                    match backend.run_shell(cmd) {
+                        Ok(lines) => {
+                            self.term_lines.extend(lines);
+                            if self.term_lines.len() > 80 {
+                                let drain = self.term_lines.len() - 80;
+                                self.term_lines.drain(0..drain);
+                            }
+                        }
+                        Err(e) => self.term_lines.push(format!("ERR: {e}")),
+                    }
+                }
+            }
             Action::ToggleMount(mp) => match backend.toggle_mount(&mp) {
                 Ok(m) => self.toast = Some(format!("{} {}", mp, if m { "已挂载" } else { "已卸载" })),
                 Err(e) => self.toast = Some(format!("挂载失败: {e}")),
@@ -395,23 +460,24 @@ impl App {
             return true;
         }
 
-        // Full-screen gesture 2: Left or Right edge swipe inward -> Back
-        let from_left_edge = start_x < dp * 26.0 && x - start_x > dp * 34.0 && (y - start_y).abs() < dp * 90.0;
-        let from_right_edge = start_x > self.last_screen_w - dp * 26.0
-            && start_x - x > dp * 34.0
-            && (y - start_y).abs() < dp * 90.0;
-        if !self.gesture_fired && (from_left_edge || from_right_edge) {
-            self.gesture_fired = true;
-            if self.page != Page::Home {
-                self.page = Page::Home;
-                self.scroll_y = 0.0;
-                self.toast = None;
+        // Full-screen gesture 2: Left or Right edge swipe inward -> Live Android Edge-Back Pill
+        let from_left_edge = start_x < dp * 28.0 && x >= start_x;
+        let from_right_edge = start_x > self.last_screen_w - dp * 28.0 && x <= start_x;
+        if !self.gesture_fired && (from_left_edge || from_right_edge) && (y - start_y).abs() < dp * 110.0 {
+            let pull = if from_left_edge { x - start_x } else { start_x - x };
+            let prog = (pull / (dp * 58.0)).clamp(0.0, 1.0);
+            self.edge_back_side = if from_left_edge { -1 } else { 1 };
+            self.edge_back_y = y.clamp(dp * 100.0, self.last_screen_h - dp * 100.0);
+            self.edge_back_progress = prog;
+            if prog >= 0.72 && !self.edge_back_ticked {
+                self.edge_back_ticked = true;
                 if self.haptic_enabled {
-                    backend.vibrate(self.haptic_pct.min(60), 18);
+                    backend.vibrate(self.haptic_pct.min(60), 16);
                 }
-                return true;
+            } else if prog < 0.55 {
+                self.edge_back_ticked = false;
             }
-            return false;
+            return true;
         }
 
         // Full-screen gesture 3: Bottom pill swipe up -> Home
@@ -420,6 +486,7 @@ impl App {
             if self.page != Page::Home || self.scroll_y > 0.0 {
                 self.page = Page::Home;
                 self.scroll_y = 0.0;
+                self.scroll_vel = 0.0;
                 self.toast = None;
                 if self.haptic_enabled {
                     backend.vibrate(self.haptic_pct.min(60), 18);
@@ -436,21 +503,61 @@ impl App {
         false
     }
 
+    pub fn on_release(&mut self, backend: &mut dyn PlatformBackend) -> bool {
+        if self.edge_back_side != 0 {
+            let triggered = self.edge_back_progress >= 0.72;
+            self.edge_back_side = 0;
+            self.edge_back_progress = 0.0;
+            self.edge_back_ticked = false;
+            if triggered {
+                if self.quick_panel_open {
+                    self.quick_panel_open = false;
+                } else if self.page != Page::Home {
+                    self.page = Page::Home;
+                    self.scroll_y = 0.0;
+                    self.scroll_vel = 0.0;
+                    self.toast = None;
+                }
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(55), 14);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn on_scroll(&mut self, dy: f32) {
         self.scroll_y = (self.scroll_y - dy).clamp(0.0, 900.0);
-        // Smooth velocity blend for One UI inertia glide
         self.scroll_vel = self.scroll_vel * 0.45 + dy * 0.55;
     }
 
     pub fn tick_animation(&mut self) -> bool {
-        if self.scroll_vel.abs() < 0.8 {
-            self.scroll_vel = 0.0;
-            return false;
+        let mut changed = false;
+
+        // Smooth Quick Panel slide/fade spring animation
+        let qp_target = if self.quick_panel_open { 1.0f32 } else { 0.0f32 };
+        let qp_diff = qp_target - self.qp_anim;
+        if qp_diff.abs() > 0.01 {
+            self.qp_anim = (self.qp_anim + qp_diff * 0.30).clamp(0.0, 1.0);
+            changed = true;
+        } else if self.qp_anim != qp_target {
+            self.qp_anim = qp_target;
+            changed = true;
         }
-        let prev = self.scroll_y;
-        self.scroll_y = (self.scroll_y - self.scroll_vel).clamp(0.0, 900.0);
-        self.scroll_vel *= 0.86;
-        (self.scroll_y - prev).abs() > 0.3
+
+        // Scroll inertia glide
+        if self.scroll_vel.abs() >= 0.8 {
+            let prev = self.scroll_y;
+            self.scroll_y = (self.scroll_y - self.scroll_vel).clamp(0.0, 900.0);
+            self.scroll_vel *= 0.86;
+            if (self.scroll_y - prev).abs() > 0.3 {
+                changed = true;
+            }
+        } else {
+            self.scroll_vel = 0.0;
+        }
+        changed
     }
 
     pub fn render(&mut self, pixmap: &mut Pixmap, fonts: &FontPack, backend: &dyn PlatformBackend) {
@@ -473,8 +580,7 @@ impl App {
             return;
         }
 
-        self.render_status_bar(&mut c, &pal, &clock, info.battery_pct, info.charging);
-
+        // Layer 1: Page content + opaque top app bar (drawn AFTER scrolling cards so zero bleed-through!)
         match self.page {
             Page::Splash => unreachable!(),
             Page::Home => self.render_home(&mut c, &pal, &info),
@@ -483,13 +589,19 @@ impl App {
             Page::Wipe => self.render_wipe(&mut c, &pal),
             Page::Mount => self.render_mount(&mut c, &pal, backend),
             Page::Tools => self.render_tools(&mut c, &pal, &info),
+            Page::Terminal => self.render_terminal(&mut c, &pal),
+            Page::Avb => self.render_avb(&mut c, &pal, backend),
             Page::About => self.render_about(&mut c, &pal, &info, advice),
             Page::Reboot => self.render_reboot(&mut c, &pal),
             Page::Settings => self.render_settings(&mut c, &pal, &info),
         }
 
-        if self.quick_panel_open {
-            self.render_quick_panel(&mut c, &pal, &info, &clock, &date_zh);
+        // Layer 2: Status Bar ALWAYS painted on top of page content & header (never occluded!)
+        self.render_status_bar(&mut c, &pal, &clock, info.battery_pct, info.charging);
+
+        // Layer 3: Animated Quick Panel overlay (slides smoothly via qp_anim 0.0..1.0)
+        if self.qp_anim > 0.01 {
+            self.render_quick_panel(&mut c, &pal, &info, &clock, &date_zh, self.qp_anim);
         } else {
             // Subtle One UI 9 bottom full-screen gesture hint pill
             let w = c.pixmap.width() as f32;
@@ -497,6 +609,37 @@ impl App {
             let pw = c.dp(116.0);
             let ph = c.dp(4.0);
             c.fill_round_rect((w - pw) * 0.5, h - c.dp(12.0), pw, ph, ph * 0.5, pal.text_muted);
+        }
+
+        // Layer 4: Live Android Edge-Back gesture bubble indicator
+        if self.edge_back_side != 0 && self.edge_back_progress > 0.04 {
+            let w = c.pixmap.width() as f32;
+            let p = self.edge_back_progress;
+            let pill_w = c.dp(18.0 + 28.0 * p);
+            let pill_h = c.dp(48.0 + 18.0 * p);
+            let py = self.edge_back_y - pill_h * 0.5;
+            let px = if self.edge_back_side < 0 {
+                -c.dp(14.0)
+            } else {
+                w - pill_w + c.dp(14.0)
+            };
+            let bg = if p >= 0.72 {
+                pal.accent
+            } else if pal.is_dark {
+                Color::from_rgba8(54, 54, 62, 235)
+            } else {
+                Color::from_rgba8(225, 225, 232, 240)
+            };
+            let fg = if p >= 0.72 { Color::WHITE } else { pal.text_primary };
+            c.fill_round_rect(px, py, pill_w, pill_h, pill_h * 0.5, bg);
+            let icx = if self.edge_back_side < 0 {
+                px + pill_w - c.dp(15.0)
+            } else {
+                px + c.dp(15.0)
+            };
+            let icon = if self.edge_back_side < 0 { IconKind::ChevronRight } else { IconKind::Back };
+            let isz = c.dp(15.0);
+            draw_icon(&mut c, icon, icx, self.edge_back_y, isz, fg);
         }
 
         if let Some(msg) = &self.toast {
@@ -592,49 +735,55 @@ impl App {
         info: &DeviceInfo,
         clock: &str,
         date_zh: &str,
+        anim: f32,
     ) {
         let w = c.pixmap.width() as f32;
         let h = c.pixmap.height() as f32;
 
-        // Dimmed backdrop covering full screen (tap outside sheet closes panel)
-        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 145));
-        self.hitboxes.clear(); // Modal overlay captures all taps
-        self.hitboxes.push(HitBox {
-            x: 0.0,
-            y: 0.0,
-            w,
-            h,
-            action: Action::CloseQuickPanel,
-        });
+        // Smoothly faded dimmed backdrop
+        let dim_alpha = (145.0 * anim).round().clamp(0.0, 145.0) as u8;
+        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, dim_alpha));
+        if self.quick_panel_open {
+            self.hitboxes.clear();
+            self.hitboxes.push(HitBox {
+                x: 0.0,
+                y: 0.0,
+                w,
+                h,
+                action: Action::CloseQuickPanel,
+            });
+        }
 
-        // One UI 9 Quick Panel sheet
+        // Smoothly sliding One UI 9 Quick Panel sheet
         let sheet_h = c.dp(468.0);
+        let y_shift = -(1.0 - anim) * sheet_h;
         let sheet_bg = if pal.is_dark {
             Color::from_rgba8(24, 24, 29, 250)
         } else {
             Color::from_rgba8(248, 248, 251, 252)
         };
-        c.fill_round_rect(0.0, -c.dp(24.0), w, sheet_h + c.dp(24.0), c.dp(30.0), sheet_bg);
-        // Absorb taps inside sheet so tapping empty sheet space doesn't dismiss accidentally
-        self.hitboxes.push(HitBox {
-            x: 0.0,
-            y: 0.0,
-            w,
-            h: sheet_h,
-            action: Action::DismissToast,
-        });
+        c.fill_round_rect(0.0, y_shift - c.dp(24.0), w, sheet_h + c.dp(24.0), c.dp(30.0), sheet_bg);
+        if self.quick_panel_open {
+            self.hitboxes.push(HitBox {
+                x: 0.0,
+                y: y_shift,
+                w,
+                h: sheet_h,
+                action: Action::DismissToast,
+            });
+        }
 
         // Big Clock + Date header
-        c.draw_text(clock, c.dp(24.0), c.dp(26.0), c.dp(34.0), pal.text_primary, true);
-        c.draw_text(date_zh, c.dp(128.0), c.dp(41.0), c.dp(13.5), pal.text_secondary, false);
+        c.draw_text(clock, c.dp(24.0), y_shift + c.dp(26.0), c.dp(34.0), pal.text_primary, true);
+        c.draw_text(date_zh, c.dp(128.0), y_shift + c.dp(41.0), c.dp(13.5), pal.text_secondary, false);
 
         // 4x2 Circular Quick Tiles
         let tiles: [(IconKind, &str, bool, Action); 8] = [
             (if pal.is_dark { IconKind::Sun } else { IconKind::Moon }, if pal.is_dark { "深色" } else { "浅色" }, pal.is_dark, Action::ToggleColorMode),
             (IconKind::Vibrate, "震动", self.haptic_enabled, Action::ToggleHaptic),
             (IconKind::Mount, "分区挂载", false, Action::Navigate(Page::Mount)),
-            (IconKind::Files, "安装刷机", false, Action::Navigate(Page::Install)),
-            (IconKind::Tools, "高级工具", false, Action::Navigate(Page::Tools)),
+            (IconKind::Files, "文件管理", false, Action::Navigate(Page::Files)),
+            (IconKind::Tools, "终端", false, Action::Navigate(Page::Terminal)),
             (IconKind::Camera, "截屏", false, Action::TakeScreenshot),
             (IconKind::Reboot, "熄屏", false, Action::SleepScreen),
             (IconKind::Settings, "设置", false, Action::Navigate(Page::Settings)),
@@ -643,7 +792,7 @@ impl App {
         let cols = 4usize;
         let pad_x = c.dp(20.0);
         let cell_w = (w - pad_x * 2.0) / cols as f32;
-        let tile_y0 = c.dp(92.0);
+        let tile_y0 = y_shift + c.dp(92.0);
         let row_gap = c.dp(88.0);
         let tile_r = c.dp(25.0);
 
@@ -657,17 +806,19 @@ impl App {
             c.fill_circle(cx, cy, tile_r, bg);
             draw_icon(c, *icon, cx, cy, c.dp(21.0), fg);
             c.draw_text_centered(label, cx, cy + tile_r + c.dp(8.0), c.dp(11.5), pal.text_secondary, false);
-            self.hitboxes.push(HitBox {
-                x: cx - tile_r - c.dp(6.0),
-                y: cy - tile_r - c.dp(4.0),
-                w: (tile_r + c.dp(6.0)) * 2.0,
-                h: tile_r * 2.0 + c.dp(26.0),
-                action: action.clone(),
-            });
+            if self.quick_panel_open {
+                self.hitboxes.push(HitBox {
+                    x: cx - tile_r - c.dp(6.0),
+                    y: cy - tile_r - c.dp(4.0),
+                    w: (tile_r + c.dp(6.0)) * 2.0,
+                    h: tile_r * 2.0 + c.dp(26.0),
+                    action: action.clone(),
+                });
+            }
         }
 
         // Live Hardware Telemetry Pill (Data / Slot / Battery / Temperature)
-        let tel_y = c.dp(278.0);
+        let tel_y = y_shift + c.dp(278.0);
         let tel_h = c.dp(60.0);
         let pad = c.dp(18.0);
         let cw = w - pad * 2.0;
@@ -690,12 +841,11 @@ impl App {
         }
 
         // Side-by-side One UI Pill Sliders: Brightness & Haptic Strength
-        let sl_y = c.dp(354.0);
+        let sl_y = y_shift + c.dp(354.0);
         let sl_h = c.dp(46.0);
         let sl_gap = c.dp(12.0);
         let sl_w = (cw - sl_gap) * 0.5;
 
-        // Brightness slider
         let b_rect = SliderRect { x: pad, y: sl_y, w: sl_w, h: sl_h };
         self.brightness_slider = Some(b_rect);
         c.fill_round_rect(b_rect.x, b_rect.y, b_rect.w, b_rect.h, sl_h * 0.5, pal.card_alt);
@@ -711,7 +861,6 @@ impl App {
             true,
         );
 
-        // Haptic strength slider
         let h_rect = SliderRect { x: pad + sl_w + sl_gap, y: sl_y, w: sl_w, h: sl_h };
         self.haptic_slider = Some(h_rect);
         c.fill_round_rect(h_rect.x, h_rect.y, h_rect.w, h_rect.h, sl_h * 0.5, pal.card_alt);
@@ -734,42 +883,21 @@ impl App {
 
         // Bottom pill grab handle
         let hw = c.dp(42.0);
-        c.fill_round_rect((w - hw) * 0.5, sheet_h - c.dp(16.0), hw, c.dp(4.5), c.dp(2.25), pal.text_muted);
+        c.fill_round_rect((w - hw) * 0.5, y_shift + sheet_h - c.dp(16.0), hw, c.dp(4.5), c.dp(2.25), pal.text_muted);
     }
 
     /// Native One UI 9 Settings Home Screen:
-    /// Collapsible hero header + top device card + colorful circular-icon grouped list cards.
+    /// Scrolling cards rendered FIRST, then opaque collapsible top app bar painted cleanly on top
+    /// so cards never bleed through the title or overlap the status bar.
     fn render_home(&mut self, c: &mut Canvas, pal: &Palette, info: &DeviceInfo) {
         let w = c.pixmap.width() as f32;
         let pad = c.dp(16.0);
         let cw = w - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
-        // Collapsible One UI Settings hero title
-        let collapse = (self.scroll_y / c.dp(88.0)).clamp(0.0, 1.0);
-        let title_size = c.dp(34.0 - 13.0 * collapse);
-        let title_y = c.dp(72.0 - 24.0 * collapse);
-        let hero_title = if self.skin == SkinStyle::OneUi {
-            "Meridian"
-        } else {
-            "Meridian · Oxygen"
-        };
-        c.draw_text(hero_title, c.dp(24.0), title_y, title_size, pal.text_primary, true);
-
-        // Subtle One UI top-right quick theme icon (Sun/Moon)
-        let icon_cx = w - c.dp(34.0);
-        let icon_cy = title_y + title_size * 0.55;
-        let quick_icon = if pal.is_dark { IconKind::Sun } else { IconKind::Moon };
-        draw_icon(c, quick_icon, icon_cx, icon_cy, c.dp(20.0), pal.text_primary);
-        self.hitboxes.push(HitBox {
-            x: icon_cx - c.dp(24.0),
-            y: icon_cy - c.dp(24.0),
-            w: c.dp(48.0),
-            h: c.dp(48.0),
-            action: Action::ToggleColorMode,
-        });
-
-        let mut y = c.dp(136.0) - self.scroll_y * 0.85;
+        let collapse = (self.scroll_y / c.dp(84.0)).clamp(0.0, 1.0);
+        let header_h = c.dp(126.0 - 40.0 * collapse);
+        let mut y = c.dp(132.0) - self.scroll_y * 0.85;
 
         // Top Device Profile Card (just like One UI Settings top Samsung Account / Device card)
         let dev_h = c.dp(86.0);
@@ -900,6 +1028,32 @@ impl App {
                 ),
             ],
         );
+
+        // Paint opaque collapsible top header mask OVER scrolled cards (zero bleed-through!)
+        c.fill_round_rect(0.0, 0.0, w, header_h, 0.0, pal.bg);
+        if collapse > 0.65 {
+            c.fill_round_rect(0.0, header_h - 1.0, w, 1.0, 0.0, pal.divider);
+        }
+        let title_size = c.dp(32.0 - 11.0 * collapse);
+        let title_y = c.dp(68.0 - 21.0 * collapse);
+        let hero_title = if self.skin == SkinStyle::OneUi {
+            "Meridian"
+        } else {
+            "Meridian · Oxygen"
+        };
+        c.draw_text(hero_title, c.dp(24.0), title_y, title_size, pal.text_primary, true);
+
+        let icon_cx = w - c.dp(34.0);
+        let icon_cy = title_y + title_size * 0.55;
+        let quick_icon = if pal.is_dark { IconKind::Sun } else { IconKind::Moon };
+        draw_icon(c, quick_icon, icon_cx, icon_cy, c.dp(20.0), pal.text_primary);
+        self.hitboxes.push(HitBox {
+            x: icon_cx - c.dp(24.0),
+            y: icon_cy - c.dp(24.0),
+            w: c.dp(48.0),
+            h: c.dp(48.0),
+            action: Action::ToggleColorMode,
+        });
     }
 
     fn render_settings_group(
@@ -942,19 +1096,33 @@ impl App {
         y + total_h + c.dp(14.0)
     }
 
-    fn render_sub_header(&mut self, c: &mut Canvas, pal: &Palette, title: &str) -> f32 {
+    fn render_sub_header_overlay(&mut self, c: &mut Canvas, pal: &Palette, title: &str) {
+        let w = c.pixmap.width() as f32;
+        let bar_h = c.dp(88.0);
+        c.fill_round_rect(0.0, 0.0, w, bar_h, 0.0, pal.bg);
+        if self.scroll_y > 6.0 {
+            c.fill_round_rect(0.0, bar_h - 1.0, w, 1.0, 0.0, pal.divider);
+        }
         let bx = c.dp(24.0);
         let by = c.dp(62.0);
         draw_icon(c, IconKind::Back, bx, by, c.dp(20.0), pal.text_primary);
         self.hitboxes.push(HitBox {
             x: c.dp(6.0),
-            y: c.dp(38.0),
+            y: c.dp(40.0),
             w: c.dp(52.0),
-            h: c.dp(48.0),
+            h: c.dp(46.0),
             action: Action::Back,
         });
         c.draw_text(title, c.dp(50.0), c.dp(49.0), c.dp(21.0), pal.text_primary, true);
-        c.dp(98.0) - self.scroll_y * 0.8
+    }
+
+    fn sub_content_y(&self, c: &Canvas) -> f32 {
+        c.dp(96.0) - self.scroll_y * 0.8
+    }
+
+    fn render_sub_header(&mut self, c: &mut Canvas, pal: &Palette, title: &str) -> f32 {
+        self.render_sub_header_overlay(c, pal, title);
+        self.sub_content_y(c)
     }
 
     fn render_about(
@@ -1035,7 +1203,7 @@ impl App {
         let ver_h = c.dp(64.0);
         c.fill_round_rect(pad, y, cw, ver_h, r, pal.card);
         c.draw_text("Meridian Recovery", pad + c.dp(18.0), y + c.dp(13.0), c.dp(15.0), pal.text_primary, false);
-        c.draw_text("v0.4.0 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
+        c.draw_text("v0.5.0 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
         self.hitboxes.push(HitBox {
             x: pad,
             y,
@@ -1056,10 +1224,11 @@ impl App {
                 false,
             );
         }
+        self.render_sub_header_overlay(c, pal, "关于设备");
     }
 
     fn render_tools(&mut self, c: &mut Canvas, pal: &Palette, info: &DeviceInfo) {
-        let mut y = self.render_sub_header(c, pal, "高级工具");
+        let mut y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
 
@@ -1074,8 +1243,8 @@ impl App {
                     IconKind::Tools,
                     Color::from_rgba8(75, 85, 99, 255),
                     "终端（Terminal）",
-                    "执行 Shell 命令与实时日志输出",
-                    Action::ToolPlaceholder("终端"),
+                    "内置软键盘 + 实时 Shell 命令输出",
+                    Action::Navigate(Page::Terminal),
                 ),
                 (
                     IconKind::Files,
@@ -1088,7 +1257,7 @@ impl App {
         );
 
         let selinux_sub = format!("当前状态：{}（点击实时切换）", info.selinux_mode);
-        let avb_sub = format!("当前状态：{}", info.avb_status);
+        let avb_sub = format!("当前状态：{}（点击查看详情）", info.avb_status);
         let _ = self.render_settings_group(
             c,
             pal,
@@ -1099,9 +1268,9 @@ impl App {
                 (
                     IconKind::Shield,
                     Color::from_rgba8(16, 185, 129, 255),
-                    "AVB / VBMeta 管理",
+                    "AVB / VBMeta 详情",
                     &avb_sub,
-                    Action::ToolPlaceholder("AVB 管理"),
+                    Action::Navigate(Page::Avb),
                 ),
                 (
                     IconKind::Shield,
@@ -1113,9 +1282,9 @@ impl App {
                 (
                     IconKind::Mount,
                     Color::from_rgba8(245, 158, 11, 255),
-                    "文件系统检查与修复",
-                    "fsck.f2fs / e2fsck / resize2fs",
-                    Action::ToolPlaceholder("文件系统修复"),
+                    "文件系统与分区表检测",
+                    "在终端运行 df -h & blkid",
+                    Action::Navigate(Page::Terminal),
                 ),
                 (
                     IconKind::Install,
@@ -1126,6 +1295,122 @@ impl App {
                 ),
             ],
         );
+        self.render_sub_header_overlay(c, pal, "高级工具");
+    }
+
+    fn render_avb(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
+        let y = self.sub_content_y(c);
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+        let items = backend.avb_details();
+        let row_h = c.dp(60.0);
+        c.fill_round_rect(pad, y, cw, row_h * items.len() as f32, r, pal.card);
+        for (i, (k, v)) in items.iter().enumerate() {
+            let ry = y + i as f32 * row_h;
+            if i > 0 {
+                c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+            }
+            c.draw_text(k, pad + c.dp(18.0), ry + c.dp(11.0), c.dp(14.5), pal.text_primary, false);
+            c.draw_text(v, pad + c.dp(18.0), ry + c.dp(33.0), c.dp(12.0), pal.text_secondary, false);
+        }
+        self.render_sub_header_overlay(c, pal, "AVB / VBMeta");
+    }
+
+    fn render_terminal(&mut self, c: &mut Canvas, pal: &Palette) {
+        let w = c.pixmap.width() as f32;
+        let h = c.pixmap.height() as f32;
+        let pad = c.dp(14.0);
+        let cw = w - pad * 2.0;
+
+        // Console output card (dark terminal surface for crisp legibility)
+        let term_y = c.dp(92.0);
+        let kb_total_h = c.dp(258.0);
+        let term_h = (h - term_y - kb_total_h - c.dp(24.0)).max(c.dp(160.0));
+        c.fill_round_rect(pad, term_y, cw, term_h, c.dp(20.0), Color::from_rgba8(16, 18, 22, 255));
+
+        let line_h = c.dp(17.5);
+        let max_lines = ((term_h - c.dp(44.0)) / line_h).floor().max(1.0) as usize;
+        let start = self.term_lines.len().saturating_sub(max_lines);
+        for (i, line) in self.term_lines[start..].iter().enumerate() {
+            let trimmed: String = line.chars().take(46).collect();
+            c.draw_text(
+                &trimmed,
+                pad + c.dp(12.0),
+                term_y + c.dp(10.0) + i as f32 * line_h,
+                c.dp(11.5),
+                Color::from_rgba8(220, 232, 245, 255),
+                false,
+            );
+        }
+        // Prompt input line inside console bottom
+        let prompt_y = term_y + term_h - c.dp(28.0);
+        c.draw_text(
+            &format!("$ {}_", self.term_input),
+            pad + c.dp(12.0),
+            prompt_y,
+            c.dp(12.5),
+            pal.accent,
+            true,
+        );
+
+        // Quick command chips row
+        let chip_y = term_y + term_h + c.dp(10.0);
+        let chip_h = c.dp(30.0);
+        let chips = ["ls /sdcard", "df -h", "mount", "uname -a", "clear"];
+        let chip_w = (cw - c.dp(20.0)) / chips.len() as f32;
+        for (i, cmd) in chips.iter().enumerate() {
+            let cx = pad + i as f32 * (chip_w + c.dp(5.0));
+            c.fill_round_rect(cx, chip_y, chip_w, chip_h, chip_h * 0.5, pal.card);
+            c.draw_text_centered(cmd, cx + chip_w * 0.5, chip_y + c.dp(8.0), c.dp(10.5), pal.text_primary, false);
+            self.hitboxes.push(HitBox {
+                x: cx,
+                y: chip_y,
+                w: chip_w,
+                h: chip_h,
+                action: Action::TermQuickCmd(cmd),
+            });
+        }
+
+        // Compact on-screen QWERTY keyboard
+        let rows: [&[&str]; 4] = [
+            &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+            &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+            &["a", "s", "d", "f", "g", "h", "j", "k", "l", "/"],
+            &["z", "x", "c", "v", "b", "n", "m", "-", ".", "⌫"],
+        ];
+        let kb_y0 = chip_y + chip_h + c.dp(10.0);
+        let key_h = c.dp(38.0);
+        let gap = c.dp(4.0);
+        for (r_idx, row) in rows.iter().enumerate() {
+            let ky = kb_y0 + r_idx as f32 * (key_h + gap);
+            let kw = (cw - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
+            for (c_idx, &key) in row.iter().enumerate() {
+                let kx = pad + c_idx as f32 * (kw + gap);
+                c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), pal.card);
+                c.draw_text_centered(key, kx + kw * 0.5, ky + c.dp(11.0), c.dp(13.5), pal.text_primary, false);
+                let act = if key == "⌫" {
+                    Action::TermBackspace
+                } else {
+                    Action::TermKey(key)
+                };
+                self.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: act });
+            }
+        }
+        // Bottom space + execute row
+        let bot_y = kb_y0 + 4.0 * (key_h + gap);
+        let sp_w = cw * 0.68;
+        c.fill_round_rect(pad, bot_y, sp_w, key_h, c.dp(10.0), pal.card);
+        c.draw_text_centered("空格", pad + sp_w * 0.5, bot_y + c.dp(11.0), c.dp(13.0), pal.text_secondary, false);
+        self.hitboxes.push(HitBox { x: pad, y: bot_y, w: sp_w, h: key_h, action: Action::TermKey(" ") });
+
+        let ex_x = pad + sp_w + c.dp(8.0);
+        let ex_w = cw - sp_w - c.dp(8.0);
+        c.fill_round_rect(ex_x, bot_y, ex_w, key_h, c.dp(10.0), pal.accent);
+        c.draw_text_centered("执行 ↵", ex_x + ex_w * 0.5, bot_y + c.dp(11.0), c.dp(13.5), Color::WHITE, true);
+        self.hitboxes.push(HitBox { x: ex_x, y: bot_y, w: ex_w, h: key_h, action: Action::TermExec });
+
+        self.render_sub_header_overlay(c, pal, "终端");
     }
 
     fn render_files(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
@@ -1224,6 +1509,7 @@ impl App {
             }
             row_idx += 1;
         }
+        self.render_sub_header_overlay(c, pal, "文件管理器");
     }
 
     fn render_install(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
@@ -1282,6 +1568,7 @@ impl App {
                 c.draw_text(line, pad + c.dp(16.0), y + c.dp(12.0 + i as f32 * 20.0), c.dp(12.0), pal.text_secondary, false);
             }
         }
+        self.render_sub_header_overlay(c, pal, "安装刷机包");
     }
 
     fn render_wipe(&mut self, c: &mut Canvas, pal: &Palette) {

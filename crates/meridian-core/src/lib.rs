@@ -141,6 +141,17 @@ pub trait PlatformBackend {
     fn delete_path(&mut self, path: &Path) -> anyhow::Result<String> {
         Ok(format!("已删除 {}", path.display()))
     }
+    fn run_shell(&mut self, cmd: &str) -> anyhow::Result<Vec<String>> {
+        Ok(vec![format!("$ {cmd}"), "[预览模式] 模拟输出：OK".into()])
+    }
+    fn avb_details(&self) -> Vec<(String, String)> {
+        vec![
+            ("Bootloader 状态".into(), "Unlocked (已解锁)".into()),
+            ("VBMeta 算法".into(), "SHA256_RSA4096".into()),
+            ("AVB 版本".into(), "1.2".into()),
+            ("校验模式".into(), "Disabled (0x03)".into()),
+        ]
+    }
 }
 
 /// Desktop / unit-test mock backend simulating Galaxy S23 Ultra (dm3q).

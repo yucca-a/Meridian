@@ -338,14 +338,119 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn flash_package(&mut self, path: &Path) -> Result<Vec<String>> {
-        Ok(vec![
-            format!("[Meridian] 准备刷入 {}", path.display()),
-            "[Meridian] 3.3 阶段将接入完整 ZIP/IMG 刷机引擎".into(),
-        ])
+        let mut logs = vec![format!("[Meridian] 开始刷入 {}", path.display())];
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        if ext == "img" {
+            let part = if fname.contains("vendor_boot") {
+                "vendor_boot"
+            } else if fname.contains("init_boot") {
+                "init_boot"
+            } else if fname.contains("recovery") {
+                "recovery"
+            } else if fname.contains("boot") {
+                "boot"
+            } else if fname.contains("dtbo") {
+                "dtbo"
+            } else if fname.contains("vbmeta") {
+                "vbmeta"
+            } else {
+                anyhow::bail!("无法从文件名识别目标分区: {fname}");
+            };
+            let dev = format!("/dev/block/by-name/{part}");
+            if !Path::new(&dev).exists() {
+                anyhow::bail!("目标分区节点不存在: {dev}");
+            }
+            logs.push(format!("[Meridian] 直刷镜像 -> {dev}"));
+            let out = Command::new("dd")
+                .args([
+                    &format!("if={}", path.display()),
+                    &format!("of={dev}"),
+                    "bs=4M",
+                ])
+                .output()?;
+            if !out.status.success() {
+                anyhow::bail!("dd 失败: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let _ = Command::new("sync").status();
+            logs.push(format!("[Meridian] {part} 分区刷入完成并已 sync"));
+            return Ok(logs);
+        }
+
+        if ext == "zip" {
+            let ub = Path::new("/tmp/meridian_update_binary");
+            let ext_out = Command::new("unzip")
+                .args(["-p", &path.to_string_lossy(), "META-INF/com/google/android/update-binary"])
+                .output()?;
+            if !ext_out.status.success() || ext_out.stdout.is_empty() {
+                anyhow::bail!("ZIP 包中未找到 META-INF/com/google/android/update-binary");
+            }
+            std::fs::write(ub, &ext_out.stdout)?;
+            let _ = Command::new("chmod").args(["755", "/tmp/meridian_update_binary"]).status();
+            logs.push("[Meridian] 已提取 update-binary，开始执行刷机脚本...".into());
+            let run_out = Command::new("/system/bin/sh")
+                .args(["/tmp/meridian_update_binary", "3", "1", &path.to_string_lossy()])
+                .output()?;
+            for line in String::from_utf8_lossy(&run_out.stdout).lines() {
+                if let Some(msg) = line.strip_prefix("ui_print ") {
+                    if !msg.trim().is_empty() {
+                        logs.push(msg.to_string());
+                    }
+                }
+            }
+            if !run_out.status.success() {
+                let err = String::from_utf8_lossy(&run_out.stderr);
+                if !err.trim().is_empty() {
+                    logs.push(format!("STDERR: {}", err.trim()));
+                }
+                anyhow::bail!("update-binary 退出码 {}", run_out.status);
+            }
+            let _ = Command::new("sync").status();
+            logs.push("[Meridian] ZIP 卡刷完成！".into());
+            return Ok(logs);
+        }
+
+        anyhow::bail!("暂不支持该文件格式（仅支持 .zip / .img）")
     }
 
     fn wipe_target(&mut self, target: &str) -> Result<String> {
-        Ok(format!("已接收清除请求: {target}"))
+        match target {
+            "Dalvik / Cache" => {
+                let _ = Command::new("rm").args(["-rf", "/data/dalvik-cache", "/cache/dalvik-cache"]).status();
+                Ok("已清除 Dalvik / Cache 缓存".into())
+            }
+            "恢复出厂设置" => {
+                if !Path::new("/data").is_dir() {
+                    anyhow::bail!("/data 未挂载");
+                }
+                if let Ok(entries) = std::fs::read_dir("/data") {
+                    for e in entries.flatten() {
+                        let name = e.file_name();
+                        if name == "media" {
+                            continue; // Preserve /data/media internal storage!
+                        }
+                        let p = e.path();
+                        if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        } else {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+                let _ = Command::new("sync").status();
+                Ok("已完成恢复出厂设置（已保留 /data/media 内置存储）".into())
+            }
+            _ => Ok("格式化 Data 属于高危操作，请通过终端执行 mkfs.f2fs 确认".into()),
+        }
     }
 
     fn reboot(&mut self, target: RebootTarget) -> Result<String> {
@@ -423,6 +528,42 @@ impl PlatformBackend for AndroidBackend {
         }
         Ok(format!("已删除 {}", path.file_name().unwrap_or_default().to_string_lossy()))
     }
+
+    fn run_shell(&mut self, cmd: &str) -> Result<Vec<String>> {
+        let mut out_lines = vec![format!("$ {cmd}")];
+        let out = Command::new("/system/bin/sh").args(["-c", cmd]).output()?;
+        for l in String::from_utf8_lossy(&out.stdout).lines().take(36) {
+            out_lines.push(l.to_string());
+        }
+        for l in String::from_utf8_lossy(&out.stderr).lines().take(12) {
+            out_lines.push(format!("! {l}"));
+        }
+        Ok(out_lines)
+    }
+
+    fn avb_details(&self) -> Vec<(String, String)> {
+        let gp = |k: &str| -> String {
+            Command::new("getprop")
+                .arg(k)
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "N/A".into())
+        };
+        let vb_exists = if Path::new("/dev/block/by-name/vbmeta").exists() {
+            "/dev/block/by-name/vbmeta (存在)"
+        } else {
+            "未检测到"
+        };
+        vec![
+            ("Bootloader 解锁状态".into(), gp("ro.boot.vbmeta.device_state")),
+            ("AVB 版本".into(), gp("ro.boot.vbmeta.avb_version")),
+            ("VBMeta 哈希算法".into(), gp("ro.boot.vbmeta.hash_alg")),
+            ("VBMeta 分区大小".into(), gp("ro.boot.vbmeta.size")),
+            ("VBMeta 块设备".into(), vb_exists.into()),
+        ]
+    }
 }
 
 fn auto_mount_data() {
@@ -442,7 +583,7 @@ fn auto_mount_data() {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.4.0 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.5.0 starting (AGPL-3.0)");
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
     auto_mount_data();
@@ -494,6 +635,11 @@ fn run() -> Result<()> {
                 InputAction::Drag { start_x, start_y, x, y, dy } => {
                     scroll_accum += dy;
                     last_drag = Some((start_x, start_y, x, y));
+                }
+                InputAction::Release => {
+                    if app.on_release(&mut backend) {
+                        dirty = true;
+                    }
                 }
                 InputAction::Key(key) => match key {
                     HardwareKey::VolumeUp => {

@@ -51,6 +51,7 @@ fn main() -> anyhow::Result<()> {
         skin: SkinStyle::OneUi,
         mode: ColorMode::Light,
         quick_panel_open: true,
+        qp_anim: 1.0,
         ..App::default()
     };
     qp_app.render(&mut qp_pixmap, &fonts, &backend);
