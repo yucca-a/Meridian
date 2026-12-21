@@ -317,7 +317,7 @@ pub struct DrmDisplay {
     primary_plane_id: u32,
     plane_fb_id_prop: u32,
     mode: DrmModeModeInfo,
-    bufs: [DumbBuffer; 2],
+    bufs: [DumbBuffer; 3],
     back: usize,
     mode_set: bool,
     row_buf: Vec<u32>,
@@ -498,9 +498,10 @@ impl DrmDisplay {
             bail!("Invalid DRM mode geometry {}x{}", width, height);
         }
 
-        // 5. Allocate double-buffered dumb buffers
+        // 5. Allocate triple-buffered dumb buffers so CPU never overwrites an active scanout buffer
         let buf0 = Self::create_dumb_buffer(fd, width, height)?;
         let buf1 = Self::create_dumb_buffer(fd, width, height)?;
+        let buf2 = Self::create_dumb_buffer(fd, width, height)?;
 
         Ok(Self {
             file,
@@ -509,7 +510,7 @@ impl DrmDisplay {
             primary_plane_id,
             plane_fb_id_prop,
             mode,
-            bufs: [buf0, buf1],
+            bufs: [buf0, buf1, buf2],
             back: 0,
             mode_set: false,
             row_buf: vec![0u32; width as usize],
@@ -689,27 +690,42 @@ impl DrmDisplay {
             }
         }
 
+        // Flush write-combining store buffers before handing fb_id to Qualcomm SDE DMA/DSC
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+
         let fd = self.file.as_raw_fd();
         let mut flipped = false;
 
-        // Path 1: Synchronous DRM Atomic Commit on Primary Plane FB_ID (tear-free on Qualcomm SDE)
+        // Path 1: DRM Atomic Commit with DRM_MODE_PAGE_FLIP_EVENT + VSync completion wait
+        // (prevents CPU from touching an active LM0/LM1 DSC scanout buffer)
         if self.mode_set && self.primary_plane_id != 0 && self.plane_fb_id_prop != 0 {
             let mut obj_ids = [self.primary_plane_id];
             let mut prop_counts = [1u32];
             let mut prop_ids = [self.plane_fb_id_prop];
             let mut prop_vals = [buf.fb_id as u64];
             let mut atomic = DrmModeAtomic {
-                flags: 0, // Blocking VSync/TE commit
+                flags: DRM_MODE_PAGE_FLIP_EVENT,
                 count_objs: 1,
                 objs_ptr: obj_ids.as_mut_ptr() as u64,
                 count_props_ptr: prop_counts.as_mut_ptr() as u64,
                 props_ptr: prop_ids.as_mut_ptr() as u64,
                 prop_values_ptr: prop_vals.as_mut_ptr() as u64,
                 reserved: 0,
-                user_data: 0,
+                user_data: buf.fb_id as u64,
             };
             if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_ATOMIC as _, &mut atomic) } == 0 {
-                self.last_flip_mode = "atomic";
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, 60) } > 0 {
+                    let mut ev_buf = [0u8; 64];
+                    let _ = unsafe {
+                        libc::read(fd, ev_buf.as_mut_ptr() as *mut libc::c_void, ev_buf.len())
+                    };
+                }
+                self.last_flip_mode = "atomic-vsync";
                 flipped = true;
             }
         }
@@ -765,7 +781,7 @@ impl DrmDisplay {
             self.last_flip_mode = "setcrtc";
             self.mode_set = true;
         }
-        self.back ^= 1;
+        self.back = (self.back + 1) % self.bufs.len();
     }
 }
 
