@@ -93,13 +93,13 @@ jobs:
           TARGET_DEVICE: ${{ github.event.inputs.device || 'dm3q' }}
         run: |
           case "$TARGET_DEVICE" in
-            dm1q) ASSET="TWRP-S23-dm1q-AP-Odin.tar" ;;
-            dm2q) ASSET="TWRP-S23Plus-dm2q-AP-Odin.tar" ;;
-            dm3q) ASSET="TWRP-S23Ultra-dm3q-AP-Odin.tar" ;;
-            e1q)  ASSET="TWRP-S24-e1q-AP-Odin.tar" ;;
-            e2q)  ASSET="TWRP-S24Plus-e2q-AP-Odin.tar" ;;
-            e3q)  ASSET="TWRP-S24Ultra-e3q-AP-Odin.tar" ;;
-            q6q)  ASSET="TWRP-Fold6-CHC-q6q-AP-Odin.tar" ;;
+            dm1q) ASSET="TWRP-S23-dm1q-SM-S9110-AP-Odin.tar" ;;
+            dm2q) ASSET="TWRP-S23Plus-dm2q-SM-S9160-AP-Odin.tar" ;;
+            dm3q) ASSET="TWRP-S23Ultra-dm3q-SM-S9180-AP-Odin.tar" ;;
+            e1q)  ASSET="TWRP-S24-e1q-SM-S9210-AP-Odin.tar" ;;
+            e2q)  ASSET="TWRP-S24Plus-e2q-SM-S9260-AP-Odin.tar" ;;
+            e3q)  ASSET="TWRP-S24Ultra-e3q-SM-S9280-AP-Odin.tar" ;;
+            q6q)  ASSET="TWRP-Fold6-CHC-q6q-SM-F9560-AP-Odin.tar" ;;
             *)    ASSET="" ;;
           esac
           if [ -n "$ASSET" ]; then
