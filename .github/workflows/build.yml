@@ -16,6 +16,9 @@ on:
           - e3q
           - e2q
           - e1q
+          - pa3q
+          - pa2q
+          - pa1q
           - q6q
       publish_release:
         description: "Upload Odin .tar to GitHub pre-release (meridian-dev)"
@@ -136,7 +139,7 @@ jobs:
           path: |
             dist/*.tar
             dist/*.sha256
-            dist/recovery.img
+            dist/*.img
             target/aarch64-unknown-linux-musl/release/meridian-recovery
           retention-days: 14
 

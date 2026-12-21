@@ -24,13 +24,16 @@ if str(SCRIPT_DIR) not in sys.path:
 import fetch_stock_recovery
 
 DEVICE_PROFILES = {
-    "dm1q": ("SM-S9110", "CHC", "S23"),
-    "dm2q": ("SM-S9160", "CHC", "S23Plus"),
-    "dm3q": ("SM-S9180", "CHC", "S23Ultra"),
-    "e1q": ("SM-S9210", "CHC", "S24"),
-    "e2q": ("SM-S9260", "CHC", "S24Plus"),
-    "e3q": ("SM-S9280", "CHC", "S24Ultra"),
-    "q6q": ("SM-F9560", "CHC", "Fold6"),
+    "dm1q": ("SM-S9110", "CHC", "S23", "recovery.img"),
+    "dm2q": ("SM-S9160", "CHC", "S23Plus", "recovery.img"),
+    "dm3q": ("SM-S9180", "CHC", "S23Ultra", "recovery.img"),
+    "e1q": ("SM-S9210", "CHC", "S24", "recovery.img"),
+    "e2q": ("SM-S9260", "CHC", "S24Plus", "recovery.img"),
+    "e3q": ("SM-S9280", "CHC", "S24Ultra", "recovery.img"),
+    "pa1q": ("SM-S9310", "CHC", "S25", "vendor_boot.img"),
+    "pa2q": ("SM-S9360", "CHC", "S25Plus", "vendor_boot.img"),
+    "pa3q": ("SM-S9380", "CHC", "S25Ultra", "vendor_boot.img"),
+    "q6q": ("SM-F9560", "CHC", "Fold6", "recovery.img"),
 }
 
 ADB_PROP_OVERRIDES = {
@@ -89,15 +92,18 @@ def pack_recovery(
     out_dir: Path,
     codename: str,
     label: str,
+    image_name: str = "recovery.img",
     firmware_dir: Path | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="meridian-pack-") as tmp:
         work = Path(tmp)
-        stock_copy = work / "stock_recovery.img"
+        stock_copy = work / f"stock_{image_name}"
         shutil.copy2(stock_recovery, stock_copy)
 
-        _run([str(magiskboot), "unpack", "-h", str(stock_copy)], cwd=work)
+        res_unpack = _run([str(magiskboot), "unpack", "-h", str(stock_copy)], cwd=work, check=False)
+        if res_unpack.returncode not in (0, 3):
+            raise RuntimeError(f"magiskboot unpack failed ({res_unpack.returncode}) for {stock_copy.name}")
 
         # Support both classic recovery.img (ramdisk.cpio) and GKI A/B vendor_boot v4
         # (ramdisk.cpio or vendor_ramdisk/recovery.cpio)
@@ -199,13 +205,13 @@ def pack_recovery(
             cwd=work,
         )
 
-        out_img = out_dir / "recovery.img"
+        out_img = out_dir / image_name
         _run([str(magiskboot), "repack", str(stock_copy), str(out_img)], cwd=work)
 
         tar_name = f"Meridian-{label}-{codename}-AP-Odin.tar"
         tar_path = out_dir / tar_name
         with tarfile.open(tar_path, "w", format=tarfile.USTAR_FORMAT) as tf:
-            tf.add(out_img, arcname="recovery.img")
+            tf.add(out_img, arcname=image_name)
 
         sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
         (out_dir / f"{tar_name}.sha256").write_text(f"{sha}  {tar_name}\n", encoding="utf-8")
@@ -230,7 +236,7 @@ def main() -> int:
     parser.add_argument("--out-dir", required=True, help="Output directory")
     args = parser.parse_args()
 
-    default_model, default_region, label = DEVICE_PROFILES[args.device]
+    default_model, default_region, label, image_name = DEVICE_PROFILES[args.device]
     model = args.model or default_model
     region = args.region or default_region
 
@@ -250,13 +256,17 @@ def main() -> int:
             out_dir=out_dir,
             codename=args.device,
             label=label,
+            image_name=image_name,
             firmware_dir=firmware_dir,
         )
     elif args.base_tar:
         with tempfile.TemporaryDirectory(prefix="meridian-base-") as tmp:
-            stock_img = Path(tmp) / "recovery.img"
+            stock_img = Path(tmp) / image_name
             with tarfile.open(args.base_tar, "r:*") as tf:
-                member = next(m for m in tf.getmembers() if m.name.endswith("recovery.img"))
+                member = next(
+                    (m for m in tf.getmembers() if m.name.endswith(image_name)),
+                    None,
+                ) or next(m for m in tf.getmembers() if m.name.endswith(".img"))
                 with tf.extractfile(member) as src, stock_img.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
             pack_recovery(
@@ -267,13 +277,14 @@ def main() -> int:
                 out_dir=out_dir,
                 codename=args.device,
                 label=label,
+                image_name=image_name,
                 firmware_dir=firmware_dir,
             )
     else:
         with tempfile.TemporaryDirectory(prefix="meridian-fus-") as tmp:
-            stock_img = Path(tmp) / "stock_recovery.img"
-            print(f"[meridian] Streaming stock recovery.img from Samsung FUS ({model}/{region})...", flush=True)
-            fetch_stock_recovery.fetch_from_fus(model, region, stock_img, member_name="recovery.img")
+            stock_img = Path(tmp) / f"stock_{image_name}"
+            print(f"[meridian] Streaming stock {image_name} from Samsung FUS ({model}/{region})...", flush=True)
+            fetch_stock_recovery.fetch_from_fus(model, region, stock_img, member_name=image_name)
             pack_recovery(
                 magiskboot=magiskboot,
                 meridian_bin=meridian_bin,
@@ -282,6 +293,7 @@ def main() -> int:
                 out_dir=out_dir,
                 codename=args.device,
                 label=label,
+                image_name=image_name,
                 firmware_dir=firmware_dir,
             )
     return 0
