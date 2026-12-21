@@ -124,6 +124,14 @@ def pack_recovery(
                 )
                 print(f"[meridian] Patched {prop_entry} for root ADB", flush=True)
 
+        # Clean up any leftover TWRP UI resources if grafting onto a recovery base
+        subprocess.run(
+            [str(magiskboot), "cpio", str(ramdisk), "rm -r twres"],
+            cwd=str(work),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
         # Inject Meridian recovery binary and CJK font
         _run(
             [
@@ -160,7 +168,8 @@ def main() -> int:
     parser.add_argument("--device", default="dm3q", choices=sorted(DEVICE_PROFILES.keys()))
     parser.add_argument("--model", default="", help="Override Samsung model (e.g. SM-S9180)")
     parser.add_argument("--region", default="", help="Override Samsung CSC region (e.g. CHC)")
-    parser.add_argument("--stock-recovery", default="", help="Optional local stock recovery.img")
+    parser.add_argument("--stock-recovery", default="", help="Optional local stock/base recovery.img")
+    parser.add_argument("--base-tar", default="", help="Optional Odin .tar containing recovery.img")
     parser.add_argument("--meridian-bin", required=True, help="Path to static aarch64 meridian-recovery")
     parser.add_argument("--font", required=True, help="Path to TTF/OTF/TTC font file")
     parser.add_argument("--magiskboot", default="magiskboot", help="Path to magiskboot binary")
@@ -187,6 +196,22 @@ def main() -> int:
             codename=args.device,
             label=label,
         )
+    elif args.base_tar:
+        with tempfile.TemporaryDirectory(prefix="meridian-base-") as tmp:
+            stock_img = Path(tmp) / "recovery.img"
+            with tarfile.open(args.base_tar, "r:*") as tf:
+                member = next(m for m in tf.getmembers() if m.name.endswith("recovery.img"))
+                with tf.extractfile(member) as src, stock_img.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            pack_recovery(
+                magiskboot=magiskboot,
+                meridian_bin=meridian_bin,
+                font_path=font_path,
+                stock_recovery=stock_img,
+                out_dir=out_dir,
+                codename=args.device,
+                label=label,
+            )
     else:
         with tempfile.TemporaryDirectory(prefix="meridian-fus-") as tmp:
             stock_img = Path(tmp) / "stock_recovery.img"

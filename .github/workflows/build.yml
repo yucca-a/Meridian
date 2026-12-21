@@ -88,12 +88,36 @@ jobs:
           PY
           magiskboot --help || true
 
+      - name: Fetch device kernel/ramdisk base (fast)
+        env:
+          TARGET_DEVICE: ${{ github.event.inputs.device || 'dm3q' }}
+        run: |
+          case "$TARGET_DEVICE" in
+            dm1q) ASSET="TWRP-S23-dm1q-AP-Odin.tar" ;;
+            dm2q) ASSET="TWRP-S23Plus-dm2q-AP-Odin.tar" ;;
+            dm3q) ASSET="TWRP-S23Ultra-dm3q-AP-Odin.tar" ;;
+            e1q)  ASSET="TWRP-S24-e1q-AP-Odin.tar" ;;
+            e2q)  ASSET="TWRP-S24Plus-e2q-AP-Odin.tar" ;;
+            e3q)  ASSET="TWRP-S24Ultra-e3q-AP-Odin.tar" ;;
+            q6q)  ASSET="TWRP-Fold6-CHC-q6q-AP-Odin.tar" ;;
+            *)    ASSET="" ;;
+          esac
+          if [ -n "$ASSET" ]; then
+            curl -fsSL "https://github.com/yucca-a/Yucca-TWRP/releases/download/grafted-20261220/$ASSET" -o /tmp/base.tar
+            ls -lh /tmp/base.tar
+          fi
+
       - name: Pack Odin recovery image
         env:
           TARGET_DEVICE: ${{ github.event.inputs.device || 'dm3q' }}
         run: |
+          EXTRA_ARGS=""
+          if [ -f /tmp/base.tar ]; then
+            EXTRA_ARGS="--base-tar /tmp/base.tar"
+          fi
           python3 scripts/pack_meridian_recovery.py \
             --device "$TARGET_DEVICE" \
+            $EXTRA_ARGS \
             --meridian-bin target/aarch64-unknown-linux-musl/release/meridian-recovery \
             --font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
             --magiskboot /usr/local/bin/magiskboot \
