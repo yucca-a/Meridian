@@ -1,0 +1,11 @@
+[package]
+name = "meridian-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+tiny-skia = { workspace = true }
+ab_glyph = { workspace = true }
+meridian-core = { path = "../meridian-core" }

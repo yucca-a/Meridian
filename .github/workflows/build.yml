@@ -1,0 +1,125 @@
+name: Build Meridian Recovery
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Target Samsung device codename"
+        type: choice
+        default: dm3q
+        options:
+          - dm3q
+          - dm2q
+          - dm1q
+          - e3q
+          - e2q
+          - e1q
+          - q6q
+      publish_release:
+        description: "Upload Odin .tar to GitHub pre-release (meridian-dev)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-pack:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Meridian
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install build & packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            musl-tools \
+            lz4 \
+            fonts-wqy-microhei \
+            python3-pip \
+            unzip
+          python3 -m pip install --break-system-packages pycryptodome git+https://github.com/zacharee/samloader.git
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build static ARM64 meridian-recovery (musl)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --target aarch64-unknown-linux-musl -p meridian-recovery
+          ls -lh target/aarch64-unknown-linux-musl/release/meridian-recovery
+          file target/aarch64-unknown-linux-musl/release/meridian-recovery
+
+      - name: Fetch magiskboot
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, zipfile, pathlib
+          req = urllib.request.Request(
+              "https://api.github.com/repos/topjohnwu/Magisk/releases/latest",
+              headers={"User-Agent": "Meridian-CI"},
+          )
+          rel = json.loads(urllib.request.urlopen(req).read())
+          apk_url = next(a["browser_download_url"] for a in rel["assets"] if a["name"].endswith(".apk"))
+          urllib.request.urlretrieve(apk_url, "/tmp/magisk.apk")
+          with zipfile.ZipFile("/tmp/magisk.apk") as zf:
+              data = zf.read("lib/x86_64/libmagiskboot.so")
+          out = pathlib.Path("/usr/local/bin/magiskboot")
+          out.write_bytes(data)
+          out.chmod(0o755)
+          PY
+          magiskboot --help || true
+
+      - name: Pack Odin recovery image
+        env:
+          TARGET_DEVICE: ${{ github.event.inputs.device || 'dm3q' }}
+        run: |
+          python3 scripts/pack_meridian_recovery.py \
+            --device "$TARGET_DEVICE" \
+            --meridian-bin target/aarch64-unknown-linux-musl/release/meridian-recovery \
+            --font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
+            --magiskboot /usr/local/bin/magiskboot \
+            --out-dir dist
+          ls -lh dist/
+
+      - name: Upload Odin package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meridian-${{ github.event.inputs.device || 'dm3q' }}-odin
+          path: |
+            dist/*.tar
+            dist/*.sha256
+            dist/recovery.img
+            target/aarch64-unknown-linux-musl/release/meridian-recovery
+          retention-days: 14
+
+      - name: Publish pre-release (optional)
+        if: ${{ github.event.inputs.publish_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="meridian-dev"
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+              --prerelease --title "Meridian Recovery (Dev)" \
+              --notes "Automated Meridian Recovery development builds."
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*.tar dist/*.sha256 --clobber

@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+*.img
+*.tar
+*.lz4
+*.png
+.DS_Store

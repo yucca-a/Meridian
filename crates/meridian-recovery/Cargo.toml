@@ -1,0 +1,12 @@
+[package]
+name = "meridian-recovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+libc = { workspace = true }
+tiny-skia = { workspace = true }
+meridian-core = { path = "../meridian-core" }
+meridian-ui = { path = "../meridian-ui" }

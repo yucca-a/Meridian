@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Pack a static ARM64 meridian-recovery binary into a device's stock recovery.img
+and output an Odin-flashable AP .tar archive.
+
+Preserves 100% of the stock kernel, dtb, recovery_dtbo, vendor kernel modules,
+init scripts, adbd, and fastbootd; replaces only /system/bin/recovery, bundles
+the Meridian CJK font at /res/fonts/meridian.ttf, and enables root ADB for bring-up.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import fetch_stock_recovery
+
+DEVICE_PROFILES = {
+    "dm1q": ("SM-S9110", "CHC", "S23"),
+    "dm2q": ("SM-S9160", "CHC", "S23Plus"),
+    "dm3q": ("SM-S9180", "CHC", "S23Ultra"),
+    "e1q": ("SM-S9210", "CHC", "S24"),
+    "e2q": ("SM-S9260", "CHC", "S24Plus"),
+    "e3q": ("SM-S9280", "CHC", "S24Ultra"),
+    "q6q": ("SM-F9560", "CHC", "Fold6"),
+}
+
+ADB_PROP_OVERRIDES = {
+    "ro.adb.secure": "0",
+    "ro.debuggable": "1",
+    "ro.secure": "0",
+    "service.adb.root": "1",
+    "persist.sys.usb.config": "adb",
+}
+
+
+def _patch_props_text(text: str) -> str:
+    seen = set()
+    out_lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if "=" in stripped and not stripped.startswith("#"):
+            key = stripped.split("=", 1)[0].strip()
+            if key in ADB_PROP_OVERRIDES:
+                out_lines.append(f"{key}={ADB_PROP_OVERRIDES[key]}")
+                seen.add(key)
+                continue
+        out_lines.append(line)
+    for k, v in ADB_PROP_OVERRIDES.items():
+        if k not in seen:
+            out_lines.append(f"{k}={v}")
+    return "\n".join(out_lines) + "\n"
+
+
+def _patch_header_permissive(header_path: Path) -> None:
+    if not header_path.is_file():
+        return
+    lines = header_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    changed = False
+    for idx, line in enumerate(lines):
+        if line.startswith("cmdline="):
+            if "androidboot.selinux=permissive" not in line:
+                lines[idx] = f"{line} androidboot.selinux=permissive".strip()
+                changed = True
+            break
+    if changed:
+        header_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    print(f"+ {' '.join(cmd)}", flush=True)
+    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=check)
+
+
+def pack_recovery(
+    *,
+    magiskboot: Path,
+    meridian_bin: Path,
+    font_path: Path,
+    stock_recovery: Path,
+    out_dir: Path,
+    codename: str,
+    label: str,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="meridian-pack-") as tmp:
+        work = Path(tmp)
+        stock_copy = work / "stock_recovery.img"
+        shutil.copy2(stock_recovery, stock_copy)
+
+        _run([str(magiskboot), "unpack", "-h", str(stock_copy)], cwd=work)
+
+        ramdisk = work / "ramdisk.cpio"
+        if not ramdisk.is_file():
+            raise RuntimeError("magiskboot unpack did not produce ramdisk.cpio")
+
+        _patch_header_permissive(work / "header")
+
+        # Patch prop.default / system/etc/prop.default for root ADB if present
+        for prop_entry in ("prop.default", "default.prop", "system/etc/prop.default"):
+            extracted = work / "prop.tmp"
+            if extracted.exists():
+                extracted.unlink()
+            res = subprocess.run(
+                [str(magiskboot), "cpio", str(ramdisk), f"extract {prop_entry} {extracted}"],
+                cwd=str(work),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if res.returncode == 0 and extracted.is_file():
+                patched = _patch_props_text(extracted.read_text(encoding="utf-8", errors="ignore"))
+                extracted.write_text(patched, encoding="utf-8")
+                _run(
+                    [str(magiskboot), "cpio", str(ramdisk), f"add 0644 {prop_entry} {extracted}"],
+                    cwd=work,
+                )
+                print(f"[meridian] Patched {prop_entry} for root ADB", flush=True)
+
+        # Inject Meridian recovery binary and CJK font
+        _run(
+            [
+                str(magiskboot),
+                "cpio",
+                str(ramdisk),
+                f"add 0755 system/bin/recovery {meridian_bin}",
+                "mkdir 0755 res",
+                "mkdir 0755 res/fonts",
+                f"add 0644 res/fonts/meridian.ttf {font_path}",
+            ],
+            cwd=work,
+        )
+
+        out_img = out_dir / "recovery.img"
+        _run([str(magiskboot), "repack", str(stock_copy), str(out_img)], cwd=work)
+
+        tar_name = f"Meridian-{label}-{codename}-AP-Odin.tar"
+        tar_path = out_dir / tar_name
+        with tarfile.open(tar_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+            tf.add(out_img, arcname="recovery.img")
+
+        sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+        (out_dir / f"{tar_name}.sha256").write_text(f"{sha}  {tar_name}\n", encoding="utf-8")
+        print(
+            f"[meridian] Built {tar_path.name} ({tar_path.stat().st_size / 1048576:.2f} MiB) sha256={sha[:16]}...",
+            flush=True,
+        )
+        return tar_path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Pack Meridian Recovery into Odin AP .tar")
+    parser.add_argument("--device", default="dm3q", choices=sorted(DEVICE_PROFILES.keys()))
+    parser.add_argument("--model", default="", help="Override Samsung model (e.g. SM-S9180)")
+    parser.add_argument("--region", default="", help="Override Samsung CSC region (e.g. CHC)")
+    parser.add_argument("--stock-recovery", default="", help="Optional local stock recovery.img")
+    parser.add_argument("--meridian-bin", required=True, help="Path to static aarch64 meridian-recovery")
+    parser.add_argument("--font", required=True, help="Path to TTF/OTF/TTC font file")
+    parser.add_argument("--magiskboot", default="magiskboot", help="Path to magiskboot binary")
+    parser.add_argument("--out-dir", required=True, help="Output directory")
+    args = parser.parse_args()
+
+    default_model, default_region, label = DEVICE_PROFILES[args.device]
+    model = args.model or default_model
+    region = args.region or default_region
+
+    meridian_bin = Path(args.meridian_bin).resolve()
+    font_path = Path(args.font).resolve()
+    magiskboot = Path(shutil.which(args.magiskboot) or args.magiskboot).resolve()
+    out_dir = Path(args.out_dir).resolve()
+
+    if args.stock_recovery:
+        stock_img = Path(args.stock_recovery).resolve()
+        pack_recovery(
+            magiskboot=magiskboot,
+            meridian_bin=meridian_bin,
+            font_path=font_path,
+            stock_recovery=stock_img,
+            out_dir=out_dir,
+            codename=args.device,
+            label=label,
+        )
+    else:
+        with tempfile.TemporaryDirectory(prefix="meridian-fus-") as tmp:
+            stock_img = Path(tmp) / "stock_recovery.img"
+            print(f"[meridian] Streaming stock recovery.img from Samsung FUS ({model}/{region})...", flush=True)
+            fetch_stock_recovery.fetch_from_fus(model, region, stock_img, member_name="recovery.img")
+            pack_recovery(
+                magiskboot=magiskboot,
+                meridian_bin=meridian_bin,
+                font_path=font_path,
+                stock_recovery=stock_img,
+                out_dir=out_dir,
+                codename=args.device,
+                label=label,
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
