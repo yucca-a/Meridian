@@ -356,11 +356,24 @@ impl TouchInput {
 pub struct Haptics {
     file: Option<File>,
     device_name: String,
+    fw_status: String,
     effect_id: i16,
 }
 
 impl Haptics {
     pub fn open() -> Self {
+        // Trigger Samsung CS40L26 DSP firmware load if sysfs node is present and unloaded
+        let mut fw_status = String::from("n/a");
+        let fw_node = std::path::Path::new("/sys/class/sec_vib_inputff/control/firmware_load");
+        if fw_node.exists() {
+            let cur = std::fs::read_to_string(fw_node).unwrap_or_default();
+            if cur.trim() == "0" {
+                let _ = std::fs::write(fw_node, "1");
+            }
+            fw_status = std::fs::read_to_string(fw_node)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "err".into());
+        }
         if let Ok(entries) = std::fs::read_dir("/dev/input") {
             for e in entries.flatten() {
                 let path = e.path();
@@ -385,6 +398,7 @@ impl Haptics {
                         return Self {
                             file: Some(file),
                             device_name: raw_name,
+                            fw_status,
                             effect_id: -1,
                         };
                     }
@@ -394,12 +408,13 @@ impl Haptics {
         Self {
             file: None,
             device_name: "none".into(),
+            fw_status,
             effect_id: -1,
         }
     }
 
-    pub fn device_name(&self) -> &str {
-        &self.device_name
+    pub fn device_name(&self) -> String {
+        format!("{} (fw_load={})", self.device_name, self.fw_status)
     }
 
     pub fn pulse(&mut self, strength_pct: u8, duration_ms: u16) {

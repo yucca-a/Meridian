@@ -1190,7 +1190,7 @@ impl Display {
                 Display::Fb(fb)
             }
         };
-        set_backlight_percent(65);
+        set_backlight_percent(22);
         Ok(disp)
     }
 
@@ -1253,7 +1253,16 @@ pub fn set_backlight_percent(pct: u32) {
                     if pct == 0 {
                         let _ = std::fs::write(&cur_path, "0");
                     } else {
-                        let target = ((max_val as u64 * pct.min(100) as u64) / 100).max(1) as u32;
+                        // Perceptual OLED gamma curve (gamma = 2.4) so 1% hits true hardware min=1
+                        // (matching Android system minimum) and 22% gives a comfortable ~17/612 indoor level.
+                        let norm = (pct.clamp(1, 100) as f32) / 100.0;
+                        let target = if pct <= 1 {
+                            1u32
+                        } else {
+                            (1.0 + (max_val.saturating_sub(1) as f32) * norm.powf(2.4))
+                                .round()
+                                .clamp(1.0, max_val as f32) as u32
+                        };
                         let _ = std::fs::write(&power_path, "0");
                         let _ = std::fs::write(&cur_path, target.to_string());
                     }

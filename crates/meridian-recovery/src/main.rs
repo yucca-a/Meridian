@@ -901,7 +901,7 @@ fn detect_default_skin() -> SkinStyle {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.6.0 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.6.1 starting (AGPL-3.0)");
     configure_cpu_power_management();
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();

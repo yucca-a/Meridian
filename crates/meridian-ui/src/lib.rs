@@ -161,7 +161,7 @@ impl Default for App {
                 "Meridian Shell v0.5.0 (AGPL-3.0)".into(),
                 "点击下方快捷命令或软键盘输入 Shell 指令".into(),
             ],
-            brightness_pct: 65,
+            brightness_pct: 22,
             haptic_pct: 60,
             haptic_enabled: true,
             screen_asleep: false,
@@ -198,7 +198,7 @@ impl App {
         if self.quick_panel_open {
             if let Some(s) = self.brightness_slider {
                 if x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h {
-                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.05, 1.0) * 100.0).round() as u8;
+                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.01, 1.0) * 100.0).round().max(1.0) as u8;
                     self.brightness_pct = pct.clamp(5, 100);
                     backend.set_brightness(self.brightness_pct);
                     if self.haptic_enabled {
@@ -280,7 +280,7 @@ impl App {
                 backend.set_brightness(0);
             }
             Action::SetBrightness(pct) => {
-                self.brightness_pct = pct.clamp(5, 100);
+                self.brightness_pct = pct.clamp(1, 100);
                 backend.set_brightness(self.brightness_pct);
             }
             Action::SetHaptic(pct) => {
@@ -480,7 +480,7 @@ impl App {
                     && start_y >= s.y - 16.0
                     && start_y <= s.y + s.h + 16.0
                 {
-                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.05, 1.0) * 100.0).round() as u8;
+                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.01, 1.0) * 100.0).round().max(1.0) as u8;
                     if pct != self.brightness_pct {
                         self.brightness_pct = pct;
                         backend.set_brightness(self.brightness_pct);
@@ -1529,7 +1529,7 @@ impl App {
         let ver_h = c.dp(64.0);
         c.fill_round_rect(pad, y, cw, ver_h, r, pal.card);
         c.draw_text("Meridian Recovery", pad + c.dp(18.0), y + c.dp(13.0), c.dp(15.0), pal.text_primary, false);
-        c.draw_text("v0.6.0 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
+        c.draw_text("v0.6.1 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
         self.hitboxes.push(HitBox {
             x: pad,
             y,
