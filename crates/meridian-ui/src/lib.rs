@@ -20,6 +20,8 @@ pub enum Page {
     Tools,
     Terminal,
     Avb,
+    Modules,
+    Backup,
     About,
     Reboot,
     Settings,
@@ -49,6 +51,12 @@ pub enum Action {
     DeleteFile(PathBuf),
     ExportLogs,
     ToggleSelinux,
+    ToggleMtp,
+    ToggleModule(String),
+    RemoveModule(String),
+    ToggleBackupPart(String),
+    CreateBackup,
+    RestoreBackup(PathBuf),
     TermKey(&'static str),
     TermBackspace,
     TermExec,
@@ -91,7 +99,8 @@ pub struct App {
     pub qp_dragging: bool,
     pub qp_backdrop: Option<Vec<u8>>,
     pub qp_sheet: Option<Pixmap>,
-    pub qp_sheet_key: Option<(u32, u32, u8, u8, bool, ColorMode, SkinStyle, String)>,
+    pub qp_sheet_key: Option<(u32, u32, u8, u8, bool, bool, ColorMode, SkinStyle, String)>,
+    pub backup_selected: Vec<String>,
     pub edge_back_side: i8, // -1 left, 1 right, 0 none
     pub edge_back_y: f32,
     pub edge_back_progress: f32,
@@ -134,6 +143,13 @@ impl Default for App {
             qp_backdrop: None,
             qp_sheet: None,
             qp_sheet_key: None,
+            backup_selected: vec![
+                "boot".into(),
+                "init_boot".into(),
+                "recovery".into(),
+                "efs".into(),
+                "sec_efs".into(),
+            ],
             edge_back_side: 0,
             edge_back_y: 0.0,
             edge_back_progress: 0.0,
@@ -300,6 +316,40 @@ impl App {
             Action::ToggleSelinux => match backend.toggle_selinux() {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("SELinux 切换失败: {e}")),
+            },
+            Action::ToggleMtp => match backend.toggle_mtp() {
+                Ok(on) => {
+                    self.qp_sheet_key = None;
+                    self.toast = Some(if on {
+                        "MTP 文件传输已开启 (mtp,adb)".into()
+                    } else {
+                        "MTP 文件传输已关闭 (仅 ADB)".into()
+                    });
+                }
+                Err(e) => self.toast = Some(format!("MTP 切换失败: {e}")),
+            },
+            Action::ToggleModule(id) => match backend.toggle_module(&id) {
+                Ok(en) => self.toast = Some(format!("模块 {} {}", id, if en { "已启用" } else { "已禁用" })),
+                Err(e) => self.toast = Some(format!("操作失败: {e}")),
+            },
+            Action::RemoveModule(id) => match backend.remove_module(&id) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("卸载失败: {e}")),
+            },
+            Action::ToggleBackupPart(name) => {
+                if let Some(pos) = self.backup_selected.iter().position(|x| x == &name) {
+                    self.backup_selected.remove(pos);
+                } else {
+                    self.backup_selected.push(name);
+                }
+            }
+            Action::CreateBackup => match backend.create_backup(&self.backup_selected) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("备份失败: {e}")),
+            },
+            Action::RestoreBackup(dir) => match backend.restore_backup(&dir) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("恢复失败: {e}")),
             },
             Action::TermKey(s) => {
                 if self.term_input.len() < 96 {
@@ -665,9 +715,11 @@ impl App {
                 Page::Files => self.render_files(&mut c, &pal, backend),
                 Page::Wipe => self.render_wipe(&mut c, &pal),
                 Page::Mount => self.render_mount(&mut c, &pal, backend),
-                Page::Tools => self.render_tools(&mut c, &pal, &info),
+                Page::Tools => self.render_tools(&mut c, &pal, &info, backend),
                 Page::Terminal => self.render_terminal(&mut c, &pal),
                 Page::Avb => self.render_avb(&mut c, &pal, backend),
+                Page::Modules => self.render_modules(&mut c, &pal, backend),
+                Page::Backup => self.render_backup(&mut c, &pal, backend),
                 Page::About => self.render_about(&mut c, &pal, &info, advice),
                 Page::Reboot => self.render_reboot(&mut c, &pal),
                 Page::Settings => self.render_settings(&mut c, &pal, &info),
@@ -682,7 +734,8 @@ impl App {
 
         // Layer 3: Ultra-fast cached Quick Panel sheet + fused integer dim composite
         if qp_active {
-            self.render_quick_panel_fast(pixmap, fonts, &pal, &info, &clock, &date_zh, self.qp_anim);
+            let mtp_on = backend.mtp_enabled();
+            self.render_quick_panel_fast(pixmap, fonts, &pal, &info, &clock, &date_zh, self.qp_anim, mtp_on);
         }
 
         let mut c = Canvas::new(pixmap, fonts);
@@ -875,6 +928,7 @@ impl App {
         clock: &str,
         date_zh: &str,
         anim: f32,
+        mtp_on: bool,
     ) {
         let pw = pixmap.width();
         let ph = pixmap.height();
@@ -894,6 +948,7 @@ impl App {
             self.brightness_pct,
             self.haptic_pct,
             self.haptic_enabled,
+            mtp_on,
             self.mode,
             self.skin,
             clock.to_string(),
@@ -902,7 +957,7 @@ impl App {
             if let Some(mut sheet_pm) = Pixmap::new(pw, sheet_h_px) {
                 sheet_pm.fill(Color::TRANSPARENT);
                 let mut sc = Canvas::new(&mut sheet_pm, fonts);
-                self.paint_quick_panel_sheet(&mut sc, pal, info, clock, date_zh, sheet_h);
+                self.paint_quick_panel_sheet(&mut sc, pal, info, clock, date_zh, sheet_h, mtp_on);
                 self.qp_sheet = Some(sheet_pm);
                 self.qp_sheet_key = Some(key);
             }
@@ -1001,12 +1056,12 @@ impl App {
             let actions = [
                 Action::ToggleColorMode,
                 Action::ToggleHaptic,
-                Action::Navigate(Page::Mount),
+                Action::ToggleMtp,
+                Action::Navigate(Page::Modules),
                 Action::Navigate(Page::Files),
                 Action::Navigate(Page::Terminal),
                 Action::TakeScreenshot,
                 Action::SleepScreen,
-                Action::Navigate(Page::Settings),
             ];
             let cols = 4usize;
             let pad_x = dp(20.0);
@@ -1038,6 +1093,7 @@ impl App {
         clock: &str,
         date_zh: &str,
         sheet_h: f32,
+        mtp_on: bool,
     ) {
         let w = c.pixmap.width() as f32;
         let sheet_bg = if pal.is_dark {
@@ -1055,12 +1111,12 @@ impl App {
         let tiles: [(IconKind, &str, bool); 8] = [
             (if pal.is_dark { IconKind::Sun } else { IconKind::Moon }, if pal.is_dark { "深色" } else { "浅色" }, pal.is_dark),
             (IconKind::Vibrate, "震动", self.haptic_enabled),
-            (IconKind::Mount, "分区挂载", false),
+            (IconKind::Mount, "MTP 传输", mtp_on),
+            (IconKind::Shield, "模块管理", false),
             (IconKind::Files, "文件管理", false),
             (IconKind::Tools, "终端", false),
             (IconKind::Camera, "截屏", false),
             (IconKind::Reboot, "熄屏", false),
-            (IconKind::Settings, "设置", false),
         ];
 
         let cols = 4usize;
@@ -1218,6 +1274,13 @@ impl App {
                     Action::Navigate(Page::Install),
                 ),
                 (
+                    IconKind::Shield,
+                    Color::from_rgba8(99, 102, 241, 255),
+                    "备份与恢复",
+                    "备份/还原 Boot、Init Boot、Recovery 与 EFS",
+                    Action::Navigate(Page::Backup),
+                ),
+                (
                     IconKind::Wipe,
                     Color::from_rgba8(242, 140, 40, 255),
                     "清除与格式化",
@@ -1247,7 +1310,7 @@ impl App {
                     IconKind::Tools,
                     Color::from_rgba8(123, 97, 255, 255),
                     "高级工具",
-                    "终端、AVB、SELinux、文件系统与日志导出",
+                    "模块管理、MTP、终端、AVB、SELinux 与日志",
                     Action::Navigate(Page::Tools),
                 ),
                 (
@@ -1466,7 +1529,7 @@ impl App {
         let ver_h = c.dp(64.0);
         c.fill_round_rect(pad, y, cw, ver_h, r, pal.card);
         c.draw_text("Meridian Recovery", pad + c.dp(18.0), y + c.dp(13.0), c.dp(15.0), pal.text_primary, false);
-        c.draw_text("v0.5.3 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
+        c.draw_text("v0.6.0 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
         self.hitboxes.push(HitBox {
             x: pad,
             y,
@@ -1490,10 +1553,15 @@ impl App {
         self.render_sub_header_overlay(c, pal, "关于设备");
     }
 
-    fn render_tools(&mut self, c: &mut Canvas, pal: &Palette, info: &DeviceInfo) {
+    fn render_tools(&mut self, c: &mut Canvas, pal: &Palette, info: &DeviceInfo, backend: &dyn PlatformBackend) {
         let mut y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let mtp_sub = if backend.mtp_enabled() {
+            "当前：已开启（USB 电脑直传文件）"
+        } else {
+            "当前：已关闭（点击开启 MTP）"
+        };
 
         y = self.render_settings_group(
             c,
@@ -1502,6 +1570,20 @@ impl App {
             y,
             cw,
             &[
+                (
+                    IconKind::Shield,
+                    Color::from_rgba8(99, 102, 241, 255),
+                    "Magisk / KernelSU 模块管理",
+                    "救砖禁用、启用或卸载 /data/adb/modules 模块",
+                    Action::Navigate(Page::Modules),
+                ),
+                (
+                    IconKind::Mount,
+                    Color::from_rgba8(14, 165, 233, 255),
+                    "MTP 文件传输开关",
+                    mtp_sub,
+                    Action::ToggleMtp,
+                ),
                 (
                     IconKind::Tools,
                     Color::from_rgba8(75, 85, 99, 255),
@@ -1973,5 +2055,124 @@ impl App {
                 ),
             ],
         );
+    }
+
+    fn render_modules(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
+        let mut y = self.sub_content_y(c);
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+        let mods = backend.list_modules();
+
+        if mods.is_empty() {
+            c.fill_round_rect(pad, y, cw, c.dp(88.0), r, pal.card);
+            c.draw_text("未检测到已安装模块", pad + c.dp(18.0), y + c.dp(20.0), c.dp(15.5), pal.text_primary, true);
+            c.draw_text("扫描路径：/data/adb/modules（兼容 Magisk / KernelSU / APatch）", pad + c.dp(18.0), y + c.dp(46.0), c.dp(12.0), pal.text_secondary, false);
+        } else {
+            let row_h = c.dp(74.0);
+            c.fill_round_rect(pad, y, cw, row_h * mods.len() as f32, r, pal.card);
+            for (i, m) in mods.iter().enumerate() {
+                let ry = y + i as f32 * row_h;
+                if i > 0 {
+                    c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+                }
+                let title: String = m.name.chars().take(20).collect();
+                let sub = format!("{} · {}", m.version, if m.pending_remove { "待卸载" } else if m.author.is_empty() { &m.id } else { &m.author });
+                c.draw_text(&title, pad + c.dp(18.0), ry + c.dp(14.0), c.dp(15.0), pal.text_primary, true);
+                c.draw_text(&sub, pad + c.dp(18.0), ry + c.dp(40.0), c.dp(12.0), pal.text_secondary, false);
+
+                // Enable/Disable pill
+                let pill_w = c.dp(56.0);
+                let pill_h = c.dp(28.0);
+                let px = pad + cw - pill_w - c.dp(66.0);
+                let py = ry + (row_h - pill_h) * 0.5;
+                let pbg = if m.enabled { pal.accent } else { pal.card_alt };
+                let pfg = if m.enabled { Color::WHITE } else { pal.text_secondary };
+                c.fill_round_rect(px, py, pill_w, pill_h, pill_h * 0.5, pbg);
+                c.draw_text_centered(if m.enabled { "启用" } else { "禁用" }, px + pill_w * 0.5, py + c.dp(7.0), c.dp(11.5), pfg, true);
+                self.hitboxes.push(HitBox { x: px, y: py, w: pill_w, h: pill_h, action: Action::ToggleModule(m.id.clone()) });
+
+                // Remove pill
+                let rx = pad + cw - c.dp(58.0);
+                let rbg = if m.pending_remove { pal.danger } else { pal.card_alt };
+                let rfg = if m.pending_remove { Color::WHITE } else { pal.danger };
+                c.fill_round_rect(rx, py, c.dp(44.0), pill_h, pill_h * 0.5, rbg);
+                c.draw_text_centered("删", rx + c.dp(22.0), py + c.dp(7.0), c.dp(11.5), rfg, true);
+                self.hitboxes.push(HitBox { x: rx, y: py, w: c.dp(44.0), h: pill_h, action: Action::RemoveModule(m.id.clone()) });
+            }
+            y += row_h * mods.len() as f32 + c.dp(14.0);
+            let _ = y;
+        }
+        self.render_sub_header_overlay(c, pal, "模块管理");
+    }
+
+    fn render_backup(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
+        let mut y = self.sub_content_y(c);
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+
+        // Section 1: Selectable Partitions to Backup
+        let parts = backend.backup_partitions_info();
+        let row_h = c.dp(58.0);
+        if !parts.is_empty() {
+            c.fill_round_rect(pad, y, cw, row_h * parts.len() as f32, r, pal.card);
+            for (i, p) in parts.iter().enumerate() {
+                let ry = y + i as f32 * row_h;
+                if i > 0 {
+                    c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+                }
+                let selected = self.backup_selected.iter().any(|s| s == &p.name);
+                c.draw_text(&p.label, pad + c.dp(18.0), ry + c.dp(10.0), c.dp(14.5), pal.text_primary, false);
+                c.draw_text(&format!("{} · {} MB", p.name, p.size_mb), pad + c.dp(18.0), ry + c.dp(32.0), c.dp(11.8), pal.text_secondary, false);
+
+                let sw = c.dp(40.0);
+                let sh = c.dp(22.0);
+                let sx = pad + cw - sw - c.dp(16.0);
+                let sy = ry + (row_h - sh) * 0.5;
+                c.fill_round_rect(sx, sy, sw, sh, sh * 0.5, if selected { pal.accent } else { pal.switch_off });
+                let knob_x = if selected { sx + sw - sh * 0.5 } else { sx + sh * 0.5 };
+                c.fill_circle(knob_x, sy + sh * 0.5, sh * 0.38, Color::WHITE);
+                self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::ToggleBackupPart(p.name.clone()) });
+            }
+            y += row_h * parts.len() as f32 + c.dp(14.0);
+        }
+
+        // Primary Create Backup button
+        let btn_h = c.dp(50.0);
+        c.fill_round_rect(pad, y, cw, btn_h, c.dp(25.0), pal.accent);
+        c.draw_text_centered(
+            &format!("立即备份已选分区 ({})", self.backup_selected.len()),
+            pad + cw * 0.5,
+            y + c.dp(15.0),
+            c.dp(15.0),
+            Color::WHITE,
+            true,
+        );
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: btn_h, action: Action::CreateBackup });
+        y += btn_h + c.dp(18.0);
+
+        // Section 2: Existing Backup Snapshots
+        let snaps = backend.list_backups();
+        c.draw_text("已有备份（点击一键恢复）", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
+        y += c.dp(22.0);
+        if snaps.is_empty() {
+            c.fill_round_rect(pad, y, cw, c.dp(62.0), r, pal.card);
+            c.draw_text("暂无本地备份快照（将保存在 /sdcard/Meridian/Backups）", pad + c.dp(18.0), y + c.dp(21.0), c.dp(12.2), pal.text_secondary, false);
+        } else {
+            let sh = c.dp(64.0);
+            c.fill_round_rect(pad, y, cw, sh * snaps.len() as f32, r, pal.card);
+            for (i, s) in snaps.iter().enumerate() {
+                let ry = y + i as f32 * sh;
+                if i > 0 {
+                    c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+                }
+                c.draw_text(&s.name, pad + c.dp(18.0), ry + c.dp(12.0), c.dp(14.5), pal.text_primary, true);
+                c.draw_text(&s.summary, pad + c.dp(18.0), ry + c.dp(35.0), c.dp(11.8), pal.text_secondary, false);
+                draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), ry + sh * 0.5, c.dp(13.0), pal.text_muted);
+                self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: sh, action: Action::RestoreBackup(s.path.clone()) });
+            }
+        }
+        self.render_sub_header_overlay(c, pal, "备份与恢复");
     }
 }

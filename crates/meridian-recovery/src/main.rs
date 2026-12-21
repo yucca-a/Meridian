@@ -4,8 +4,12 @@ mod input;
 use anyhow::Result;
 use display::{set_backlight_percent, Display};
 use input::{Haptics, HardwareKey, InputAction, TouchInput};
-use meridian_core::{DeviceInfo, FileEntry, PartitionEntry, PlatformBackend, RebootTarget};
+use meridian_core::{
+    BackupPartition, BackupSnapshot, DeviceInfo, FileEntry, ModuleEntry, PartitionEntry,
+    PlatformBackend, RebootTarget,
+};
 use meridian_ui::canvas::FontPack;
+use meridian_ui::theme::SkinStyle;
 use meridian_ui::{App, Page};
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -591,6 +595,243 @@ impl PlatformBackend for AndroidBackend {
             ("VBMeta 块设备".into(), vb_exists.into()),
         ]
     }
+
+    fn mtp_enabled(&self) -> bool {
+        Command::new("getprop")
+            .arg("sys.usb.config")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("mtp"))
+            .unwrap_or(false)
+    }
+
+    fn toggle_mtp(&mut self) -> Result<bool> {
+        let next = !self.mtp_enabled();
+        let target = if next { "mtp,adb" } else { "adb" };
+        let _ = Command::new("setprop").args(["sys.usb.config", target]).status();
+        let _ = Command::new("setprop").args(["persist.sys.usb.config", target]).status();
+        log_line(&format!("USB MTP toggled -> {target}"));
+        Ok(next)
+    }
+
+    fn list_modules(&self) -> Vec<ModuleEntry> {
+        let mut out = Vec::new();
+        let dir = Path::new("/data/adb/modules");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return out;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let id = e.file_name().to_string_lossy().to_string();
+            let mut name = id.clone();
+            let mut version = String::new();
+            let mut author = String::new();
+            if let Ok(prop) = std::fs::read_to_string(p.join("module.prop")) {
+                for line in prop.lines() {
+                    if let Some(v) = line.strip_prefix("name=") {
+                        name = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("version=") {
+                        version = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("author=") {
+                        author = v.trim().to_string();
+                    }
+                }
+            }
+            out.push(ModuleEntry {
+                id,
+                name,
+                version,
+                author,
+                enabled: !p.join("disable").exists(),
+                pending_remove: p.join("remove").exists(),
+            });
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out
+    }
+
+    fn toggle_module(&mut self, id: &str) -> Result<bool> {
+        let dis = Path::new("/data/adb/modules").join(id).join("disable");
+        if dis.exists() {
+            std::fs::remove_file(&dis)?;
+            Ok(true)
+        } else {
+            std::fs::write(&dis, b"")?;
+            Ok(false)
+        }
+    }
+
+    fn remove_module(&mut self, id: &str) -> Result<String> {
+        let mod_dir = Path::new("/data/adb/modules").join(id);
+        let rem = mod_dir.join("remove");
+        if rem.exists() {
+            std::fs::remove_dir_all(&mod_dir)?;
+            Ok(format!("已彻底删除模块 {id}"))
+        } else {
+            std::fs::write(&rem, b"")?;
+            Ok(format!("已标记卸载 {id}（再次点击将立即删除）"))
+        }
+    }
+
+    fn backup_partitions_info(&self) -> Vec<BackupPartition> {
+        let slot = Command::new("getprop")
+            .arg("ro.boot.slot_suffix")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let candidates = [
+            ("boot", "内核 Boot"),
+            ("init_boot", "Init Boot (Root)"),
+            ("recovery", "Recovery"),
+            ("vendor_boot", "Vendor Boot"),
+            ("dtbo", "DTBO 设备树"),
+            ("efs", "EFS 基带校准"),
+            ("sec_efs", "Sec EFS 安全校准"),
+            ("vbmeta", "VBMeta 校验分区"),
+        ];
+        let mut out = Vec::new();
+        for (name, label) in candidates {
+            let p_slot = Path::new("/dev/block/by-name").join(format!("{name}{slot}"));
+            let p_plain = Path::new("/dev/block/by-name").join(name);
+            let path = if !slot.is_empty() && p_slot.exists() {
+                p_slot
+            } else if p_plain.exists() {
+                p_plain
+            } else {
+                continue;
+            };
+            let mut size_mb = 0u64;
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                if let Some(dev_name) = canon.file_name().and_then(|n| n.to_str()) {
+                    let sys = format!("/sys/class/block/{dev_name}/size");
+                    if let Ok(s) = std::fs::read_to_string(&sys) {
+                        if let Ok(sectors) = s.trim().parse::<u64>() {
+                            size_mb = (sectors * 512) / (1024 * 1024);
+                        }
+                    }
+                }
+            }
+            out.push(BackupPartition {
+                name: name.into(),
+                label: label.into(),
+                block_path: path,
+                size_mb: size_mb.max(1),
+            });
+        }
+        out
+    }
+
+    fn create_backup(&mut self, names: &[String]) -> Result<String> {
+        use std::io::{Read, Write};
+        if names.is_empty() {
+            anyhow::bail!("请先选择至少一个分区");
+        }
+        let parts = self.backup_partitions_info();
+        let ts = chrono::Utc::now()
+            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+            .format("%Y%m%d-%H%M%S")
+            .to_string();
+        let root = if Path::new("/data/media/0").is_dir() {
+            Path::new("/data/media/0/Meridian/Backups").join(&ts)
+        } else {
+            Path::new("/tmp/meridian_backups").join(&ts)
+        };
+        std::fs::create_dir_all(&root)?;
+        let mut backed = 0usize;
+        let mut buf = vec![0u8; 65536];
+        for p in parts {
+            if !names.iter().any(|n| n == &p.name) {
+                continue;
+            }
+            let mut src = std::fs::File::open(&p.block_path)?;
+            let mut dst = std::fs::File::create(root.join(format!("{}.img", p.name)))?;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n])?;
+            }
+            dst.sync_all()?;
+            backed += 1;
+        }
+        Ok(format!("已备份 {backed} 个分区到 Meridian/Backups/{ts}"))
+    }
+
+    fn list_backups(&self) -> Vec<BackupSnapshot> {
+        let mut out = Vec::new();
+        let base = Path::new("/data/media/0/Meridian/Backups");
+        let Ok(entries) = std::fs::read_dir(base) else {
+            return out;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let mut imgs = Vec::new();
+            let mut total_mb = 0u64;
+            if let Ok(sub) = std::fs::read_dir(&p) {
+                for f in sub.flatten() {
+                    let fp = f.path();
+                    if fp.extension().and_then(|s| s.to_str()) == Some("img") {
+                        if let Some(stem) = fp.file_stem().and_then(|s| s.to_str()) {
+                            imgs.push(stem.to_string());
+                        }
+                        if let Ok(m) = f.metadata() {
+                            total_mb += m.len() / (1024 * 1024);
+                        }
+                    }
+                }
+            }
+            if !imgs.is_empty() {
+                imgs.sort();
+                out.push(BackupSnapshot {
+                    name,
+                    path: p,
+                    summary: format!("{} ({} MB)", imgs.join(", "), total_mb),
+                });
+            }
+        }
+        out.sort_by(|a, b| b.name.cmp(&a.name));
+        out
+    }
+
+    fn restore_backup(&mut self, dir: &Path) -> Result<String> {
+        use std::io::{Read, Write};
+        let parts = self.backup_partitions_info();
+        let mut restored = 0usize;
+        let mut buf = vec![0u8; 65536];
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let fp = e.path();
+            if fp.extension().and_then(|s| s.to_str()) != Some("img") {
+                continue;
+            }
+            let Some(stem) = fp.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(target) = parts.iter().find(|p| p.name == stem) {
+                let mut src = std::fs::File::open(&fp)?;
+                let mut dst = OpenOptions::new().write(true).open(&target.block_path)?;
+                loop {
+                    let n = src.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n])?;
+                }
+                dst.sync_all()?;
+                restored += 1;
+            }
+        }
+        Ok(format!("已恢复 {restored} 个分区镜像"))
+    }
 }
 
 fn configure_cpu_power_management() {
@@ -645,8 +886,22 @@ fn auto_mount_data() {
     }
 }
 
+fn detect_default_skin() -> SkinStyle {
+    let brand = Command::new("getprop")
+        .arg("ro.product.brand")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
+        .unwrap_or_default();
+    if brand.contains("oneplus") || brand.contains("oplus") || brand.contains("realme") {
+        SkinStyle::OxygenOs
+    } else {
+        SkinStyle::OneUi
+    }
+}
+
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.5.3 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.6.0 starting (AGPL-3.0)");
     configure_cpu_power_management();
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
@@ -664,7 +919,9 @@ fn run() -> Result<()> {
     let fonts = FontPack::load_system_or_path(None)?;
     log_line("font pack loaded");
 
-    let mut backend = AndroidBackend::new(Haptics::open());
+    let haptics = Haptics::open();
+    log_line(&format!("haptics opened: {}", haptics.device_name()));
+    let mut backend = AndroidBackend::new(haptics);
     let mut input = TouchInput::open_all(display.width(), display.height());
     log_line(&format!("input devices: {}", input.summary()));
 
@@ -674,6 +931,7 @@ fn run() -> Result<()> {
 
     let mut app = App {
         page: Page::Splash,
+        skin: detect_default_skin(),
         ..App::default()
     };
     app.render(&mut pixmap, &fonts, &backend);

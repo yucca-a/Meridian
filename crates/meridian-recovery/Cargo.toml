@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+chrono = { workspace = true }
 libc = { workspace = true }
 tiny-skia = { workspace = true, features = ["png-format"] }
 meridian-core = { path = "../meridian-core" }

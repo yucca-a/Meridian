@@ -59,6 +59,9 @@ const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 const EV_FF: u16 = 0x15;
 const FF_RUMBLE: u16 = 0x50;
+const FF_PERIODIC: u16 = 0x51;
+const FF_SQUARE: u16 = 0x5d;
+const FF_GAIN: u16 = 0x60;
 
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
@@ -348,9 +351,11 @@ impl TouchInput {
     }
 }
 
-/// Clean-room Linux EV_FF force-feedback linear motor haptics driver (e.g. Samsung sec_vibrator_inputff).
+/// Clean-room Linux EV_FF force-feedback linear motor haptics driver
+/// (supports Samsung sec_vibrator_inputff FF_PERIODIC + FF_GAIN and standard FF_RUMBLE).
 pub struct Haptics {
     file: Option<File>,
+    device_name: String,
     effect_id: i16,
 }
 
@@ -374,10 +379,12 @@ impl Haptics {
                     >= 0
                 {
                     let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
-                    let name = String::from_utf8_lossy(&name_buf[..end]).to_lowercase();
+                    let raw_name = String::from_utf8_lossy(&name_buf[..end]).to_string();
+                    let name = raw_name.to_lowercase();
                     if name.contains("vibrator") || name.contains("haptic") {
                         return Self {
                             file: Some(file),
+                            device_name: raw_name,
                             effect_id: -1,
                         };
                     }
@@ -386,8 +393,13 @@ impl Haptics {
         }
         Self {
             file: None,
+            device_name: "none".into(),
             effect_id: -1,
         }
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
     }
 
     pub fn pulse(&mut self, strength_pct: u8, duration_ms: u16) {
@@ -397,23 +409,53 @@ impl Haptics {
         let Some(file) = self.file.as_mut() else {
             return;
         };
-        let mag = ((strength_pct.min(100) as u32 * 0xffff) / 100) as u16;
+        let gain_val = ((strength_pct.min(100) as i32 * 0xffff) / 100).clamp(0x1000, 0xffff);
+        // Set EV_FF FF_GAIN first (required by Samsung sec_vibrator_inputff)
+        let gain_ev = InputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            ev_type: EV_FF,
+            code: FF_GAIN,
+            value: gain_val,
+        };
+        let gain_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&gain_ev as *const InputEvent) as *const u8,
+                std::mem::size_of::<InputEvent>(),
+            )
+        };
+        let _ = file.write_all(gain_bytes);
+
+        let dur = duration_ms.clamp(12, 120);
+        let mag = ((strength_pct.min(100) as u32 * 0x7fff) / 100).max(0x1200) as u16;
+
+        // 1. Try FF_PERIODIC (FF_SQUARE, 200Hz LRA) — native path for Samsung sec_vibrator_inputff
         let mut eff = FfEffect {
-            effect_type: FF_RUMBLE,
+            effect_type: FF_PERIODIC,
             id: self.effect_id,
             direction: 0,
             trigger: FfTrigger::default(),
-            replay: FfReplay {
-                length: duration_ms.clamp(10, 120),
-                delay: 0,
-            },
+            replay: FfReplay { length: dur, delay: 0 },
             _pad: 0,
             u: [0u64; 4],
         };
-        // ff_rumble_effect: strong_magnitude (u16) + weak_magnitude (u16) at u[0]
-        eff.u[0] = (mag as u64) | ((mag as u64) << 16);
+        // ff_periodic_effect: waveform(u16) | period(u16)<<16 | magnitude(i16)<<32 | offset(i16)<<48
+        eff.u[0] = (FF_SQUARE as u64) | (5u64 << 16) | ((mag as u64) << 32);
 
-        if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0 {
+        let mut uploaded =
+            unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0;
+
+        // 2. Fallback to FF_RUMBLE for generic Android vibrators
+        if !uploaded {
+            let rmag = ((strength_pct.min(100) as u32 * 0xffff) / 100) as u16;
+            eff.effect_type = FF_RUMBLE;
+            eff.id = self.effect_id;
+            eff.u = [0u64; 4];
+            eff.u[0] = (rmag as u64) | ((rmag as u64) << 16);
+            uploaded = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0;
+        }
+
+        if uploaded {
             self.effect_id = eff.id;
             let play = InputEvent {
                 tv_sec: 0,

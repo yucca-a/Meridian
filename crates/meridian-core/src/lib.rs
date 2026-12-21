@@ -70,6 +70,31 @@ pub struct FileEntry {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ModuleEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub enabled: bool,
+    pub pending_remove: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupPartition {
+    pub name: String,
+    pub label: String,
+    pub block_path: PathBuf,
+    pub size_mb: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupSnapshot {
+    pub name: String,
+    pub path: PathBuf,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoonAdvice {
     /// 11:30 - 13:30: Prime flashing window ("午时已到，宜刷机")
@@ -151,6 +176,45 @@ pub trait PlatformBackend {
             ("AVB 版本".into(), "1.2".into()),
             ("校验模式".into(), "Disabled (0x03)".into()),
         ]
+    }
+    fn mtp_enabled(&self) -> bool {
+        false
+    }
+    fn toggle_mtp(&mut self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    fn list_modules(&self) -> Vec<ModuleEntry> {
+        vec![ModuleEntry {
+            id: "zygisk_next".into(),
+            name: "Zygisk Next".into(),
+            version: "v1.2.8".into(),
+            author: "Dr-TSNG".into(),
+            enabled: true,
+            pending_remove: false,
+        }]
+    }
+    fn toggle_module(&mut self, id: &str) -> anyhow::Result<bool> {
+        Ok(!id.is_empty())
+    }
+    fn remove_module(&mut self, id: &str) -> anyhow::Result<String> {
+        Ok(format!("已标记卸载模块 {id}"))
+    }
+    fn backup_partitions_info(&self) -> Vec<BackupPartition> {
+        vec![
+            BackupPartition { name: "boot".into(), label: "内核 Boot".into(), block_path: PathBuf::from("/dev/block/by-name/boot"), size_mb: 64 },
+            BackupPartition { name: "init_boot".into(), label: "Init Boot (Root)".into(), block_path: PathBuf::from("/dev/block/by-name/init_boot"), size_mb: 8 },
+            BackupPartition { name: "recovery".into(), label: "Recovery".into(), block_path: PathBuf::from("/dev/block/by-name/recovery"), size_mb: 104 },
+            BackupPartition { name: "efs".into(), label: "EFS 基带校准".into(), block_path: PathBuf::from("/dev/block/by-name/efs"), size_mb: 20 },
+        ]
+    }
+    fn create_backup(&mut self, names: &[String]) -> anyhow::Result<String> {
+        Ok(format!("已备份 {} 个分区（模拟模式）", names.len()))
+    }
+    fn list_backups(&self) -> Vec<BackupSnapshot> {
+        Vec::new()
+    }
+    fn restore_backup(&mut self, path: &Path) -> anyhow::Result<String> {
+        Ok(format!("已恢复备份 {}", path.display()))
     }
 }
 
