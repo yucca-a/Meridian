@@ -373,7 +373,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn flash_package_stream(
-        &mut self,
+        &self,
         path: &Path,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<Vec<String>> {
@@ -507,7 +507,7 @@ impl PlatformBackend for AndroidBackend {
         anyhow::bail!("暂不支持该文件格式（仅支持 .zip / .img）")
     }
 
-    fn start_adb_sideload(&mut self, on_line: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
+    fn start_adb_sideload(&self, on_line: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
         let mut logs = Vec::new();
         let mut emit = |msg: String| {
             log_line(&format!("sideload: {msg}"));
@@ -841,7 +841,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn create_backup_stream(
-        &mut self,
+        &self,
         names: &[String],
         on_line: &mut dyn FnMut(&str),
     ) -> Result<String> {

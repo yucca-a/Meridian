@@ -154,18 +154,16 @@ pub trait PlatformBackend {
     fn list_dir(&self, dir: &Path) -> anyhow::Result<Vec<FileEntry>>;
     fn flash_package(&mut self, path: &Path) -> anyhow::Result<Vec<String>>;
     fn flash_package_stream(
-        &mut self,
+        &self,
         path: &Path,
         on_line: &mut dyn FnMut(&str),
     ) -> anyhow::Result<Vec<String>> {
-        let lines = self.flash_package(path)?;
-        for l in &lines {
-            on_line(l);
-        }
-        Ok(lines)
+        let msg = format!("[Meridian] 刷入 {}", path.display());
+        on_line(&msg);
+        Ok(vec![msg])
     }
     fn start_adb_sideload(
-        &mut self,
+        &self,
         on_line: &mut dyn FnMut(&str),
     ) -> anyhow::Result<Vec<String>> {
         let msg = "[Meridian] ADB Sideload 仅在真机 Recovery 模式下可用";
@@ -230,11 +228,11 @@ pub trait PlatformBackend {
         Ok(format!("已备份 {} 个分区（模拟模式）", names.len()))
     }
     fn create_backup_stream(
-        &mut self,
+        &self,
         names: &[String],
         on_line: &mut dyn FnMut(&str),
     ) -> anyhow::Result<String> {
-        let res = self.create_backup(names)?;
+        let res = format!("已备份 {} 个分区（模拟模式）", names.len());
         on_line(&res);
         Ok(res)
     }
