@@ -14,6 +14,7 @@ pub enum Page {
     Splash,
     Home,
     Install,
+    Files,
     Wipe,
     Mount,
     Tools,
@@ -41,6 +42,11 @@ pub enum Action {
     SleepScreen,
     SetBrightness(u8),
     SetHaptic(u8),
+    OpenDir(PathBuf),
+    DirUp,
+    DeleteFile(PathBuf),
+    ExportLogs,
+    ToggleSelinux,
     ToolPlaceholder(&'static str),
     DismissToast,
 }
@@ -68,6 +74,8 @@ pub struct App {
     pub mode: ColorMode,
     pub tz_hours: i32,
     pub scroll_y: f32,
+    pub scroll_vel: f32,
+    pub current_dir: PathBuf,
     pub toast: Option<String>,
     pub logs: Vec<String>,
     pub noon_override: Option<NoonAdvice>,
@@ -95,6 +103,8 @@ impl Default for App {
             mode: ColorMode::Light, // Native One UI 9 Settings Light default
             tz_hours: 8,
             scroll_y: 0.0,
+            scroll_vel: 0.0,
+            current_dir: PathBuf::from("/sdcard"),
             toast: None,
             logs: Vec::new(),
             noon_override: None,
@@ -219,6 +229,35 @@ impl App {
                 self.haptic_enabled = self.haptic_pct > 0;
                 backend.vibrate(self.haptic_pct, 22);
             }
+            Action::OpenDir(dir) => {
+                self.current_dir = dir;
+                self.scroll_y = 0.0;
+                self.scroll_vel = 0.0;
+            }
+            Action::DirUp => {
+                if let Some(parent) = self.current_dir.parent() {
+                    let p = if parent.as_os_str().is_empty() {
+                        PathBuf::from("/")
+                    } else {
+                        parent.to_path_buf()
+                    };
+                    self.current_dir = p;
+                    self.scroll_y = 0.0;
+                    self.scroll_vel = 0.0;
+                }
+            }
+            Action::DeleteFile(p) => match backend.delete_path(&p) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("删除失败: {e}")),
+            },
+            Action::ExportLogs => match backend.export_logs() {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("导出失败: {e}")),
+            },
+            Action::ToggleSelinux => match backend.toggle_selinux() {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("SELinux 切换失败: {e}")),
+            },
             Action::ToggleMount(mp) => match backend.toggle_mount(&mp) {
                 Ok(m) => self.toast = Some(format!("{} {}", mp, if m { "已挂载" } else { "已卸载" })),
                 Err(e) => self.toast = Some(format!("挂载失败: {e}")),
@@ -398,7 +437,20 @@ impl App {
     }
 
     pub fn on_scroll(&mut self, dy: f32) {
-        self.scroll_y = (self.scroll_y - dy).clamp(0.0, 560.0);
+        self.scroll_y = (self.scroll_y - dy).clamp(0.0, 900.0);
+        // Smooth velocity blend for One UI inertia glide
+        self.scroll_vel = self.scroll_vel * 0.45 + dy * 0.55;
+    }
+
+    pub fn tick_animation(&mut self) -> bool {
+        if self.scroll_vel.abs() < 0.8 {
+            self.scroll_vel = 0.0;
+            return false;
+        }
+        let prev = self.scroll_y;
+        self.scroll_y = (self.scroll_y - self.scroll_vel).clamp(0.0, 900.0);
+        self.scroll_vel *= 0.86;
+        (self.scroll_y - prev).abs() > 0.3
     }
 
     pub fn render(&mut self, pixmap: &mut Pixmap, fonts: &FontPack, backend: &dyn PlatformBackend) {
@@ -427,6 +479,7 @@ impl App {
             Page::Splash => unreachable!(),
             Page::Home => self.render_home(&mut c, &pal, &info),
             Page::Install => self.render_install(&mut c, &pal, backend),
+            Page::Files => self.render_files(&mut c, &pal, backend),
             Page::Wipe => self.render_wipe(&mut c, &pal),
             Page::Mount => self.render_mount(&mut c, &pal, backend),
             Page::Tools => self.render_tools(&mut c, &pal, &info),
@@ -982,7 +1035,7 @@ impl App {
         let ver_h = c.dp(64.0);
         c.fill_round_rect(pad, y, cw, ver_h, r, pal.card);
         c.draw_text("Meridian Recovery", pad + c.dp(18.0), y + c.dp(13.0), c.dp(15.0), pal.text_primary, false);
-        c.draw_text("v0.3.1 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
+        c.draw_text("v0.4.0 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
         self.hitboxes.push(HitBox {
             x: pad,
             y,
@@ -1028,13 +1081,13 @@ impl App {
                     IconKind::Files,
                     Color::from_rgba8(59, 130, 246, 255),
                     "文件管理器",
-                    "浏览、复制、删除与修改权限",
-                    Action::ToolPlaceholder("文件管理器"),
+                    "浏览 /sdcard、/data 与系统目录",
+                    Action::Navigate(Page::Files),
                 ),
             ],
         );
 
-        let selinux_sub = format!("当前状态：{}", info.selinux_mode);
+        let selinux_sub = format!("当前状态：{}（点击实时切换）", info.selinux_mode);
         let avb_sub = format!("当前状态：{}", info.avb_status);
         let _ = self.render_settings_group(
             c,
@@ -1053,9 +1106,9 @@ impl App {
                 (
                     IconKind::Shield,
                     Color::from_rgba8(139, 92, 246, 255),
-                    "SELinux 模式",
+                    "SELinux 模式切换",
                     &selinux_sub,
-                    Action::ToolPlaceholder("SELinux 切换"),
+                    Action::ToggleSelinux,
                 ),
                 (
                     IconKind::Mount,
@@ -1068,11 +1121,109 @@ impl App {
                     IconKind::Install,
                     Color::from_rgba8(236, 72, 153, 255),
                     "导出诊断日志",
-                    "打包 dmesg、meridian.log 到内置存储",
-                    Action::ToolPlaceholder("导出日志"),
+                    "一键打包 dmesg 与 meridian.log 到内置存储",
+                    Action::ExportLogs,
                 ),
             ],
         );
+    }
+
+    fn render_files(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
+        let mut y = self.render_sub_header(c, pal, "文件管理器");
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+
+        // Quick root path pills (/sdcard, /data, /tmp, /)
+        let roots = [("/sdcard", "/sdcard"), ("/data", "/data"), ("/tmp", "/tmp"), ("/", "/")];
+        let pill_w = (cw - c.dp(18.0)) / 4.0;
+        let pill_h = c.dp(32.0);
+        for (i, (label, path)) in roots.iter().enumerate() {
+            let px = pad + i as f32 * (pill_w + c.dp(6.0));
+            let active = self.current_dir.to_string_lossy() == *path;
+            c.fill_round_rect(px, y, pill_w, pill_h, pill_h * 0.5, if active { pal.accent } else { pal.card });
+            c.draw_text_centered(label, px + pill_w * 0.5, y + c.dp(8.0), c.dp(12.0), if active { Color::WHITE } else { pal.text_primary }, active);
+            self.hitboxes.push(HitBox {
+                x: px,
+                y,
+                w: pill_w,
+                h: pill_h,
+                action: Action::OpenDir(PathBuf::from(path)),
+            });
+        }
+        y += pill_h + c.dp(12.0);
+
+        // Current path + Parent button
+        c.draw_text(&format!("路径：{}", self.current_dir.display()), pad + c.dp(6.0), y, c.dp(12.0), pal.text_secondary, false);
+        y += c.dp(22.0);
+
+        let entries = backend.list_dir(&self.current_dir).unwrap_or_default();
+        let has_parent = self.current_dir != PathBuf::from("/");
+        let total_rows = entries.len().min(40) + usize::from(has_parent);
+        if total_rows == 0 {
+            c.fill_round_rect(pad, y, cw, c.dp(72.0), r, pal.card);
+            c.draw_text("目录为空或无读取权限", pad + c.dp(18.0), y + c.dp(26.0), c.dp(13.5), pal.text_secondary, false);
+            return;
+        }
+
+        let row_h = c.dp(62.0);
+        c.fill_round_rect(pad, y, cw, row_h * total_rows as f32, r, pal.card);
+        let mut row_idx = 0usize;
+
+        if has_parent {
+            let ry = y;
+            c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), pal.card_alt);
+            draw_icon(c, IconKind::Back, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(14.0), pal.text_primary);
+            c.draw_text("..（返回上一级）", pad + c.dp(56.0), ry + c.dp(21.0), c.dp(14.0), pal.text_primary, false);
+            self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::DirUp });
+            row_idx += 1;
+        }
+
+        for f in entries.iter().take(40) {
+            let ry = y + row_idx as f32 * row_h;
+            if row_idx > 0 {
+                c.fill_round_rect(pad + c.dp(56.0), ry, cw - c.dp(74.0), 1.0, 0.0, pal.divider);
+            }
+            let ic_col = if f.is_dir {
+                Color::from_rgba8(245, 158, 11, 255)
+            } else {
+                pal.accent
+            };
+            c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), ic_col);
+            draw_icon(c, if f.is_dir { IconKind::Files } else { IconKind::Install }, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), Color::WHITE);
+            c.draw_text(&f.name, pad + c.dp(56.0), ry + c.dp(12.0), c.dp(14.0), pal.text_primary, false);
+            let meta = if f.is_dir {
+                "文件夹".into()
+            } else if f.size_bytes >= 1_048_576 {
+                format!("{:.1} MB", f.size_bytes as f64 / 1_048_576.0)
+            } else {
+                format!("{} KB", (f.size_bytes + 1023) / 1024)
+            };
+            c.draw_text(&meta, pad + c.dp(56.0), ry + c.dp(34.0), c.dp(11.5), pal.text_secondary, false);
+
+            let action = if f.is_dir {
+                Action::OpenDir(f.path.clone())
+            } else {
+                Action::FlashFile(f.path.clone())
+            };
+            self.hitboxes.push(HitBox { x: pad, y: ry, w: cw - c.dp(54.0), h: row_h, action });
+
+            // Delete pill on right for files
+            if !f.is_dir {
+                let dx = pad + cw - c.dp(44.0);
+                let dy = ry + (row_h - c.dp(28.0)) * 0.5;
+                c.fill_round_rect(dx, dy, c.dp(30.0), c.dp(28.0), c.dp(14.0), pal.card_alt);
+                draw_icon(c, IconKind::Wipe, dx + c.dp(15.0), dy + c.dp(14.0), c.dp(13.0), pal.danger);
+                self.hitboxes.push(HitBox {
+                    x: dx - c.dp(4.0),
+                    y: ry,
+                    w: c.dp(44.0),
+                    h: row_h,
+                    action: Action::DeleteFile(f.path.clone()),
+                });
+            }
+            row_idx += 1;
+        }
     }
 
     fn render_install(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {

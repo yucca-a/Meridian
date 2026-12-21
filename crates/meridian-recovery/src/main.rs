@@ -7,6 +7,7 @@ use input::{Haptics, HardwareKey, InputAction, TouchInput};
 use meridian_core::{DeviceInfo, FileEntry, PartitionEntry, PlatformBackend, RebootTarget};
 use meridian_ui::canvas::FontPack;
 use meridian_ui::{App, Page};
+use std::cell::RefCell;
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -131,10 +132,19 @@ fn statvfs_gb(path: &str) -> (f32, f32) {
 
 struct AndroidBackend {
     haptics: Haptics,
+    cached_info: RefCell<(DeviceInfo, Instant)>,
 }
 
-impl PlatformBackend for AndroidBackend {
-    fn device_info(&self) -> DeviceInfo {
+impl AndroidBackend {
+    fn new(haptics: Haptics) -> Self {
+        let info = Self::read_full_device_info();
+        Self {
+            haptics,
+            cached_info: RefCell::new((info, Instant::now())),
+        }
+    }
+
+    fn read_full_device_info() -> DeviceInfo {
         let getprop = |k: &str| -> String {
             Command::new("getprop")
                 .arg(k)
@@ -171,15 +181,6 @@ impl PlatformBackend for AndroidBackend {
             .ok()
             .and_then(|s| s.split_whitespace().nth(2).map(|v| v.to_string()))
             .unwrap_or_else(|| "Linux Kernel".into());
-        let selinux_mode = match std::fs::read_to_string("/sys/fs/selinux/enforce")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .as_deref()
-        {
-            Some("1") => "Enforcing".into(),
-            Some("0") => "Permissive".into(),
-            _ => "Permissive".into(),
-        };
         let avb_state = getprop("ro.boot.vbmeta.device_state");
         let avb_status = if avb_state.eq_ignore_ascii_case("unlocked") {
             "Unlocked (已解锁)".into()
@@ -188,24 +189,10 @@ impl PlatformBackend for AndroidBackend {
         } else {
             avb_state
         };
-        let batt = std::fs::read_to_string("/sys/class/power_supply/battery/capacity")
-            .ok()
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .unwrap_or(100);
-        let charging = std::fs::read_to_string("/sys/class/power_supply/battery/status")
-            .map(|s| s.trim().eq_ignore_ascii_case("Charging"))
-            .unwrap_or(false);
-        let temp_celsius = std::fs::read_to_string("/sys/class/power_supply/battery/temp")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .map(|v| if v > 150.0 { v / 10.0 } else { v })
-            .unwrap_or(32.0);
-        let (used_gb, total_gb) = statvfs_gb("/data");
         let codename_clean = if codename.is_empty() { "dm3q".into() } else { codename };
         let model_clean = if model.is_empty() { "SM-S9180".into() } else { model };
         let marketing_name = marketing_name_for(&codename_clean, &model_clean);
-
-        DeviceInfo {
+        let mut info = DeviceInfo {
             marketing_name,
             codename: codename_clean,
             model: model_clean,
@@ -213,16 +200,57 @@ impl PlatformBackend for AndroidBackend {
             android_version: "Android 17".into(),
             soc_name,
             kernel_version,
-            selinux_mode,
+            selinux_mode: "Permissive".into(),
             avb_status,
-            storage_used_gb: used_gb,
-            storage_total_gb: total_gb,
-            battery_pct: batt,
-            charging,
-            temp_celsius,
+            storage_used_gb: 0.0,
+            storage_total_gb: 0.0,
+            battery_pct: 100,
+            charging: false,
+            temp_celsius: 32.0,
             slot_info: "Dynamic · Non-A/B".into(),
-            data_decrypted: Path::new("/data/media/0").is_dir(),
+            data_decrypted: false,
+        };
+        Self::refresh_dynamic_fields(&mut info);
+        info
+    }
+
+    fn refresh_dynamic_fields(info: &mut DeviceInfo) {
+        info.selinux_mode = match std::fs::read_to_string("/sys/fs/selinux/enforce")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .as_deref()
+        {
+            Some("1") => "Enforcing".into(),
+            Some("0") => "Permissive".into(),
+            _ => "Permissive".into(),
+        };
+        info.battery_pct = std::fs::read_to_string("/sys/class/power_supply/battery/capacity")
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(100);
+        info.charging = std::fs::read_to_string("/sys/class/power_supply/battery/status")
+            .map(|s| s.trim().eq_ignore_ascii_case("Charging"))
+            .unwrap_or(false);
+        info.temp_celsius = std::fs::read_to_string("/sys/class/power_supply/battery/temp")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|v| if v > 150.0 { v / 10.0 } else { v })
+            .unwrap_or(32.0);
+        let (used_gb, total_gb) = statvfs_gb("/data");
+        info.storage_used_gb = used_gb;
+        info.storage_total_gb = total_gb;
+        info.data_decrypted = Path::new("/data/media/0").is_dir();
+    }
+}
+
+impl PlatformBackend for AndroidBackend {
+    fn device_info(&self) -> DeviceInfo {
+        let mut guard = self.cached_info.borrow_mut();
+        if guard.1.elapsed() >= Duration::from_secs(2) {
+            Self::refresh_dynamic_fields(&mut guard.0);
+            guard.1 = Instant::now();
         }
+        guard.0.clone()
     }
 
     fn partitions(&self) -> Vec<PartitionEntry> {
@@ -355,6 +383,46 @@ impl PlatformBackend for AndroidBackend {
     fn vibrate(&mut self, strength_pct: u8, duration_ms: u16) {
         self.haptics.pulse(strength_pct, duration_ms);
     }
+
+    fn export_logs(&mut self) -> Result<String> {
+        let mut content = String::new();
+        content.push_str("=== MERIDIAN LOG ===\n");
+        if let Ok(ml) = std::fs::read_to_string("/tmp/meridian.log") {
+            content.push_str(&ml);
+        }
+        content.push_str("\n=== DMESG ===\n");
+        if let Ok(out) = Command::new("dmesg").output() {
+            content.push_str(&String::from_utf8_lossy(&out.stdout));
+        }
+        let _ = std::fs::write("/tmp/meridian_export.log", &content);
+        if Path::new("/data/media/0").is_dir() {
+            let dir = Path::new("/data/media/0/Meridian-Logs");
+            let _ = std::fs::create_dir_all(dir);
+            let dst = dir.join("meridian_latest.log");
+            std::fs::write(&dst, &content)?;
+            return Ok(format!("已导出日志至 {}", dst.display()));
+        }
+        Ok("已导出日志至 /tmp/meridian_export.log".into())
+    }
+
+    fn toggle_selinux(&mut self) -> Result<String> {
+        let cur = std::fs::read_to_string("/sys/fs/selinux/enforce")
+            .unwrap_or_else(|_| "0".into());
+        let next = if cur.trim() == "1" { "0" } else { "1" };
+        std::fs::write("/sys/fs/selinux/enforce", next)?;
+        let label = if next == "1" { "Enforcing" } else { "Permissive" };
+        Self::refresh_dynamic_fields(&mut self.cached_info.borrow_mut().0);
+        Ok(format!("SELinux 已切换为 {label}"))
+    }
+
+    fn delete_path(&mut self, path: &Path) -> Result<String> {
+        if path.is_dir() {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
+        Ok(format!("已删除 {}", path.file_name().unwrap_or_default().to_string_lossy()))
+    }
 }
 
 fn auto_mount_data() {
@@ -374,7 +442,7 @@ fn auto_mount_data() {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.3.2 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.4.0 starting (AGPL-3.0)");
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
     auto_mount_data();
@@ -391,9 +459,7 @@ fn run() -> Result<()> {
     let fonts = FontPack::load_system_or_path(None)?;
     log_line("font pack loaded");
 
-    let mut backend = AndroidBackend {
-        haptics: Haptics::open(),
-    };
+    let mut backend = AndroidBackend::new(Haptics::open());
     let mut input = TouchInput::open_all(display.width(), display.height());
     log_line(&format!("input devices: {}", input.summary()));
 
@@ -460,6 +526,8 @@ fn run() -> Result<()> {
         } else if scroll_accum.abs() > 0.5 {
             app.on_scroll(scroll_accum);
             dirty = true;
+        } else if app.tick_animation() {
+            dirty = true;
         }
         if dirty {
             app.render(&mut pixmap, &fonts, &backend);
@@ -483,7 +551,7 @@ fn run() -> Result<()> {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(8));
+        std::thread::sleep(Duration::from_millis(4));
     }
 }
 

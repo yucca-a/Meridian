@@ -1,10 +1,21 @@
 use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+pub struct CachedGlyph {
+    pub width: i32,
+    pub height: i32,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub alpha: Vec<u8>,
+}
 
 pub struct FontPack {
     pub regular: FontArc,
     pub bold: FontArc,
+    pub cache: RefCell<HashMap<(u16, u16, bool), CachedGlyph>>,
 }
 
 fn load_font_bytes(bytes: Vec<u8>) -> anyhow::Result<FontArc> {
@@ -64,7 +75,11 @@ impl FontPack {
                 }
             }
         }
-        Ok(Self { regular, bold })
+        Ok(Self {
+            regular,
+            bold,
+            cache: RefCell::new(HashMap::with_capacity(512)),
+        })
     }
 }
 
@@ -164,10 +179,16 @@ impl<'a> Canvas<'a> {
         let ph = self.pixmap.height() as i32;
         let pixels = self.pixmap.data_mut();
 
-        let cr = (color.red() * 255.0) as f32;
-        let cg = (color.green() * 255.0) as f32;
-        let cb = (color.blue() * 255.0) as f32;
-        let ca = color.alpha();
+        let cr = (color.red() * 255.0) as u32;
+        let cg = (color.green() * 255.0) as u32;
+        let cb = (color.blue() * 255.0) as u32;
+        let ca = (color.alpha() * 255.0) as u32;
+        let size_key = (size_px * 2.0).round() as u16;
+
+        let mut cache = self.fonts.cache.borrow_mut();
+        if cache.len() > 2048 {
+            cache.clear();
+        }
 
         let mut cursor_x = x;
         let mut prev = None;
@@ -176,38 +197,72 @@ impl<'a> Canvas<'a> {
             if let Some(p) = prev {
                 cursor_x += scaled.kern(p, gid);
             }
-            let glyph = gid.with_scale_and_position(
-                PxScale::from(size_px),
-                ab_glyph::point(cursor_x, baseline),
-            );
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                outlined.draw(|gx, gy, cov| {
-                    let alpha = (cov * ca).clamp(0.0, 1.0);
-                    if alpha <= 0.002 {
-                        return;
+            let key = (gid.0, size_key, bold);
+            let entry = cache.entry(key).or_insert_with(|| {
+                let glyph = gid.with_scale_and_position(
+                    PxScale::from(size_px),
+                    ab_glyph::point(0.0, 0.0),
+                );
+                if let Some(outlined) = font.outline_glyph(glyph) {
+                    let b = outlined.px_bounds();
+                    let w = (b.width().ceil() as i32).max(1);
+                    let h = (b.height().ceil() as i32).max(1);
+                    let mut alpha = vec![0u8; (w * h) as usize];
+                    outlined.draw(|gx, gy, cov| {
+                        let idx = (gy as i32 * w + gx as i32) as usize;
+                        if idx < alpha.len() {
+                            alpha[idx] = (cov.clamp(0.0, 1.0) * 255.0) as u8;
+                        }
+                    });
+                    CachedGlyph {
+                        width: w,
+                        height: h,
+                        min_x: b.min.x.floor() as i32,
+                        min_y: b.min.y.floor() as i32,
+                        alpha,
                     }
-                    let px = bounds.min.x as i32 + gx as i32;
-                    let py = bounds.min.y as i32 + gy as i32;
-                    if px < 0 || py < 0 || px >= pw || py >= ph {
-                        return;
+                } else {
+                    CachedGlyph {
+                        width: 0,
+                        height: 0,
+                        min_x: 0,
+                        min_y: 0,
+                        alpha: Vec::new(),
                     }
-                    let idx = ((py * pw + px) * 4) as usize;
-                    // Premultiplied RGBA8 alpha blend
-                    let inv = 1.0 - alpha;
-                    let dst_r = pixels[idx] as f32;
-                    let dst_g = pixels[idx + 1] as f32;
-                    let dst_b = pixels[idx + 2] as f32;
-                    let dst_a = pixels[idx + 3] as f32 / 255.0;
-                    let out_r = (cr * alpha + dst_r * inv).clamp(0.0, 255.0);
-                    let out_g = (cg * alpha + dst_g * inv).clamp(0.0, 255.0);
-                    let out_b = (cb * alpha + dst_b * inv).clamp(0.0, 255.0);
-                    let out_a = ((alpha + dst_a * inv) * 255.0).clamp(0.0, 255.0);
-                    pixels[idx] = out_r as u8;
-                    pixels[idx + 1] = out_g as u8;
-                    pixels[idx + 2] = out_b as u8;
-                    pixels[idx + 3] = out_a as u8;
-                });
+                }
+            });
+
+            if entry.width > 0 && entry.height > 0 {
+                let ox = cursor_x.round() as i32 + entry.min_x;
+                let oy = baseline.round() as i32 + entry.min_y;
+                for gy in 0..entry.height {
+                    let py = oy + gy;
+                    if py < 0 || py >= ph {
+                        continue;
+                    }
+                    let row_off = (gy * entry.width) as usize;
+                    let dst_row = (py * pw) as usize;
+                    for gx in 0..entry.width {
+                        let cov = entry.alpha[row_off + gx as usize] as u32;
+                        if cov == 0 {
+                            continue;
+                        }
+                        let px = ox + gx;
+                        if px < 0 || px >= pw {
+                            continue;
+                        }
+                        let a = (cov * ca) >> 8;
+                        if a == 0 {
+                            continue;
+                        }
+                        let inv = 255 - a;
+                        let idx = (dst_row + px as usize) * 4;
+                        pixels[idx] = ((cr * a + pixels[idx] as u32 * inv) >> 8) as u8;
+                        pixels[idx + 1] = ((cg * a + pixels[idx + 1] as u32 * inv) >> 8) as u8;
+                        pixels[idx + 2] = ((cb * a + pixels[idx + 2] as u32 * inv) >> 8) as u8;
+                        pixels[idx + 3] = 255;
+                    }
+                }
             }
             cursor_x += scaled.h_advance(gid);
             prev = Some(gid);

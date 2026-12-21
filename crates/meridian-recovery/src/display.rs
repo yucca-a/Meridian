@@ -498,20 +498,13 @@ impl DrmDisplay {
             if modes.is_empty() {
                 continue;
             }
-            let pref = modes
+            // Keep native preferred mode (including native 120Hz on S23U/S24U/S25U)
+            // now that Dual-LM (LM0 + LM1) Atomic KMS drives both hardware pipes cleanly.
+            let mode = modes
                 .iter()
                 .copied()
                 .find(|m| (m.type_ & DRM_MODE_TYPE_PREFERRED) != 0)
                 .unwrap_or(modes[0]);
-            let mode = modes
-                .iter()
-                .copied()
-                .find(|m| {
-                    m.hdisplay == pref.hdisplay
-                        && m.vdisplay == pref.vdisplay
-                        && m.vrefresh == 60
-                })
-                .unwrap_or(pref);
             let is_dsi = conn.connector_type == DRM_MODE_CONNECTOR_DSI;
             if is_dsi || chosen.is_none() {
                 chosen = Some((conn_id, conn.encoder_id, mode, conn_encs, is_dsi));

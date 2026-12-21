@@ -132,6 +132,15 @@ pub trait PlatformBackend {
     fn reboot(&mut self, target: RebootTarget) -> anyhow::Result<String>;
     fn set_brightness(&mut self, _pct: u8) {}
     fn vibrate(&mut self, _strength_pct: u8, _duration_ms: u16) {}
+    fn export_logs(&mut self) -> anyhow::Result<String> {
+        Ok("日志已导出（模拟模式）".into())
+    }
+    fn toggle_selinux(&mut self) -> anyhow::Result<String> {
+        Ok("SELinux 已切换（模拟模式）".into())
+    }
+    fn delete_path(&mut self, path: &Path) -> anyhow::Result<String> {
+        Ok(format!("已删除 {}", path.display()))
+    }
 }
 
 /// Desktop / unit-test mock backend simulating Galaxy S23 Ultra (dm3q).

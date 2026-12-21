@@ -147,4 +147,5 @@ jobs:
               --notes "Automated Meridian Recovery development builds."
           fi
           cp target/aarch64-unknown-linux-musl/release/meridian-recovery dist/meridian-recovery-aarch64
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*.tar dist/*.sha256 dist/meridian-recovery-aarch64 --clobber
+          cp /usr/local/bin/magiskboot dist/magiskboot-linux-x86_64
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*.tar dist/*.sha256 dist/meridian-recovery-aarch64 dist/magiskboot-linux-x86_64 --clobber
