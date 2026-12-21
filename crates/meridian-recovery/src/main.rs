@@ -895,6 +895,90 @@ fn configure_cpu_power_management() {
     if usb_hi.exists() && std::fs::write(usb_hi, "1").is_ok() {
         log_line("enabled Samsung batt_high_current_usb=1");
     }
+
+    // Pin UI main thread to Gold/Prime cores (CPU 3..7 on 8-core SoCs) so 1440x3088 software
+    // rendering never gets stuck on 307MHz Silver cores while idle CPUs still enter C4 deep sleep.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for cpu in 3..8 {
+            libc::CPU_SET(cpu, &mut set);
+        }
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 {
+            log_line("pinned UI thread affinity to Gold/Prime cores (cpu 3..7)");
+        }
+    }
+}
+
+struct InteractiveBoost {
+    active: bool,
+    last_input: Instant,
+    policy_dir: Option<std::path::PathBuf>,
+    idle_min_freq: String,
+    boost_min_freq: String,
+}
+
+impl InteractiveBoost {
+    fn new() -> Self {
+        // Prefer mid/big cluster (policy3 or policy4) for snappy 120Hz frame rendering during touch
+        let mut policy_dir = None;
+        let mut idle_min = String::new();
+        let mut boost_min = String::new();
+        for cand in [
+            "/sys/devices/system/cpu/cpufreq/policy3",
+            "/sys/devices/system/cpu/cpufreq/policy4",
+            "/sys/devices/system/cpu/cpufreq/policy0",
+        ] {
+            let p = Path::new(cand);
+            if p.join("scaling_min_freq").exists() {
+                let hw_min = std::fs::read_to_string(p.join("cpuinfo_min_freq"))
+                    .unwrap_or_else(|_| "499200".into())
+                    .trim()
+                    .to_string();
+                let avail = std::fs::read_to_string(p.join("scaling_available_frequencies"))
+                    .unwrap_or_default();
+                let freqs: Vec<u64> = avail
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<u64>().ok())
+                    .collect();
+                // Pick ~70% of available frequency table (~1.8-2.0GHz) for sub-8ms software render
+                let target = if !freqs.is_empty() {
+                    freqs[(freqs.len() * 7 / 10).min(freqs.len() - 1)].to_string()
+                } else {
+                    "1804800".into()
+                };
+                policy_dir = Some(p.to_path_buf());
+                idle_min = hw_min;
+                boost_min = target;
+                break;
+            }
+        }
+        Self {
+            active: false,
+            last_input: Instant::now(),
+            policy_dir,
+            idle_min_freq: idle_min,
+            boost_min_freq: boost_min,
+        }
+    }
+
+    fn pulse(&mut self) {
+        self.last_input = Instant::now();
+        if !self.active {
+            if let Some(dir) = &self.policy_dir {
+                let _ = std::fs::write(dir.join("scaling_min_freq"), &self.boost_min_freq);
+            }
+            self.active = true;
+        }
+    }
+
+    fn maybe_relax(&mut self) {
+        if self.active && self.last_input.elapsed() >= Duration::from_millis(1200) {
+            if let Some(dir) = &self.policy_dir {
+                let _ = std::fs::write(dir.join("scaling_min_freq"), &self.idle_min_freq);
+            }
+            self.active = false;
+        }
+    }
 }
 
 fn auto_mount_data() {
@@ -941,7 +1025,7 @@ fn detect_default_skin() -> SkinStyle {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.6.4 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.6.5 starting (AGPL-3.0)");
     configure_cpu_power_management();
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
@@ -985,6 +1069,7 @@ fn run() -> Result<()> {
 
     let splash_start = Instant::now();
     let mut last_tick = Instant::now();
+    let mut boost = InteractiveBoost::new();
     let mut perf_logs = 0u8;
     let mut logged_flip = false;
     loop {
@@ -999,7 +1084,11 @@ fn run() -> Result<()> {
         }
         let mut scroll_accum = 0.0f32;
         let mut last_drag: Option<(f32, f32, f32, f32)> = None;
-        for ev in input.poll() {
+        let events = input.poll();
+        if !events.is_empty() {
+            boost.pulse();
+        }
+        for ev in events {
             match ev {
                 InputAction::Tap(x, y) => {
                     last_drag = None;
@@ -1097,6 +1186,7 @@ fn run() -> Result<()> {
             }
         }
         if !dirty && !app.is_animating() {
+            boost.maybe_relax();
             // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup;
             // long timeout lets Qualcomm LPM enter C4 / cluster power collapse cleanly)
             input.wait_events(1000);

@@ -462,7 +462,12 @@ impl Haptics {
         let _ = file.write_all(gain_bytes);
 
         let dur = duration_ms.clamp(12, 120);
-        let mag = ((strength_pct.min(100) as u32 * 0x7fff) / 100).max(0x1200) as u16;
+        // Samsung cs40l26 FF_SINE requires magnitude in 0..=255 (exceeding 255 triggers HW Reset!)
+        let mag = if is_sec {
+            ((strength_pct.min(100) as u32 * 255) / 100).clamp(32, 255) as u16
+        } else {
+            ((strength_pct.min(100) as u32 * 0x7fff) / 100).max(0x1200) as u16
+        };
 
         // 1. Try FF_PERIODIC with FF_SINE (0x5a, 200Hz LRA) — native non-custom path for Samsung cs40l26.
         // NOTE: 0x5d is FF_CUSTOM (NOT FF_SQUARE!) which causes NULL deref in cs40l26_upload_worker if custom_data=NULL.
