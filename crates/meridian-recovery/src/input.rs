@@ -60,7 +60,7 @@ const EV_ABS: u16 = 0x03;
 const EV_FF: u16 = 0x15;
 const FF_RUMBLE: u16 = 0x50;
 const FF_PERIODIC: u16 = 0x51;
-const FF_SQUARE: u16 = 0x5d;
+const FF_SINE: u16 = 0x5a;
 const FF_GAIN: u16 = 0x60;
 
 const KEY_VOLUMEDOWN: u16 = 114;
@@ -437,7 +437,14 @@ impl Haptics {
         let Some(file) = self.file.as_mut() else {
             return;
         };
-        let gain_val = ((strength_pct.min(100) as i32 * 0xffff) / 100).clamp(0x1000, 0xffff);
+        let is_sec = self.device_name.to_lowercase().contains("sec_vib");
+        // Samsung cs40l26_set_gain divides FF_GAIN value by 100 (expects 0..=10000 for 0..=100%);
+        // standard Linux EV_FF expects 0..=0xffff.
+        let gain_val = if is_sec {
+            (strength_pct.clamp(1, 100) as i32) * 100
+        } else {
+            ((strength_pct.min(100) as i32 * 0xffff) / 100).clamp(0x1000, 0xffff)
+        };
         // Set EV_FF FF_GAIN first (required by Samsung sec_vibrator_inputff)
         let gain_ev = InputEvent {
             tv_sec: 0,
@@ -457,7 +464,8 @@ impl Haptics {
         let dur = duration_ms.clamp(12, 120);
         let mag = ((strength_pct.min(100) as u32 * 0x7fff) / 100).max(0x1200) as u16;
 
-        // 1. Try FF_PERIODIC (FF_SQUARE, 200Hz LRA) — native path for Samsung sec_vibrator_inputff
+        // 1. Try FF_PERIODIC with FF_SINE (0x5a, 200Hz LRA) — native non-custom path for Samsung cs40l26.
+        // NOTE: 0x5d is FF_CUSTOM (NOT FF_SQUARE!) which causes NULL deref in cs40l26_upload_worker if custom_data=NULL.
         let mut eff = FfEffect {
             effect_type: FF_PERIODIC,
             id: self.effect_id,
@@ -468,7 +476,7 @@ impl Haptics {
             u: [0u64; 4],
         };
         // ff_periodic_effect: waveform(u16) | period(u16)<<16 | magnitude(i16)<<32 | offset(i16)<<48
-        eff.u[0] = (FF_SQUARE as u64) | (5u64 << 16) | ((mag as u64) << 32);
+        eff.u[0] = (FF_SINE as u64) | (5u64 << 16) | ((mag as u64) << 32);
 
         let mut path_used = "FF_PERIODIC";
         let mut uploaded =
