@@ -56,7 +56,7 @@ jobs:
             fonts-wqy-microhei \
             python3-pip \
             unzip
-          python3 -m pip install --break-system-packages pycryptodome git+https://github.com/zacharee/samloader.git
+          python3 -m pip install --break-system-packages pycryptodome
 
       - name: Run unit tests
         run: cargo test --workspace
