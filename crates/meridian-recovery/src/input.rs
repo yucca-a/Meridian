@@ -358,6 +358,7 @@ pub struct Haptics {
     device_name: String,
     fw_status: String,
     effect_id: i16,
+    logged_pulse: bool,
 }
 
 impl Haptics {
@@ -369,10 +370,20 @@ impl Haptics {
             let cur = std::fs::read_to_string(fw_node).unwrap_or_default();
             if cur.trim() == "0" {
                 let _ = std::fs::write(fw_node, "1");
+                // CS40L26 DSP upload takes ~300-450ms; poll up to 1s for fw_load=1
+                for _ in 0..10 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if let Ok(s) = std::fs::read_to_string(fw_node) {
+                        if s.trim() == "1" {
+                            fw_status = "1".into();
+                            break;
+                        }
+                        fw_status = s.trim().to_string();
+                    }
+                }
+            } else {
+                fw_status = cur.trim().to_string();
             }
-            fw_status = std::fs::read_to_string(fw_node)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| "err".into());
         }
         if let Ok(entries) = std::fs::read_dir("/dev/input") {
             for e in entries.flatten() {
@@ -400,6 +411,7 @@ impl Haptics {
                             device_name: raw_name,
                             fw_status,
                             effect_id: -1,
+                            logged_pulse: false,
                         };
                     }
                 }
@@ -410,6 +422,7 @@ impl Haptics {
             device_name: "none".into(),
             fw_status,
             effect_id: -1,
+            logged_pulse: false,
         }
     }
 
@@ -457,17 +470,40 @@ impl Haptics {
         // ff_periodic_effect: waveform(u16) | period(u16)<<16 | magnitude(i16)<<32 | offset(i16)<<48
         eff.u[0] = (FF_SQUARE as u64) | (5u64 << 16) | ((mag as u64) << 32);
 
+        let mut path_used = "FF_PERIODIC";
         let mut uploaded =
             unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0;
 
         // 2. Fallback to FF_RUMBLE for generic Android vibrators
         if !uploaded {
+            let periodic_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             let rmag = ((strength_pct.min(100) as u32 * 0xffff) / 100) as u16;
             eff.effect_type = FF_RUMBLE;
             eff.id = self.effect_id;
             eff.u = [0u64; 4];
             eff.u[0] = (rmag as u64) | ((rmag as u64) << 16);
             uploaded = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0;
+            path_used = if uploaded { "FF_RUMBLE" } else { "FAILED" };
+            if !self.logged_pulse {
+                self.logged_pulse = true;
+                let rumble_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open("/tmp/meridian.log") {
+                    let _ = writeln!(
+                        f,
+                        "[meridian] haptics pulse: path={path_used} periodic_errno={periodic_err} rumble_errno={rumble_err} id={}",
+                        eff.id
+                    );
+                }
+            }
+        } else if !self.logged_pulse {
+            self.logged_pulse = true;
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open("/tmp/meridian.log") {
+                let _ = writeln!(
+                    f,
+                    "[meridian] haptics pulse: path={path_used} id={} dur={}ms strength={}%",
+                    eff.id, dur, strength_pct
+                );
+            }
         }
 
         if uploaded {

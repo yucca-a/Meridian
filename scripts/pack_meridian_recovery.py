@@ -89,6 +89,7 @@ def pack_recovery(
     out_dir: Path,
     codename: str,
     label: str,
+    firmware_dir: Path | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="meridian-pack-") as tmp:
@@ -133,16 +134,27 @@ def pack_recovery(
         )
 
         # Inject Meridian recovery binary and CJK font
+        cpio_ops = [
+            f"add 0755 system/bin/recovery {meridian_bin}",
+            "mkdir 0755 res",
+            "mkdir 0755 res/fonts",
+            f"add 0644 res/fonts/meridian.ttf {font_path}",
+        ]
+        if firmware_dir and firmware_dir.is_dir():
+            fw_files = sorted(p for p in firmware_dir.iterdir() if p.is_file())
+            if fw_files:
+                cpio_ops.extend([
+                    "mkdir 0755 vendor",
+                    "mkdir 0755 vendor/firmware",
+                    "mkdir 0755 vendor/firmware_mnt",
+                    "mkdir 0755 vendor/firmware_mnt/image",
+                ])
+                for fw in fw_files:
+                    cpio_ops.append(f"add 0644 vendor/firmware/{fw.name} {fw}")
+                    cpio_ops.append(f"add 0644 vendor/firmware_mnt/image/{fw.name} {fw}")
+                print(f"[meridian] Bundling {len(fw_files)} firmware blob(s) from {firmware_dir}", flush=True)
         _run(
-            [
-                str(magiskboot),
-                "cpio",
-                str(ramdisk),
-                f"add 0755 system/bin/recovery {meridian_bin}",
-                "mkdir 0755 res",
-                "mkdir 0755 res/fonts",
-                f"add 0644 res/fonts/meridian.ttf {font_path}",
-            ],
+            [str(magiskboot), "cpio", str(ramdisk), *cpio_ops],
             cwd=work,
         )
 
@@ -173,6 +185,7 @@ def main() -> int:
     parser.add_argument("--meridian-bin", required=True, help="Path to static aarch64 meridian-recovery")
     parser.add_argument("--font", required=True, help="Path to TTF/OTF/TTC font file")
     parser.add_argument("--magiskboot", default="magiskboot", help="Path to magiskboot binary")
+    parser.add_argument("--firmware-dir", default="", help="Optional directory of device firmware blobs (e.g. cs40l26*) to bundle into /vendor/firmware")
     parser.add_argument("--out-dir", required=True, help="Output directory")
     args = parser.parse_args()
 
@@ -183,6 +196,7 @@ def main() -> int:
     meridian_bin = Path(args.meridian_bin).resolve()
     font_path = Path(args.font).resolve()
     magiskboot = Path(shutil.which(args.magiskboot) or args.magiskboot).resolve()
+    firmware_dir = Path(args.firmware_dir).resolve() if args.firmware_dir else None
     out_dir = Path(args.out_dir).resolve()
 
     if args.stock_recovery:
@@ -195,6 +209,7 @@ def main() -> int:
             out_dir=out_dir,
             codename=args.device,
             label=label,
+            firmware_dir=firmware_dir,
         )
     elif args.base_tar:
         with tempfile.TemporaryDirectory(prefix="meridian-base-") as tmp:
@@ -211,6 +226,7 @@ def main() -> int:
                 out_dir=out_dir,
                 codename=args.device,
                 label=label,
+                firmware_dir=firmware_dir,
             )
     else:
         with tempfile.TemporaryDirectory(prefix="meridian-fus-") as tmp:
@@ -225,6 +241,7 @@ def main() -> int:
                 out_dir=out_dir,
                 codename=args.device,
                 label=label,
+                firmware_dir=firmware_dir,
             )
     return 0
 

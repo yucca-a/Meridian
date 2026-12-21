@@ -1252,6 +1252,7 @@ pub fn set_backlight_percent(pct: u32) {
                 if max_val > 0 {
                     if pct == 0 {
                         let _ = std::fs::write(&cur_path, "0");
+                        let _ = std::fs::write(&power_path, "4");
                     } else {
                         // Perceptual OLED gamma curve (gamma = 2.4) so 1% hits true hardware min=1
                         // (matching Android system minimum) and 22% gives a comfortable ~17/612 indoor level.

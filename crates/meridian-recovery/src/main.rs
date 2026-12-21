@@ -868,6 +868,33 @@ fn configure_cpu_power_management() {
             "CPU cpufreq switched to '{chosen_gov}' across {switched} policies (idle power saving)"
         ));
     }
+
+    // Unlock Qualcomm LPM deep sleep (C4 / cluster power collapse).
+    // Stock Android enables this in init.qcom.post_boot.sh, which doesn't run in Recovery,
+    // leaving CPUs trapped in shallow WFI (>99%) and drawing ~250-300mA extra.
+    for lpm_path in [
+        "/sys/devices/system/cpu/qcom_lpm/parameters/sleep_disabled",
+        "/sys/module/lpm_levels/parameters/sleep_disabled",
+    ] {
+        let p = Path::new(lpm_path);
+        if p.exists() {
+            let before = std::fs::read_to_string(p).unwrap_or_default();
+            if std::fs::write(p, "0").is_ok() {
+                let after = std::fs::read_to_string(p).unwrap_or_default();
+                log_line(&format!(
+                    "Qualcomm LPM unlocked: {lpm_path} ({} -> {})",
+                    before.trim(),
+                    after.trim()
+                ));
+            }
+        }
+    }
+
+    // Allow higher USB input current on Samsung sec-battery so Recovery doesn't drain while connected
+    let usb_hi = Path::new("/sys/class/power_supply/battery/batt_high_current_usb");
+    if usb_hi.exists() && std::fs::write(usb_hi, "1").is_ok() {
+        log_line("enabled Samsung batt_high_current_usb=1");
+    }
 }
 
 fn auto_mount_data() {
@@ -901,7 +928,7 @@ fn detect_default_skin() -> SkinStyle {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.6.1 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.6.2 starting (AGPL-3.0)");
     configure_cpu_power_management();
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
@@ -1051,8 +1078,9 @@ fn run() -> Result<()> {
             }
         }
         if !dirty && !app.is_animating() {
-            // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup)
-            input.wait_events(250);
+            // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup;
+            // long timeout lets Qualcomm LPM enter C4 / cluster power collapse cleanly)
+            input.wait_events(1000);
         } else if !dirty && app.page == Page::Splash {
             input.wait_events(40);
         }
