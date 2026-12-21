@@ -88,6 +88,8 @@ pub struct App {
     pub egg_taps: u8,
     pub quick_panel_open: bool,
     pub qp_anim: f32,
+    pub qp_dragging: bool,
+    pub qp_backdrop: Option<Vec<u8>>,
     pub edge_back_side: i8, // -1 left, 1 right, 0 none
     pub edge_back_y: f32,
     pub edge_back_progress: f32,
@@ -124,6 +126,8 @@ impl Default for App {
             egg_taps: 0,
             quick_panel_open: false,
             qp_anim: 0.0,
+            qp_dragging: false,
+            qp_backdrop: None,
             edge_back_side: 0,
             edge_back_y: 0.0,
             edge_back_progress: 0.0,
@@ -151,6 +155,10 @@ impl Default for App {
 
 impl App {
     pub fn on_tap(&mut self, x: f32, y: f32, backend: &mut dyn PlatformBackend) -> bool {
+        self.edge_back_side = 0;
+        self.edge_back_progress = 0.0;
+        self.edge_back_ticked = false;
+        self.qp_dragging = false;
         if self.screen_asleep {
             self.screen_asleep = false;
             backend.set_brightness(self.brightness_pct.max(15));
@@ -220,9 +228,11 @@ impl App {
             }
             Action::OpenQuickPanel => {
                 self.quick_panel_open = true;
+                self.qp_dragging = false;
             }
             Action::CloseQuickPanel => {
                 self.quick_panel_open = false;
+                self.qp_dragging = false;
             }
             Action::ToggleHaptic => {
                 self.haptic_enabled = !self.haptic_enabled;
@@ -350,12 +360,14 @@ impl App {
                     ColorMode::Dark => ColorMode::Light,
                     ColorMode::Light => ColorMode::Dark,
                 };
+                self.qp_backdrop = None;
             }
             Action::ToggleSkinStyle => {
                 self.skin = match self.skin {
                     SkinStyle::OneUi => SkinStyle::OxygenOs,
                     SkinStyle::OxygenOs => SkinStyle::OneUi,
                 };
+                self.qp_backdrop = None;
             }
             Action::CycleTimezone => {
                 self.tz_hours = match self.tz_hours {
@@ -434,50 +446,44 @@ impl App {
                     return false;
                 }
             }
-            // Swipe up or edge-back to dismiss Quick Panel
-            if !self.gesture_fired
-                && (start_y - y > dp * 44.0
-                    || (start_x < dp * 26.0 && x - start_x > dp * 34.0)
-                    || (start_x > self.last_screen_w - dp * 26.0 && start_x - x > dp * 34.0))
-            {
-                self.gesture_fired = true;
-                self.quick_panel_open = false;
-                if self.haptic_enabled {
-                    backend.vibrate(self.haptic_pct.min(50), 15);
-                }
+            // Real-time 1:1 upward drag to close Quick Panel
+            if start_y - y > dp * 12.0 {
+                let sheet_h = dp * 468.0;
+                self.qp_dragging = true;
+                self.qp_anim = (1.0 - (start_y - y) / sheet_h).clamp(0.0, 1.0);
                 return true;
             }
             return false;
         }
 
-        // Full-screen gesture 1: Pull down from top status bar -> Quick Panel
-        if !self.gesture_fired && start_y < dp * 54.0 && y - start_y > dp * 28.0 {
-            self.gesture_fired = true;
-            self.quick_panel_open = true;
-            if self.haptic_enabled {
-                backend.vibrate(self.haptic_pct.min(55), 18);
-            }
+        // Full-screen gesture 1: Real-time 1:1 pull down from top status bar -> Quick Panel
+        if start_y < dp * 54.0 && y > start_y + dp * 8.0 {
+            let sheet_h = dp * 468.0;
+            self.qp_dragging = true;
+            self.qp_anim = ((y - start_y) / sheet_h).clamp(0.0, 1.0);
             return true;
         }
 
-        // Full-screen gesture 2: Left or Right edge swipe inward -> Live Android Edge-Back Pill
-        let from_left_edge = start_x < dp * 28.0 && x >= start_x;
-        let from_right_edge = start_x > self.last_screen_w - dp * 28.0 && x <= start_x;
-        if !self.gesture_fired && (from_left_edge || from_right_edge) && (y - start_y).abs() < dp * 110.0 {
-            let pull = if from_left_edge { x - start_x } else { start_x - x };
-            let prog = (pull / (dp * 58.0)).clamp(0.0, 1.0);
-            self.edge_back_side = if from_left_edge { -1 } else { 1 };
-            self.edge_back_y = y.clamp(dp * 100.0, self.last_screen_h - dp * 100.0);
-            self.edge_back_progress = prog;
-            if prog >= 0.72 && !self.edge_back_ticked {
-                self.edge_back_ticked = true;
-                if self.haptic_enabled {
-                    backend.vibrate(self.haptic_pct.min(60), 16);
+        // Full-screen gesture 2: Live Android Edge-Back Pill (ONLY on subpages!)
+        if self.page != Page::Home {
+            let from_left_edge = start_x < dp * 26.0 && x >= start_x;
+            let from_right_edge = start_x > self.last_screen_w - dp * 26.0 && x <= start_x;
+            if !self.gesture_fired && (from_left_edge || from_right_edge) && (y - start_y).abs() < dp * 110.0 {
+                let pull = if from_left_edge { x - start_x } else { start_x - x };
+                let prog = (pull / (dp * 58.0)).clamp(0.0, 1.0);
+                self.edge_back_side = if from_left_edge { -1 } else { 1 };
+                self.edge_back_y = y.clamp(dp * 100.0, self.last_screen_h - dp * 100.0);
+                self.edge_back_progress = prog;
+                if prog >= 0.72 && !self.edge_back_ticked {
+                    self.edge_back_ticked = true;
+                    if self.haptic_enabled {
+                        backend.vibrate(self.haptic_pct.min(55), 14);
+                    }
+                } else if prog < 0.55 {
+                    self.edge_back_ticked = false;
                 }
-            } else if prog < 0.55 {
-                self.edge_back_ticked = false;
+                return true;
             }
-            return true;
         }
 
         // Full-screen gesture 3: Bottom pill swipe up -> Home
@@ -504,27 +510,37 @@ impl App {
     }
 
     pub fn on_release(&mut self, backend: &mut dyn PlatformBackend) -> bool {
+        let mut changed = false;
+        if self.qp_dragging {
+            self.qp_dragging = false;
+            let should_open = if self.quick_panel_open {
+                self.qp_anim > 0.70
+            } else {
+                self.qp_anim > 0.28
+            };
+            self.quick_panel_open = should_open;
+            if should_open && self.haptic_enabled {
+                backend.vibrate(self.haptic_pct.min(45), 12);
+            }
+            changed = true;
+        }
         if self.edge_back_side != 0 {
             let triggered = self.edge_back_progress >= 0.72;
             self.edge_back_side = 0;
             self.edge_back_progress = 0.0;
             self.edge_back_ticked = false;
-            if triggered {
-                if self.quick_panel_open {
-                    self.quick_panel_open = false;
-                } else if self.page != Page::Home {
-                    self.page = Page::Home;
-                    self.scroll_y = 0.0;
-                    self.scroll_vel = 0.0;
-                    self.toast = None;
-                }
+            if triggered && self.page != Page::Home {
+                self.page = Page::Home;
+                self.scroll_y = 0.0;
+                self.scroll_vel = 0.0;
+                self.toast = None;
                 if self.haptic_enabled {
-                    backend.vibrate(self.haptic_pct.min(55), 14);
+                    backend.vibrate(self.haptic_pct.min(50), 12);
                 }
             }
-            return true;
+            changed = true;
         }
-        false
+        changed
     }
 
     pub fn on_scroll(&mut self, dy: f32) {
@@ -532,25 +548,32 @@ impl App {
         self.scroll_vel = self.scroll_vel * 0.45 + dy * 0.55;
     }
 
-    pub fn tick_animation(&mut self) -> bool {
+    pub fn tick_animation(&mut self, dt_secs: f32) -> bool {
         let mut changed = false;
+        let dt = dt_secs.clamp(0.004, 0.05);
 
-        // Smooth Quick Panel slide/fade spring animation
-        let qp_target = if self.quick_panel_open { 1.0f32 } else { 0.0f32 };
-        let qp_diff = qp_target - self.qp_anim;
-        if qp_diff.abs() > 0.01 {
-            self.qp_anim = (self.qp_anim + qp_diff * 0.30).clamp(0.0, 1.0);
-            changed = true;
-        } else if self.qp_anim != qp_target {
-            self.qp_anim = qp_target;
-            changed = true;
+        // Time-based exponential ease-out for Quick Panel (~180ms crisp snap)
+        if !self.qp_dragging {
+            let qp_target = if self.quick_panel_open { 1.0f32 } else { 0.0f32 };
+            let qp_diff = qp_target - self.qp_anim;
+            if qp_diff.abs() > 0.015 {
+                let k = 1.0 - (-18.0 * dt).exp();
+                self.qp_anim = (self.qp_anim + qp_diff * k).clamp(0.0, 1.0);
+                changed = true;
+            } else if self.qp_anim != qp_target {
+                self.qp_anim = qp_target;
+                if qp_target == 0.0 {
+                    self.qp_backdrop = None;
+                }
+                changed = true;
+            }
         }
 
-        // Scroll inertia glide
+        // Time-based scroll inertia glide
         if self.scroll_vel.abs() >= 0.8 {
             let prev = self.scroll_y;
             self.scroll_y = (self.scroll_y - self.scroll_vel).clamp(0.0, 900.0);
-            self.scroll_vel *= 0.86;
+            self.scroll_vel *= (-10.0 * dt).exp();
             if (self.scroll_y - prev).abs() > 0.3 {
                 changed = true;
             }
@@ -580,27 +603,47 @@ impl App {
             return;
         }
 
-        // Layer 1: Page content + opaque top app bar (drawn AFTER scrolling cards so zero bleed-through!)
-        match self.page {
-            Page::Splash => unreachable!(),
-            Page::Home => self.render_home(&mut c, &pal, &info),
-            Page::Install => self.render_install(&mut c, &pal, backend),
-            Page::Files => self.render_files(&mut c, &pal, backend),
-            Page::Wipe => self.render_wipe(&mut c, &pal),
-            Page::Mount => self.render_mount(&mut c, &pal, backend),
-            Page::Tools => self.render_tools(&mut c, &pal, &info),
-            Page::Terminal => self.render_terminal(&mut c, &pal),
-            Page::Avb => self.render_avb(&mut c, &pal, backend),
-            Page::About => self.render_about(&mut c, &pal, &info, advice),
-            Page::Reboot => self.render_reboot(&mut c, &pal),
-            Page::Settings => self.render_settings(&mut c, &pal, &info),
+        // Fast path: when Quick Panel is animating/open and we have a cached backdrop snapshot,
+        // copy the cached page in 1 memcpy instead of re-rasterizing the whole page behind it!
+        let qp_active = self.qp_anim > 0.01 || self.qp_dragging;
+        if qp_active {
+            if let Some(bg_bytes) = &self.qp_backdrop {
+                if bg_bytes.len() == c.pixmap.data().len() {
+                    c.pixmap.data_mut().copy_from_slice(bg_bytes);
+                } else {
+                    self.qp_backdrop = None;
+                }
+            }
+        } else {
+            self.qp_backdrop = None;
         }
 
-        // Layer 2: Status Bar ALWAYS painted on top of page content & header (never occluded!)
-        self.render_status_bar(&mut c, &pal, &clock, info.battery_pct, info.charging);
+        if !qp_active || self.qp_backdrop.is_none() {
+            // Layer 1: Page content + opaque top app bar
+            match self.page {
+                Page::Splash => unreachable!(),
+                Page::Home => self.render_home(&mut c, &pal, &info),
+                Page::Install => self.render_install(&mut c, &pal, backend),
+                Page::Files => self.render_files(&mut c, &pal, backend),
+                Page::Wipe => self.render_wipe(&mut c, &pal),
+                Page::Mount => self.render_mount(&mut c, &pal, backend),
+                Page::Tools => self.render_tools(&mut c, &pal, &info),
+                Page::Terminal => self.render_terminal(&mut c, &pal),
+                Page::Avb => self.render_avb(&mut c, &pal, backend),
+                Page::About => self.render_about(&mut c, &pal, &info, advice),
+                Page::Reboot => self.render_reboot(&mut c, &pal),
+                Page::Settings => self.render_settings(&mut c, &pal, &info),
+            }
+            // Layer 2: Status Bar ALWAYS painted on top of page content & header
+            self.render_status_bar(&mut c, &pal, &clock, info.battery_pct, info.charging);
+
+            if qp_active {
+                self.qp_backdrop = Some(c.pixmap.data().to_vec());
+            }
+        }
 
         // Layer 3: Animated Quick Panel overlay (slides smoothly via qp_anim 0.0..1.0)
-        if self.qp_anim > 0.01 {
+        if qp_active {
             self.render_quick_panel(&mut c, &pal, &info, &clock, &date_zh, self.qp_anim);
         } else {
             // Subtle One UI 9 bottom full-screen gesture hint pill
@@ -1203,7 +1246,7 @@ impl App {
         let ver_h = c.dp(64.0);
         c.fill_round_rect(pad, y, cw, ver_h, r, pal.card);
         c.draw_text("Meridian Recovery", pad + c.dp(18.0), y + c.dp(13.0), c.dp(15.0), pal.text_primary, false);
-        c.draw_text("v0.5.0 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
+        c.draw_text("v0.5.1 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
         self.hitboxes.push(HitBox {
             x: pad,
             y,

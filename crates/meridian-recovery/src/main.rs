@@ -583,7 +583,7 @@ fn auto_mount_data() {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.5.0 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.5.1 starting (AGPL-3.0)");
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
     auto_mount_data();
@@ -616,8 +616,14 @@ fn run() -> Result<()> {
     display.present(&pixmap);
 
     let splash_start = Instant::now();
+    let mut last_tick = Instant::now();
+    let mut perf_logs = 0u8;
     let mut logged_flip = false;
     loop {
+        let now = Instant::now();
+        let dt_secs = (now - last_tick).as_secs_f32();
+        last_tick = now;
+
         let mut dirty = false;
         if app.page == Page::Splash && splash_start.elapsed() >= Duration::from_millis(1200) {
             app.page = Page::Home;
@@ -628,6 +634,7 @@ fn run() -> Result<()> {
         for ev in input.poll() {
             match ev {
                 InputAction::Tap(x, y) => {
+                    last_drag = None;
                     if app.on_tap(x, y, &mut backend) {
                         dirty = true;
                     }
@@ -637,6 +644,13 @@ fn run() -> Result<()> {
                     last_drag = Some((start_x, start_y, x, y));
                 }
                 InputAction::Release => {
+                    // Flush any final drag BEFORE release so edge-back / QP never stick!
+                    if let Some((sx, sy, x, y)) = last_drag.take() {
+                        if app.on_drag(sx, sy, x, y, scroll_accum, &mut backend) {
+                            dirty = true;
+                        }
+                        scroll_accum = 0.0;
+                    }
                     if app.on_release(&mut backend) {
                         dirty = true;
                     }
@@ -672,15 +686,28 @@ fn run() -> Result<()> {
         } else if scroll_accum.abs() > 0.5 {
             app.on_scroll(scroll_accum);
             dirty = true;
-        } else if app.tick_animation() {
+        }
+        if app.tick_animation(dt_secs) {
             dirty = true;
         }
         if dirty {
+            let t0 = Instant::now();
             app.render(&mut pixmap, &fonts, &backend);
+            let t1 = Instant::now();
             display.present(&pixmap);
+            let t2 = Instant::now();
             if !logged_flip {
                 logged_flip = true;
                 log_line(&format!("active flip path: {}", display.backend_name()));
+            }
+            if perf_logs < 5 && app.page != Page::Splash {
+                perf_logs += 1;
+                log_line(&format!(
+                    "frame perf: render={:.1}ms present={:.1}ms total={:.1}ms",
+                    (t1 - t0).as_secs_f32() * 1000.0,
+                    (t2 - t1).as_secs_f32() * 1000.0,
+                    (t2 - t0).as_secs_f32() * 1000.0
+                ));
             }
         }
         if app.screenshot_requested || Path::new("/tmp/meridian_shot").exists() {
