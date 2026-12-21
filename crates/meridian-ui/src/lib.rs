@@ -7,7 +7,7 @@ use crate::icons::{draw_icon, IconKind};
 use crate::theme::{ColorMode, Palette, SkinStyle};
 use meridian_core::{DeviceInfo, NoonAdvice, PlatformBackend, RebootTarget};
 use std::path::PathBuf;
-use tiny_skia::{Color, Pixmap};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
@@ -90,10 +90,13 @@ pub struct App {
     pub qp_anim: f32,
     pub qp_dragging: bool,
     pub qp_backdrop: Option<Vec<u8>>,
+    pub qp_sheet: Option<Pixmap>,
+    pub qp_sheet_key: Option<(u32, u32, u8, u8, bool, ColorMode, SkinStyle, String)>,
     pub edge_back_side: i8, // -1 left, 1 right, 0 none
     pub edge_back_y: f32,
     pub edge_back_progress: f32,
     pub edge_back_ticked: bool,
+    pub edge_back_retracting: bool,
     pub term_input: String,
     pub term_lines: Vec<String>,
     pub brightness_pct: u8,
@@ -128,10 +131,13 @@ impl Default for App {
             qp_anim: 0.0,
             qp_dragging: false,
             qp_backdrop: None,
+            qp_sheet: None,
+            qp_sheet_key: None,
             edge_back_side: 0,
             edge_back_y: 0.0,
             edge_back_progress: 0.0,
             edge_back_ticked: false,
+            edge_back_retracting: false,
             term_input: String::new(),
             term_lines: vec![
                 "Meridian Shell v0.5.0 (AGPL-3.0)".into(),
@@ -158,6 +164,7 @@ impl App {
         self.edge_back_side = 0;
         self.edge_back_progress = 0.0;
         self.edge_back_ticked = false;
+        self.edge_back_retracting = false;
         self.qp_dragging = false;
         if self.screen_asleep {
             self.screen_asleep = false;
@@ -474,6 +481,7 @@ impl App {
                 self.edge_back_side = if from_left_edge { -1 } else { 1 };
                 self.edge_back_y = y.clamp(dp * 100.0, self.last_screen_h - dp * 100.0);
                 self.edge_back_progress = prog;
+                self.edge_back_retracting = false;
                 if prog >= 0.72 && !self.edge_back_ticked {
                     self.edge_back_ticked = true;
                     if self.haptic_enabled {
@@ -526,10 +534,11 @@ impl App {
         }
         if self.edge_back_side != 0 {
             let triggered = self.edge_back_progress >= 0.72;
-            self.edge_back_side = 0;
-            self.edge_back_progress = 0.0;
             self.edge_back_ticked = false;
             if triggered && self.page != Page::Home {
+                self.edge_back_side = 0;
+                self.edge_back_progress = 0.0;
+                self.edge_back_retracting = false;
                 self.page = Page::Home;
                 self.scroll_y = 0.0;
                 self.scroll_vel = 0.0;
@@ -537,6 +546,9 @@ impl App {
                 if self.haptic_enabled {
                     backend.vibrate(self.haptic_pct.min(50), 12);
                 }
+            } else {
+                // Smoothly spring-retract the jelly tab back into the edge
+                self.edge_back_retracting = true;
             }
             changed = true;
         }
@@ -546,6 +558,14 @@ impl App {
     pub fn on_scroll(&mut self, dy: f32) {
         self.scroll_y = (self.scroll_y - dy).clamp(0.0, 900.0);
         self.scroll_vel = self.scroll_vel * 0.45 + dy * 0.55;
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let qp_target = if self.quick_panel_open { 1.0f32 } else { 0.0f32 };
+        let qp_moving = !self.qp_dragging && (qp_target - self.qp_anim).abs() > 0.005;
+        let edge_moving = self.edge_back_retracting && self.edge_back_side != 0;
+        let scroll_moving = self.scroll_vel.abs() >= 0.8;
+        qp_moving || edge_moving || scroll_moving || self.page == Page::Splash
     }
 
     pub fn tick_animation(&mut self, dt_secs: f32) -> bool {
@@ -564,9 +584,22 @@ impl App {
                 self.qp_anim = qp_target;
                 if qp_target == 0.0 {
                     self.qp_backdrop = None;
+                    self.qp_sheet = None;
+                    self.qp_sheet_key = None;
                 }
                 changed = true;
             }
+        }
+
+        // Smooth spring retract for released Edge-Back jelly tab
+        if self.edge_back_retracting && self.edge_back_side != 0 {
+            self.edge_back_progress *= (-24.0 * dt).exp();
+            if self.edge_back_progress < 0.02 {
+                self.edge_back_progress = 0.0;
+                self.edge_back_side = 0;
+                self.edge_back_retracting = false;
+            }
+            changed = true;
         }
 
         // Time-based scroll inertia glide
@@ -595,30 +628,25 @@ impl App {
         let date_zh = NoonAdvice::date_zh_with_tz(self.tz_hours);
         let advice = self.noon_override.unwrap_or(real_advice);
 
-        let mut c = Canvas::new(pixmap, fonts);
-        c.clear(pal.bg);
+        let qp_active = self.qp_anim > 0.01 || self.qp_dragging;
+        if !qp_active {
+            self.qp_backdrop = None;
+        } else if let Some(bg_bytes) = &self.qp_backdrop {
+            if bg_bytes.len() != pixmap.data().len() {
+                self.qp_backdrop = None;
+            }
+        }
 
         if self.page == Page::Splash {
+            let mut c = Canvas::new(pixmap, fonts);
+            c.clear(pal.bg);
             self.render_splash(&mut c, &pal, &info);
             return;
         }
 
-        // Fast path: when Quick Panel is animating/open and we have a cached backdrop snapshot,
-        // copy the cached page in 1 memcpy instead of re-rasterizing the whole page behind it!
-        let qp_active = self.qp_anim > 0.01 || self.qp_dragging;
-        if qp_active {
-            if let Some(bg_bytes) = &self.qp_backdrop {
-                if bg_bytes.len() == c.pixmap.data().len() {
-                    c.pixmap.data_mut().copy_from_slice(bg_bytes);
-                } else {
-                    self.qp_backdrop = None;
-                }
-            }
-        } else {
-            self.qp_backdrop = None;
-        }
-
         if !qp_active || self.qp_backdrop.is_none() {
+            let mut c = Canvas::new(pixmap, fonts);
+            c.clear(pal.bg);
             // Layer 1: Page content + opaque top app bar
             match self.page {
                 Page::Splash => unreachable!(),
@@ -642,10 +670,13 @@ impl App {
             }
         }
 
-        // Layer 3: Animated Quick Panel overlay (slides smoothly via qp_anim 0.0..1.0)
+        // Layer 3: Ultra-fast cached Quick Panel sheet + fused integer dim composite
         if qp_active {
-            self.render_quick_panel(&mut c, &pal, &info, &clock, &date_zh, self.qp_anim);
-        } else {
+            self.render_quick_panel_fast(pixmap, fonts, &pal, &info, &clock, &date_zh, self.qp_anim);
+        }
+
+        let mut c = Canvas::new(pixmap, fonts);
+        if !qp_active {
             // Subtle One UI 9 bottom full-screen gesture hint pill
             let w = c.pixmap.width() as f32;
             let h = c.pixmap.height() as f32;
@@ -654,35 +685,90 @@ impl App {
             c.fill_round_rect((w - pw) * 0.5, h - c.dp(12.0), pw, ph, ph * 0.5, pal.text_muted);
         }
 
-        // Layer 4: Live Android Edge-Back gesture bubble indicator
-        if self.edge_back_side != 0 && self.edge_back_progress > 0.04 {
+        // Layer 4: Native One UI 9 / Android Bezier Jelly-Tab Edge-Back indicator
+        if self.edge_back_side != 0 && self.edge_back_progress > 0.02 {
             let w = c.pixmap.width() as f32;
-            let p = self.edge_back_progress;
-            let pill_w = c.dp(18.0 + 28.0 * p);
-            let pill_h = c.dp(48.0 + 18.0 * p);
-            let py = self.edge_back_y - pill_h * 0.5;
-            let px = if self.edge_back_side < 0 {
-                -c.dp(14.0)
-            } else {
-                w - pill_w + c.dp(14.0)
+            let p = self.edge_back_progress.clamp(0.0, 1.0);
+            // Smooth rubber-band ease-out protrusion (0..38dp)
+            let rubber = 1.0 - (1.0 - p).powi(2);
+            let depth = c.dp(38.0 * rubber);
+            let half_h = c.dp(66.0 + 10.0 * rubber);
+            let cy = self.edge_back_y;
+            let is_left = self.edge_back_side < 0;
+            let edge_x = if is_left { 0.0 } else { w };
+            let dir = if is_left { 1.0f32 } else { -1.0f32 };
+
+            let build_wave = |d: f32, hh: f32| {
+                let mut pb = PathBuilder::new();
+                pb.move_to(edge_x, cy - hh);
+                pb.cubic_to(
+                    edge_x,
+                    cy - hh * 0.52,
+                    edge_x + dir * d,
+                    cy - hh * 0.34,
+                    edge_x + dir * d,
+                    cy,
+                );
+                pb.cubic_to(
+                    edge_x + dir * d,
+                    cy + hh * 0.34,
+                    edge_x,
+                    cy + hh * 0.52,
+                    edge_x,
+                    cy + hh,
+                );
+                pb.close();
+                pb.finish()
             };
-            let bg = if p >= 0.72 {
+
+            // Subtle soft shadow halo behind the jelly tab
+            if let Some(sh_path) = build_wave(depth + c.dp(2.5), half_h + c.dp(3.0)) {
+                let mut sh_paint = Paint::default();
+                sh_paint.set_color(Color::from_rgba8(0, 0, 0, (48.0 * rubber) as u8));
+                sh_paint.anti_alias = true;
+                c.pixmap.fill_path(&sh_path, &sh_paint, FillRule::Winding, Transform::identity(), None);
+            }
+
+            // Main frosted glass / One UI Accent Blue jelly tab
+            let ready = p >= 0.72;
+            let tab_bg = if ready {
                 pal.accent
             } else if pal.is_dark {
-                Color::from_rgba8(54, 54, 62, 235)
+                Color::from_rgba8(242, 242, 248, (226.0 * rubber.max(0.35)) as u8)
             } else {
-                Color::from_rgba8(225, 225, 232, 240)
+                Color::from_rgba8(30, 30, 36, (214.0 * rubber.max(0.35)) as u8)
             };
-            let fg = if p >= 0.72 { Color::WHITE } else { pal.text_primary };
-            c.fill_round_rect(px, py, pill_w, pill_h, pill_h * 0.5, bg);
-            let icx = if self.edge_back_side < 0 {
-                px + pill_w - c.dp(15.0)
-            } else {
-                px + c.dp(15.0)
-            };
-            let icon = if self.edge_back_side < 0 { IconKind::ChevronRight } else { IconKind::Back };
-            let isz = c.dp(15.0);
-            draw_icon(&mut c, icon, icx, self.edge_back_y, isz, fg);
+            if let Some(tab_path) = build_wave(depth, half_h) {
+                let mut paint = Paint::default();
+                paint.set_color(tab_bg);
+                paint.anti_alias = true;
+                c.pixmap.fill_path(&tab_path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+
+            // Crisp centered Back chevron (<) scaling smoothly with pull progress
+            if depth > c.dp(10.0) {
+                let icon_alpha = ((p - 0.15) / 0.45).clamp(0.0, 1.0);
+                let fg_base = if ready {
+                    Color::WHITE
+                } else if pal.is_dark {
+                    Color::from_rgba8(24, 24, 30, 255)
+                } else {
+                    Color::WHITE
+                };
+                let fg = Color::from_rgba(
+                    fg_base.red(),
+                    fg_base.green(),
+                    fg_base.blue(),
+                    icon_alpha,
+                )
+                .unwrap_or(fg_base);
+                let icx = edge_x + dir * (depth * 0.48);
+                let arm = c.dp(4.8 + 2.2 * rubber);
+                let stroke = c.dp(2.2);
+                // Always point '<' (universally Back) with subtle inward lean
+                c.stroke_line(icx + arm * 0.55, cy - arm, icx - arm * 0.55, cy, stroke, fg);
+                c.stroke_line(icx - arm * 0.55, cy, icx + arm * 0.55, cy + arm, stroke, fg);
+            }
         }
 
         if let Some(msg) = &self.toast {
@@ -771,75 +857,211 @@ impl App {
         });
     }
 
-    fn render_quick_panel(
+    fn render_quick_panel_fast(
         &mut self,
-        c: &mut Canvas,
+        pixmap: &mut Pixmap,
+        fonts: &FontPack,
         pal: &Palette,
         info: &DeviceInfo,
         clock: &str,
         date_zh: &str,
         anim: f32,
     ) {
-        let w = c.pixmap.width() as f32;
-        let h = c.pixmap.height() as f32;
+        let pw = pixmap.width();
+        let ph = pixmap.height();
+        let scale = pw as f32 / 360.0;
+        let dp = |v: f32| v * scale;
+        let w = pw as f32;
+        let h = ph as f32;
 
-        // Smoothly faded dimmed backdrop
-        let dim_alpha = (145.0 * anim).round().clamp(0.0, 145.0) as u8;
-        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, dim_alpha));
+        let sheet_h = dp(468.0);
+        let sheet_h_px = (sheet_h.ceil() as u32).min(ph).max(1);
+        let y_shift = -(1.0 - anim) * sheet_h;
+
+        // 1. Rebuild cached Quick Panel sheet Pixmap ONLY when its content changes
+        let key = (
+            pw,
+            sheet_h_px,
+            self.brightness_pct,
+            self.haptic_pct,
+            self.haptic_enabled,
+            self.mode,
+            self.skin,
+            clock.to_string(),
+        );
+        if self.qp_sheet.is_none() || self.qp_sheet_key.as_ref() != Some(&key) {
+            if let Some(mut sheet_pm) = Pixmap::new(pw, sheet_h_px) {
+                sheet_pm.fill(Color::TRANSPARENT);
+                let mut sc = Canvas::new(&mut sheet_pm, fonts);
+                self.paint_quick_panel_sheet(&mut sc, pal, info, clock, date_zh, sheet_h);
+                self.qp_sheet = Some(sheet_pm);
+                self.qp_sheet_key = Some(key);
+            }
+        }
+
+        // 2. Ultra-fast single-pass composite of cached qp_backdrop (dimmed) + cached qp_sheet
+        let dim_alpha = (145.0 * anim).round().clamp(0.0, 145.0) as u32;
+        let inv_dim = 256u32 - dim_alpha;
+        let sheet_bottom = ((y_shift + sheet_h).round() as i32).clamp(0, ph as i32) as usize;
+        let corner_rows = (dp(32.0).ceil() as usize).min(sheet_h_px as usize);
+        let solid_end = sheet_bottom.saturating_sub(corner_rows);
+        let row_bytes = (pw as usize) * 4;
+        let sheet_src_y0 = (sheet_h_px as usize).saturating_sub(sheet_bottom);
+
+        if let (Some(bg_bytes), Some(sheet_pm)) = (&self.qp_backdrop, &self.qp_sheet) {
+            let sheet_bytes = sheet_pm.data();
+            let dst = pixmap.data_mut();
+            let total_rows = ph as usize;
+
+            // Band A: Solid opaque Quick Panel body -> pure memcpy (zero blending, zero backdrop read!)
+            if solid_end > 0 {
+                let src_off = sheet_src_y0 * row_bytes;
+                let len = solid_end * row_bytes;
+                if src_off + len <= sheet_bytes.len() && len <= dst.len() {
+                    dst[..len].copy_from_slice(&sheet_bytes[src_off..src_off + len]);
+                }
+            }
+
+            // Band B: Rounded bottom corner strip (~32dp) -> dim backdrop + SrcOver premultiplied sheet
+            for y in solid_end..sheet_bottom {
+                let sy = sheet_src_y0 + y;
+                let d_off = y * row_bytes;
+                let s_off = sy * row_bytes;
+                if s_off + row_bytes > sheet_bytes.len() || d_off + row_bytes > dst.len() {
+                    continue;
+                }
+                let d_row = &mut dst[d_off..d_off + row_bytes];
+                let b_row = &bg_bytes[d_off..d_off + row_bytes];
+                let s_row = &sheet_bytes[s_off..s_off + row_bytes];
+                for x in (0..row_bytes).step_by(4) {
+                    let sa = s_row[x + 3] as u32;
+                    if sa == 255 {
+                        d_row[x] = s_row[x];
+                        d_row[x + 1] = s_row[x + 1];
+                        d_row[x + 2] = s_row[x + 2];
+                        d_row[x + 3] = 255;
+                    } else {
+                        let br = (b_row[x] as u32 * inv_dim) >> 8;
+                        let bg = (b_row[x + 1] as u32 * inv_dim) >> 8;
+                        let bb = (b_row[x + 2] as u32 * inv_dim) >> 8;
+                        if sa == 0 {
+                            d_row[x] = br as u8;
+                            d_row[x + 1] = bg as u8;
+                            d_row[x + 2] = bb as u8;
+                            d_row[x + 3] = 255;
+                        } else {
+                            let inv_sa = 255 - sa;
+                            d_row[x] = (s_row[x] as u32 + ((br * inv_sa) >> 8)).min(255) as u8;
+                            d_row[x + 1] = (s_row[x + 1] as u32 + ((bg * inv_sa) >> 8)).min(255) as u8;
+                            d_row[x + 2] = (s_row[x + 2] as u32 + ((bb * inv_sa) >> 8)).min(255) as u8;
+                            d_row[x + 3] = 255;
+                        }
+                    }
+                }
+            }
+
+            // Band C: Dimmed backdrop below sheet -> fast integer multiply
+            for y in sheet_bottom..total_rows {
+                let off = y * row_bytes;
+                let d_row = &mut dst[off..off + row_bytes];
+                let b_row = &bg_bytes[off..off + row_bytes];
+                for (dpix, bpix) in d_row.chunks_exact_mut(4).zip(b_row.chunks_exact(4)) {
+                    dpix[0] = ((bpix[0] as u32 * inv_dim) >> 8) as u8;
+                    dpix[1] = ((bpix[1] as u32 * inv_dim) >> 8) as u8;
+                    dpix[2] = ((bpix[2] as u32 * inv_dim) >> 8) as u8;
+                    dpix[3] = 255;
+                }
+            }
+        }
+
+        // 3. Populate hitboxes & slider rects for the current y_shift (pure math, <0.005ms)
+        let pad = dp(18.0);
+        let cw = w - pad * 2.0;
+        let sl_y = y_shift + dp(354.0);
+        let sl_h = dp(46.0);
+        let sl_gap = dp(12.0);
+        let sl_w = (cw - sl_gap) * 0.5;
+        self.brightness_slider = Some(SliderRect { x: pad, y: sl_y, w: sl_w, h: sl_h });
+        self.haptic_slider = Some(SliderRect { x: pad + sl_w + sl_gap, y: sl_y, w: sl_w, h: sl_h });
+
         if self.quick_panel_open {
             self.hitboxes.clear();
-            self.hitboxes.push(HitBox {
-                x: 0.0,
-                y: 0.0,
-                w,
-                h,
-                action: Action::CloseQuickPanel,
-            });
-        }
+            self.hitboxes.push(HitBox { x: 0.0, y: 0.0, w, h, action: Action::CloseQuickPanel });
+            self.hitboxes.push(HitBox { x: 0.0, y: y_shift, w, h: sheet_h, action: Action::DismissToast });
 
-        // Smoothly sliding One UI 9 Quick Panel sheet
-        let sheet_h = c.dp(468.0);
-        let y_shift = -(1.0 - anim) * sheet_h;
-        let sheet_bg = if pal.is_dark {
-            Color::from_rgba8(24, 24, 29, 250)
-        } else {
-            Color::from_rgba8(248, 248, 251, 252)
-        };
-        c.fill_round_rect(0.0, y_shift - c.dp(24.0), w, sheet_h + c.dp(24.0), c.dp(30.0), sheet_bg);
-        if self.quick_panel_open {
-            self.hitboxes.push(HitBox {
-                x: 0.0,
-                y: y_shift,
-                w,
-                h: sheet_h,
-                action: Action::DismissToast,
-            });
+            let actions = [
+                Action::ToggleColorMode,
+                Action::ToggleHaptic,
+                Action::Navigate(Page::Mount),
+                Action::Navigate(Page::Files),
+                Action::Navigate(Page::Terminal),
+                Action::TakeScreenshot,
+                Action::SleepScreen,
+                Action::Navigate(Page::Settings),
+            ];
+            let cols = 4usize;
+            let pad_x = dp(20.0);
+            let cell_w = (w - pad_x * 2.0) / cols as f32;
+            let tile_y0 = y_shift + dp(92.0);
+            let row_gap = dp(88.0);
+            let tile_r = dp(25.0);
+            for (idx, action) in actions.into_iter().enumerate() {
+                let col = idx % cols;
+                let row = idx / cols;
+                let cx = pad_x + (col as f32 + 0.5) * cell_w;
+                let cy = tile_y0 + row as f32 * row_gap + tile_r;
+                self.hitboxes.push(HitBox {
+                    x: cx - tile_r - dp(6.0),
+                    y: cy - tile_r - dp(4.0),
+                    w: (tile_r + dp(6.0)) * 2.0,
+                    h: tile_r * 2.0 + dp(26.0),
+                    action,
+                });
+            }
         }
+    }
+
+    fn paint_quick_panel_sheet(
+        &self,
+        c: &mut Canvas,
+        pal: &Palette,
+        info: &DeviceInfo,
+        clock: &str,
+        date_zh: &str,
+        sheet_h: f32,
+    ) {
+        let w = c.pixmap.width() as f32;
+        let sheet_bg = if pal.is_dark {
+            Color::from_rgba8(24, 24, 29, 255)
+        } else {
+            Color::from_rgba8(248, 248, 251, 255)
+        };
+        c.fill_round_rect(0.0, -c.dp(24.0), w, sheet_h + c.dp(24.0), c.dp(30.0), sheet_bg);
 
         // Big Clock + Date header
-        c.draw_text(clock, c.dp(24.0), y_shift + c.dp(26.0), c.dp(34.0), pal.text_primary, true);
-        c.draw_text(date_zh, c.dp(128.0), y_shift + c.dp(41.0), c.dp(13.5), pal.text_secondary, false);
+        c.draw_text(clock, c.dp(24.0), c.dp(26.0), c.dp(34.0), pal.text_primary, true);
+        c.draw_text(date_zh, c.dp(128.0), c.dp(41.0), c.dp(13.5), pal.text_secondary, false);
 
         // 4x2 Circular Quick Tiles
-        let tiles: [(IconKind, &str, bool, Action); 8] = [
-            (if pal.is_dark { IconKind::Sun } else { IconKind::Moon }, if pal.is_dark { "深色" } else { "浅色" }, pal.is_dark, Action::ToggleColorMode),
-            (IconKind::Vibrate, "震动", self.haptic_enabled, Action::ToggleHaptic),
-            (IconKind::Mount, "分区挂载", false, Action::Navigate(Page::Mount)),
-            (IconKind::Files, "文件管理", false, Action::Navigate(Page::Files)),
-            (IconKind::Tools, "终端", false, Action::Navigate(Page::Terminal)),
-            (IconKind::Camera, "截屏", false, Action::TakeScreenshot),
-            (IconKind::Reboot, "熄屏", false, Action::SleepScreen),
-            (IconKind::Settings, "设置", false, Action::Navigate(Page::Settings)),
+        let tiles: [(IconKind, &str, bool); 8] = [
+            (if pal.is_dark { IconKind::Sun } else { IconKind::Moon }, if pal.is_dark { "深色" } else { "浅色" }, pal.is_dark),
+            (IconKind::Vibrate, "震动", self.haptic_enabled),
+            (IconKind::Mount, "分区挂载", false),
+            (IconKind::Files, "文件管理", false),
+            (IconKind::Tools, "终端", false),
+            (IconKind::Camera, "截屏", false),
+            (IconKind::Reboot, "熄屏", false),
+            (IconKind::Settings, "设置", false),
         ];
 
         let cols = 4usize;
         let pad_x = c.dp(20.0);
         let cell_w = (w - pad_x * 2.0) / cols as f32;
-        let tile_y0 = y_shift + c.dp(92.0);
+        let tile_y0 = c.dp(92.0);
         let row_gap = c.dp(88.0);
         let tile_r = c.dp(25.0);
 
-        for (idx, (icon, label, active, action)) in tiles.iter().enumerate() {
+        for (idx, (icon, label, active)) in tiles.iter().enumerate() {
             let col = idx % cols;
             let row = idx / cols;
             let cx = pad_x + (col as f32 + 0.5) * cell_w;
@@ -849,19 +1071,10 @@ impl App {
             c.fill_circle(cx, cy, tile_r, bg);
             draw_icon(c, *icon, cx, cy, c.dp(21.0), fg);
             c.draw_text_centered(label, cx, cy + tile_r + c.dp(8.0), c.dp(11.5), pal.text_secondary, false);
-            if self.quick_panel_open {
-                self.hitboxes.push(HitBox {
-                    x: cx - tile_r - c.dp(6.0),
-                    y: cy - tile_r - c.dp(4.0),
-                    w: (tile_r + c.dp(6.0)) * 2.0,
-                    h: tile_r * 2.0 + c.dp(26.0),
-                    action: action.clone(),
-                });
-            }
         }
 
         // Live Hardware Telemetry Pill (Data / Slot / Battery / Temperature)
-        let tel_y = y_shift + c.dp(278.0);
+        let tel_y = c.dp(278.0);
         let tel_h = c.dp(60.0);
         let pad = c.dp(18.0);
         let cw = w - pad * 2.0;
@@ -884,41 +1097,39 @@ impl App {
         }
 
         // Side-by-side One UI Pill Sliders: Brightness & Haptic Strength
-        let sl_y = y_shift + c.dp(354.0);
+        let sl_y = c.dp(354.0);
         let sl_h = c.dp(46.0);
         let sl_gap = c.dp(12.0);
         let sl_w = (cw - sl_gap) * 0.5;
 
-        let b_rect = SliderRect { x: pad, y: sl_y, w: sl_w, h: sl_h };
-        self.brightness_slider = Some(b_rect);
-        c.fill_round_rect(b_rect.x, b_rect.y, b_rect.w, b_rect.h, sl_h * 0.5, pal.card_alt);
-        let bf = (b_rect.w * (self.brightness_pct as f32 / 100.0)).max(sl_h);
-        c.fill_round_rect(b_rect.x, b_rect.y, bf, b_rect.h, sl_h * 0.5, pal.accent);
-        draw_icon(c, IconKind::Sun, b_rect.x + sl_h * 0.5, b_rect.y + sl_h * 0.5, c.dp(19.0), Color::WHITE);
+        let bx = pad;
+        c.fill_round_rect(bx, sl_y, sl_w, sl_h, sl_h * 0.5, pal.card_alt);
+        let bf = (sl_w * (self.brightness_pct as f32 / 100.0)).max(sl_h);
+        c.fill_round_rect(bx, sl_y, bf, sl_h, sl_h * 0.5, pal.accent);
+        draw_icon(c, IconKind::Sun, bx + sl_h * 0.5, sl_y + sl_h * 0.5, c.dp(19.0), Color::WHITE);
         c.draw_text_right(
             &format!("{}%", self.brightness_pct),
-            b_rect.x + b_rect.w - c.dp(12.0),
-            b_rect.y + c.dp(15.0),
+            bx + sl_w - c.dp(12.0),
+            sl_y + c.dp(15.0),
             c.dp(12.0),
             if self.brightness_pct > 72 { Color::WHITE } else { pal.text_primary },
             true,
         );
 
-        let h_rect = SliderRect { x: pad + sl_w + sl_gap, y: sl_y, w: sl_w, h: sl_h };
-        self.haptic_slider = Some(h_rect);
-        c.fill_round_rect(h_rect.x, h_rect.y, h_rect.w, h_rect.h, sl_h * 0.5, pal.card_alt);
+        let hx = pad + sl_w + sl_gap;
+        c.fill_round_rect(hx, sl_y, sl_w, sl_h, sl_h * 0.5, pal.card_alt);
         let hf = if self.haptic_pct == 0 {
             sl_h
         } else {
-            (h_rect.w * (self.haptic_pct as f32 / 100.0)).max(sl_h)
+            (sl_w * (self.haptic_pct as f32 / 100.0)).max(sl_h)
         };
         let h_col = if self.haptic_enabled && self.haptic_pct > 0 { pal.accent } else { pal.switch_off };
-        c.fill_round_rect(h_rect.x, h_rect.y, hf, h_rect.h, sl_h * 0.5, h_col);
-        draw_icon(c, IconKind::Vibrate, h_rect.x + sl_h * 0.5, h_rect.y + sl_h * 0.5, c.dp(19.0), Color::WHITE);
+        c.fill_round_rect(hx, sl_y, hf, sl_h, sl_h * 0.5, h_col);
+        draw_icon(c, IconKind::Vibrate, hx + sl_h * 0.5, sl_y + sl_h * 0.5, c.dp(19.0), Color::WHITE);
         c.draw_text_right(
             &format!("{}%", self.haptic_pct),
-            h_rect.x + h_rect.w - c.dp(12.0),
-            h_rect.y + c.dp(15.0),
+            hx + sl_w - c.dp(12.0),
+            sl_y + c.dp(15.0),
             c.dp(12.0),
             if self.haptic_pct > 72 { Color::WHITE } else { pal.text_primary },
             true,
@@ -926,7 +1137,7 @@ impl App {
 
         // Bottom pill grab handle
         let hw = c.dp(42.0);
-        c.fill_round_rect((w - hw) * 0.5, y_shift + sheet_h - c.dp(16.0), hw, c.dp(4.5), c.dp(2.25), pal.text_muted);
+        c.fill_round_rect((w - hw) * 0.5, sheet_h - c.dp(16.0), hw, c.dp(4.5), c.dp(2.25), pal.text_muted);
     }
 
     /// Native One UI 9 Settings Home Screen:
@@ -1246,7 +1457,7 @@ impl App {
         let ver_h = c.dp(64.0);
         c.fill_round_rect(pad, y, cw, ver_h, r, pal.card);
         c.draw_text("Meridian Recovery", pad + c.dp(18.0), y + c.dp(13.0), c.dp(15.0), pal.text_primary, false);
-        c.draw_text("v0.5.1 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
+        c.draw_text("v0.5.2 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
         self.hitboxes.push(HitBox {
             x: pad,
             y,

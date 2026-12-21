@@ -265,6 +265,27 @@ impl TouchInput {
         lines.join(", ")
     }
 
+    pub fn wait_events(&self, timeout_ms: i32) {
+        if self.devices.is_empty() {
+            if timeout_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+            }
+            return;
+        }
+        let mut fds: Vec<libc::pollfd> = self
+            .devices
+            .iter()
+            .map(|d| libc::pollfd {
+                fd: d.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        unsafe {
+            let _ = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+        }
+    }
+
     pub fn poll(&mut self) -> Vec<InputAction> {
         let mut out = Vec::new();
         let ev_size = std::mem::size_of::<InputEvent>();

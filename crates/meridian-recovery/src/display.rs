@@ -404,6 +404,9 @@ pub struct DrmDisplay {
     pub height: u32,
     pub refresh_hz: u32,
     pub last_flip_mode: &'static str,
+    pub last_blit_ms: f32,
+    pub last_sync_ms: f32,
+    pub last_flip_ms: f32,
 }
 
 impl DrmDisplay {
@@ -615,6 +618,9 @@ impl DrmDisplay {
             height,
             refresh_hz: mode.vrefresh,
             last_flip_mode: flip_label,
+            last_blit_ms: 0.0,
+            last_sync_ms: 0.0,
+            last_flip_ms: 0.0,
         })
     }
 
@@ -884,6 +890,7 @@ impl DrmDisplay {
         let h = (self.height as usize).min(pixmap.height() as usize);
         let src_stride = (pixmap.width() as usize) * 4;
 
+        let t_sync0 = Instant::now();
         if buf.dma_fd >= 0 {
             let mut sync = DmaBufSync {
                 flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE,
@@ -892,8 +899,9 @@ impl DrmDisplay {
                 let _ = libc::ioctl(buf.dma_fd, DMA_BUF_IOCTL_SYNC as _, &mut sync);
             }
         }
+        let t_blit0 = Instant::now();
 
-        // 4-thread parallel RGBA -> XRGB8888 row blit across ARM64 cores (~3ms for 1440x3088)
+        // 4-thread parallel RGBA -> XRGB8888 row blit across ARM64 cores
         let dst_base = buf.ptr as usize;
         let dst_pitch = buf.pitch;
         let threads = 4usize.min(h.max(1));
@@ -909,8 +917,8 @@ impl DrmDisplay {
                     let mut local_row = vec![0u32; w];
                     for y in y0..y1 {
                         let src_row = &src[y * src_stride..y * src_stride + w * 4];
-                        for (x, px) in src_row.chunks_exact(4).enumerate() {
-                            local_row[x] = 0xff00_0000
+                        for (dst_px, px) in local_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                            *dst_px = 0xff00_0000
                                 | ((px[0] as u32) << 16)
                                 | ((px[1] as u32) << 8)
                                 | (px[2] as u32);
@@ -924,6 +932,7 @@ impl DrmDisplay {
             }
         });
         let _ = &self.row_buf;
+        let t_blit1 = Instant::now();
 
         if buf.dma_fd >= 0 {
             let mut sync = DmaBufSync {
@@ -934,6 +943,7 @@ impl DrmDisplay {
             }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let t_flip0 = Instant::now();
 
         let fb_id = buf.fb_id;
         let ok = if !self.pipeline_ready {
@@ -976,6 +986,10 @@ impl DrmDisplay {
             }
             self.last_flip_mode = "setcrtc-fallback";
         }
+        let t_flip1 = Instant::now();
+        self.last_blit_ms = (t_blit1 - t_blit0).as_secs_f32() * 1000.0;
+        self.last_sync_ms = ((t_blit0 - t_sync0) + (t_flip0 - t_blit1)).as_secs_f32() * 1000.0;
+        self.last_flip_ms = (t_flip1 - t_flip0).as_secs_f32() * 1000.0;
         self.back = 1 - self.back;
     }
 }
@@ -1212,6 +1226,13 @@ impl Display {
         match self {
             Display::Drm(d) => d.present(pixmap),
             Display::Fb(f) => f.present(pixmap),
+        }
+    }
+
+    pub fn perf_breakdown(&self) -> (f32, f32, f32) {
+        match self {
+            Display::Drm(d) => (d.last_blit_ms, d.last_sync_ms, d.last_flip_ms),
+            Display::Fb(_) => (0.0, 0.0, 0.0),
         }
     }
 }

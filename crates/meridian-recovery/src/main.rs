@@ -20,6 +20,10 @@ fn log_line(msg: &str) {
     let line = format!("[meridian] {msg}\n");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open("/tmp/meridian.log") {
         let _ = f.write_all(line.as_bytes());
+        unsafe {
+            let p = CString::new("/tmp/meridian.log").unwrap();
+            libc::chmod(p.as_ptr(), 0o644);
+        }
     }
     if let Ok(mut k) = OpenOptions::new().write(true).open("/dev/kmsg") {
         let _ = k.write_all(line.as_bytes());
@@ -566,6 +570,42 @@ impl PlatformBackend for AndroidBackend {
     }
 }
 
+fn configure_cpu_power_management() {
+    let base = Path::new("/sys/devices/system/cpu/cpufreq");
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let mut switched = 0u32;
+    let mut chosen_gov = String::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("policy") {
+            continue;
+        }
+        let avail = std::fs::read_to_string(dir.join("scaling_available_governors"))
+            .unwrap_or_default();
+        let gov = if avail.split_whitespace().any(|g| g == "walt") {
+            "walt"
+        } else if avail.split_whitespace().any(|g| g == "schedutil") {
+            "schedutil"
+        } else if avail.split_whitespace().any(|g| g == "conservative") {
+            "conservative"
+        } else {
+            continue;
+        };
+        if std::fs::write(dir.join("scaling_governor"), gov).is_ok() {
+            switched += 1;
+            chosen_gov = gov.to_string();
+        }
+    }
+    if switched > 0 {
+        log_line(&format!(
+            "CPU cpufreq switched to '{chosen_gov}' across {switched} policies (idle power saving)"
+        ));
+    }
+}
+
 fn auto_mount_data() {
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
     if mounts.lines().any(|l| l.split_whitespace().nth(1) == Some("/data")) {
@@ -583,7 +623,8 @@ fn auto_mount_data() {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.5.1 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.5.2 starting (AGPL-3.0)");
+    configure_cpu_power_management();
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
     auto_mount_data();
@@ -700,13 +741,17 @@ fn run() -> Result<()> {
                 logged_flip = true;
                 log_line(&format!("active flip path: {}", display.backend_name()));
             }
-            if perf_logs < 5 && app.page != Page::Splash {
+            if perf_logs < 30 && app.page != Page::Splash {
                 perf_logs += 1;
+                let (blit_ms, sync_ms, flip_ms) = display.perf_breakdown();
                 log_line(&format!(
-                    "frame perf: render={:.1}ms present={:.1}ms total={:.1}ms",
+                    "frame perf: render={:.1}ms blit={:.1}ms sync={:.1}ms flip={:.1}ms total={:.1}ms qp={:.2}",
                     (t1 - t0).as_secs_f32() * 1000.0,
-                    (t2 - t1).as_secs_f32() * 1000.0,
-                    (t2 - t0).as_secs_f32() * 1000.0
+                    blit_ms,
+                    sync_ms,
+                    flip_ms,
+                    (t2 - t0).as_secs_f32() * 1000.0,
+                    app.qp_anim
                 ));
             }
         }
@@ -724,7 +769,12 @@ fn run() -> Result<()> {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(4));
+        if !dirty && !app.is_animating() {
+            // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup)
+            input.wait_events(250);
+        } else if !dirty && app.page == Page::Splash {
+            input.wait_events(40);
+        }
     }
 }
 
