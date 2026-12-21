@@ -24,6 +24,26 @@ fn log_line(msg: &str) {
     }
 }
 
+/// Clear the AOSP Bootloader Control Block (BCB, first 2048 bytes of /misc) so
+/// rebooting to System does not loop back into Recovery when entered via `adb reboot recovery`.
+fn clear_bcb_misc() {
+    let candidates = [
+        "/dev/block/by-name/misc",
+        "/dev/block/bootdevice/by-name/misc",
+    ];
+    for path in candidates {
+        if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+            let zeros = [0u8; 2048];
+            if f.write_all(&zeros).is_ok() {
+                let _ = f.sync_all();
+                log_line(&format!("cleared BCB in {path}"));
+                return;
+            }
+        }
+    }
+    log_line("warn: could not clear /misc BCB");
+}
+
 struct AndroidBackend;
 
 impl PlatformBackend for AndroidBackend {
@@ -137,12 +157,15 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn reboot(&mut self, target: RebootTarget) -> Result<String> {
+        if matches!(target, RebootTarget::System | RebootTarget::PowerOff) {
+            clear_bcb_misc();
+        }
         let prop = match target {
-            RebootTarget::System => "reboot,",
+            RebootTarget::System => "reboot",
             RebootTarget::Recovery => "reboot,recovery",
             RebootTarget::Download => "reboot,download",
             RebootTarget::Fastbootd => "reboot,fastboot",
-            RebootTarget::PowerOff => "shutdown,",
+            RebootTarget::PowerOff => "shutdown",
         };
         log_line(&format!("reboot requested: {target:?} -> sys.powerctl={prop}"));
         let _ = Command::new("setprop").args(["sys.powerctl", prop]).status();
@@ -164,6 +187,7 @@ impl PlatformBackend for AndroidBackend {
 
 fn run() -> Result<()> {
     log_line("Meridian Recovery starting (AGPL-3.0)");
+    clear_bcb_misc();
     let mut display = Display::open()?;
     log_line(&format!(
         "display opened: backend={} {}x{}",
