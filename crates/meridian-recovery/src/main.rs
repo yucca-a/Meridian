@@ -899,6 +899,16 @@ fn configure_cpu_power_management() {
     if boot_done.exists() {
         let _ = std::fs::write(boot_done, "1");
     }
+    // If Samsung sec_battery is stuck in VOTER_USB_100MA (unconfigured 100mA USB cap in Recovery),
+    // notify USB configured state via usb_conf_test=1 (safe 500mA standard USB High-Speed limit).
+    let voter_path = Path::new("/sys/class/power_supply/battery/voter_status");
+    let usb_conf = Path::new("/sys/class/power_supply/battery/usb_conf_test");
+    if usb_conf.exists() {
+        let voters = std::fs::read_to_string(voter_path).unwrap_or_default();
+        if voters.contains("VOTER_USB_100MA") && std::fs::write(usb_conf, "1").is_ok() {
+            log_line("triggered Samsung usb_conf_test=1 to lift VOTER_USB_100MA (100mA cap)");
+        }
+    }
 
     // Pin UI main thread to Gold/Prime cores (CPU 3..7 on 8-core SoCs) so 1440x3088 software
     // rendering never gets stuck on 307MHz Silver cores while idle CPUs still enter C4 deep sleep.

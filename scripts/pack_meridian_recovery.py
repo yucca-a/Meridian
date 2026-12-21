@@ -137,6 +137,14 @@ def pack_recovery(
             rc_txt = usb_rc.read_text(encoding="utf-8", errors="ignore")
             new_rc = rc_txt.replace("configs/b.1/MaxPower 2", "configs/b.1/MaxPower 500")
             new_rc = new_rc.replace("configs/b.1/MaxPower 1", "configs/b.1/MaxPower 500")
+            if "configs/b.1/MaxPower" not in new_rc:
+                lines = new_rc.splitlines()
+                out_lines = []
+                for ln in lines:
+                    out_lines.append(ln)
+                    if "mkdir /config/usb_gadget/g1/configs/b.1 " in ln or ln.strip().endswith("/configs/b.1"):
+                        out_lines.append("    write /config/usb_gadget/g1/configs/b.1/MaxPower 500")
+                new_rc = "\n".join(out_lines) + "\n"
             if new_rc != rc_txt:
                 usb_rc.write_text(new_rc, encoding="utf-8")
                 _run(
