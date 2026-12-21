@@ -125,6 +125,26 @@ def pack_recovery(
                 )
                 print(f"[meridian] Patched {prop_entry} for root ADB", flush=True)
 
+        # Patch init.recovery.usb.rc MaxPower (2mA -> 500mA) so USB charging isn't capped at 100mA (VOTER_USB_100MA)
+        usb_rc = work / "init.recovery.usb.rc.tmp"
+        res_usb = subprocess.run(
+            [str(magiskboot), "cpio", str(ramdisk), f"extract init.recovery.usb.rc {usb_rc}"],
+            cwd=str(work),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if res_usb.returncode == 0 and usb_rc.is_file():
+            rc_txt = usb_rc.read_text(encoding="utf-8", errors="ignore")
+            new_rc = rc_txt.replace("configs/b.1/MaxPower 2", "configs/b.1/MaxPower 500")
+            new_rc = new_rc.replace("configs/b.1/MaxPower 1", "configs/b.1/MaxPower 500")
+            if new_rc != rc_txt:
+                usb_rc.write_text(new_rc, encoding="utf-8")
+                _run(
+                    [str(magiskboot), "cpio", str(ramdisk), f"add 0750 init.recovery.usb.rc {usb_rc}"],
+                    cwd=work,
+                )
+                print("[meridian] Patched init.recovery.usb.rc MaxPower -> 500mA", flush=True)
+
         # Clean up any leftover TWRP UI resources if grafting onto a recovery base
         subprocess.run(
             [str(magiskboot), "cpio", str(ramdisk), "rm -r twres"],

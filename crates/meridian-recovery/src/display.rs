@@ -883,6 +883,62 @@ impl DrmDisplay {
         unsafe { libc::ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_ATOMIC as _, &mut atomic) == 0 }
     }
 
+    /// Detach all KMS planes and power down the CRTC/DSI pipeline cleanly on screen blank
+    /// (prevents SDE/DSI from holding clocks/power while screen is off).
+    fn commit_atomic_blank(&mut self) -> bool {
+        if self.conn_prop_crtc_id == 0
+            || self.crtc_prop_mode_id == 0
+            || self.crtc_prop_active == 0
+            || self.planes.is_empty()
+        {
+            return false;
+        }
+        let mut objs: Vec<u32> = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
+        let mut props: Vec<u32> = Vec::new();
+        let mut vals: Vec<u64> = Vec::new();
+
+        // Detach connector from CRTC
+        objs.push(self.connector_id);
+        counts.push(1);
+        props.push(self.conn_prop_crtc_id);
+        vals.push(0);
+
+        // Disable CRTC (ACTIVE=0, MODE_ID=0)
+        objs.push(self.crtc_id);
+        counts.push(2);
+        props.push(self.crtc_prop_active);
+        vals.push(0);
+        props.push(self.crtc_prop_mode_id);
+        vals.push(0);
+
+        // Detach every plane (FB_ID=0, CRTC_ID=0)
+        for p in &self.planes {
+            objs.push(p.plane_id);
+            counts.push(2);
+            props.push(p.prop_fb_id);
+            vals.push(0);
+            props.push(p.prop_crtc_id);
+            vals.push(0);
+        }
+
+        let mut atomic = DrmModeAtomic {
+            flags: DRM_MODE_ATOMIC_ALLOW_MODESET,
+            count_objs: objs.len() as u32,
+            objs_ptr: objs.as_mut_ptr() as u64,
+            count_props_ptr: counts.as_mut_ptr() as u64,
+            props_ptr: props.as_mut_ptr() as u64,
+            prop_values_ptr: vals.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        let ok = unsafe { libc::ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_ATOMIC as _, &mut atomic) } == 0;
+        if ok {
+            self.pipeline_ready = false;
+        }
+        ok
+    }
+
     pub fn present(&mut self, pixmap: &Pixmap) {
         let buf = &self.bufs[self.back];
         let src = pixmap.data();
@@ -1233,6 +1289,20 @@ impl Display {
         match self {
             Display::Drm(d) => (d.last_blit_ms, d.last_sync_ms, d.last_flip_ms),
             Display::Fb(_) => (0.0, 0.0, 0.0),
+        }
+    }
+
+    pub fn set_blank(&mut self, blank: bool) -> bool {
+        match self {
+            Display::Drm(d) => {
+                if blank {
+                    d.commit_atomic_blank()
+                } else {
+                    d.pipeline_ready = false;
+                    true
+                }
+            }
+            Display::Fb(_) => false,
         }
     }
 }

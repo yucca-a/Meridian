@@ -895,6 +895,10 @@ fn configure_cpu_power_management() {
     if usb_hi.exists() && std::fs::write(usb_hi, "1").is_ok() {
         log_line("enabled Samsung batt_high_current_usb=1");
     }
+    let boot_done = Path::new("/sys/class/power_supply/battery/boot_completed");
+    if boot_done.exists() {
+        let _ = std::fs::write(boot_done, "1");
+    }
 
     // Pin UI main thread to Gold/Prime cores (CPU 3..7 on 8-core SoCs) so 1440x3088 software
     // rendering never gets stuck on 307MHz Silver cores while idle CPUs still enter C4 deep sleep.
@@ -1070,12 +1074,14 @@ fn run() -> Result<()> {
     let splash_start = Instant::now();
     let mut last_tick = Instant::now();
     let mut boost = InteractiveBoost::new();
+    let mut was_asleep = false;
     let mut perf_logs = 0u8;
     let mut logged_flip = false;
     loop {
         let now = Instant::now();
         let dt_secs = (now - last_tick).as_secs_f32();
         last_tick = now;
+        boost.maybe_relax();
 
         let mut dirty = false;
         if app.page == Page::Splash && splash_start.elapsed() >= Duration::from_millis(1200) {
@@ -1122,7 +1128,6 @@ fn run() -> Result<()> {
                     HardwareKey::Power => {
                         if app.screen_asleep {
                             app.screen_asleep = false;
-                            backend.set_brightness(app.brightness_pct.max(15));
                             dirty = true;
                         } else if app.quick_panel_open {
                             app.quick_panel_open = false;
@@ -1131,6 +1136,9 @@ fn run() -> Result<()> {
                             app.page = Page::Home;
                             app.scroll_y = 0.0;
                             dirty = true;
+                        } else {
+                            app.screen_asleep = true;
+                            backend.set_brightness(0);
                         }
                     }
                 },
@@ -1147,7 +1155,22 @@ fn run() -> Result<()> {
         if app.tick_animation(dt_secs) {
             dirty = true;
         }
-        if dirty {
+        // Handle KMS plane detach on screen blank and clean pipeline restore on wake
+        if app.screen_asleep && !was_asleep {
+            was_asleep = true;
+            set_backlight_percent(0);
+            let blanked = display.set_blank(true);
+            log_line(&format!("display blanked (kms_detach={blanked})"));
+        } else if !app.screen_asleep && was_asleep {
+            was_asleep = false;
+            display.set_blank(false);
+            app.render(&mut pixmap, &fonts, &backend);
+            display.present(&pixmap);
+            backend.set_brightness(app.brightness_pct.max(15));
+            log_line("display woken (kms pipeline restored)");
+            dirty = false;
+        }
+        if dirty && !app.screen_asleep {
             let t0 = Instant::now();
             app.render(&mut pixmap, &fonts, &backend);
             let t1 = Instant::now();
