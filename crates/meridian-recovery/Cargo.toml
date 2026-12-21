@@ -7,6 +7,6 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 libc = { workspace = true }
-tiny-skia = { workspace = true }
+tiny-skia = { workspace = true, features = ["png-format"] }
 meridian-core = { path = "../meridian-core" }
 meridian-ui = { path = "../meridian-ui" }

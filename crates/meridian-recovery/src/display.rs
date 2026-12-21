@@ -22,7 +22,9 @@ const DRM_IOCTL_MODE_GETENCODER: libc::c_ulong = 0xc01464a6;
 const DRM_IOCTL_MODE_GETCONNECTOR: libc::c_ulong = 0xc05064a7;
 const DRM_IOCTL_MODE_ADDFB: libc::c_ulong = 0xc01c64ae;
 const DRM_IOCTL_MODE_RMFB: libc::c_ulong = 0xc00464af;
+const DRM_IOCTL_MODE_PAGE_FLIP: libc::c_ulong = 0xc01864b0;
 const DRM_IOCTL_MODE_DIRTYFB: libc::c_ulong = 0xc01864b1;
+const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x1;
 const DRM_IOCTL_MODE_CREATE_DUMB: libc::c_ulong = 0xc02064b2;
 const DRM_IOCTL_MODE_MAP_DUMB: libc::c_ulong = 0xc01064b3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: libc::c_ulong = 0xc00464b4;
@@ -202,6 +204,16 @@ struct DrmModeFbDirtyCmd {
     clips_ptr: u64,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DrmModeCrtcPageFlip {
+    crtc_id: u32,
+    fb_id: u32,
+    flags: u32,
+    reserved: u32,
+    user_data: u64,
+}
+
 struct DumbBuffer {
     handle: u32,
     fb_id: u32,
@@ -217,6 +229,8 @@ pub struct DrmDisplay {
     mode: DrmModeModeInfo,
     bufs: [DumbBuffer; 2],
     back: usize,
+    mode_set: bool,
+    row_buf: Vec<u32>,
     pub width: u32,
     pub height: u32,
 }
@@ -378,6 +392,8 @@ impl DrmDisplay {
             mode,
             bufs: [buf0, buf1],
             back: 0,
+            mode_set: false,
+            row_buf: vec![0u32; width as usize],
             width,
             height,
         })
@@ -466,43 +482,70 @@ impl DrmDisplay {
         let h = (self.height as usize).min(pixmap.height() as usize);
         let src_stride = (pixmap.width() as usize) * 4;
 
-        unsafe {
-            for y in 0..h {
-                let dst_row = buf.ptr.add(y * buf.pitch);
-                let src_row = &src[y * src_stride..];
-                for x in 0..w {
-                    let s = x * 4;
-                    let d = x * 4;
-                    // XRGB8888 little-endian: B, G, R, X
-                    *dst_row.add(d) = src_row[s + 2];
-                    *dst_row.add(d + 1) = src_row[s + 1];
-                    *dst_row.add(d + 2) = src_row[s];
-                    *dst_row.add(d + 3) = 0xff;
-                }
+        // Convert each row in cached RAM then burst-copy to uncached WC dumb buffer
+        for y in 0..h {
+            let src_row = &src[y * src_stride..y * src_stride + w * 4];
+            for (x, px) in src_row.chunks_exact(4).enumerate() {
+                // XRGB8888 little-endian: 0xFF_RR_GG_BB
+                self.row_buf[x] = 0xff00_0000
+                    | ((px[0] as u32) << 16)
+                    | ((px[1] as u32) << 8)
+                    | (px[2] as u32);
+            }
+            unsafe {
+                let dst_row = buf.ptr.add(y * buf.pitch) as *mut u32;
+                std::ptr::copy_nonoverlapping(self.row_buf.as_ptr(), dst_row, w);
             }
         }
 
         let fd = self.file.as_raw_fd();
-        let mut conn_id = self.connector_id;
-        let mut crtc = DrmModeCrtc {
-            set_connectors_ptr: (&mut conn_id as *mut u32) as u64,
-            count_connectors: 1,
-            crtc_id: self.crtc_id,
-            fb_id: buf.fb_id,
-            x: 0,
-            y: 0,
-            gamma_size: 0,
-            mode_valid: 1,
-            mode: self.mode,
-        };
-        unsafe {
-            let _ = libc::ioctl(fd, DRM_IOCTL_MODE_SETCRTC as _, &mut crtc);
-            // Trigger DSI command-mode AMOLED panel transfer
-            let mut dirty = DrmModeFbDirtyCmd {
+        let mut flipped = false;
+        if self.mode_set {
+            let mut pf = DrmModeCrtcPageFlip {
+                crtc_id: self.crtc_id,
                 fb_id: buf.fb_id,
-                ..Default::default()
+                flags: DRM_MODE_PAGE_FLIP_EVENT,
+                reserved: 0,
+                user_data: buf.fb_id as u64,
             };
-            let _ = libc::ioctl(fd, DRM_IOCTL_MODE_DIRTYFB as _, &mut dirty);
+            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP as _, &mut pf) } == 0 {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, 50) } > 0 {
+                    let mut ev_buf = [0u8; 64];
+                    let _ = unsafe {
+                        libc::read(fd, ev_buf.as_mut_ptr() as *mut libc::c_void, ev_buf.len())
+                    };
+                }
+                flipped = true;
+            }
+        }
+
+        if !flipped {
+            let mut conn_id = self.connector_id;
+            let mut crtc = DrmModeCrtc {
+                set_connectors_ptr: (&mut conn_id as *mut u32) as u64,
+                count_connectors: 1,
+                crtc_id: self.crtc_id,
+                fb_id: buf.fb_id,
+                x: 0,
+                y: 0,
+                gamma_size: 0,
+                mode_valid: 1,
+                mode: self.mode,
+            };
+            unsafe {
+                let _ = libc::ioctl(fd, DRM_IOCTL_MODE_SETCRTC as _, &mut crtc);
+                let mut dirty = DrmModeFbDirtyCmd {
+                    fb_id: buf.fb_id,
+                    ..Default::default()
+                };
+                let _ = libc::ioctl(fd, DRM_IOCTL_MODE_DIRTYFB as _, &mut dirty);
+            }
+            self.mode_set = true;
         }
         self.back ^= 1;
     }
@@ -766,5 +809,6 @@ mod tests {
         assert_eq!(size_of::<DrmModeFbCmd>(), 28);
         assert_eq!(size_of::<DrmModeFbCmd2>(), 104);
         assert_eq!(size_of::<DrmModeFbDirtyCmd>(), 24);
+        assert_eq!(size_of::<DrmModeCrtcPageFlip>(), 24);
     }
 }

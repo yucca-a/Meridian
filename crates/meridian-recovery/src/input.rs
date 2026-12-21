@@ -1,5 +1,5 @@
-//! Clean-room Linux /dev/input/event* evdev multi-touch & hardware key reader
-//! with automatic EVIOCGABS coordinate calibration for high-DPI panels (e.g. Samsung 0..4095).
+//! Clean-room Linux /dev/input/event* evdev multi-touch (MT Protocol B) & hardware key reader
+//! with automatic EVIOCGABS coordinate calibration and SYN_REPORT frame committing.
 
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -28,6 +28,7 @@ struct InputAbsInfo {
 }
 
 const EV_SYN: u16 = 0x00;
+const SYN_REPORT: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 
@@ -67,9 +68,16 @@ struct EvdevDevice {
     min_y: i32,
     max_y: i32,
     slot: i32,
+    uses_mt_tracking: bool,
+    // Buffered frame state committed on SYN_REPORT
+    pending_press: bool,
+    pending_release: bool,
+    // Active touch state
     down: bool,
+    dragged: bool,
     start_x: f32,
     start_y: f32,
+    last_y: f32,
     cur_x: f32,
     cur_y: f32,
 }
@@ -90,6 +98,40 @@ impl EvdevDevice {
             (((raw - self.min_y) as f32) / (span as f32)).clamp(0.0, 1.0) * screen_h
         } else {
             (raw as f32).clamp(0.0, screen_h)
+        }
+    }
+
+    fn commit_syn(&mut self, tap_slop: f32, out: &mut Vec<InputAction>) {
+        if self.pending_press {
+            self.pending_press = false;
+            self.down = true;
+            self.dragged = false;
+            self.start_x = self.cur_x;
+            self.start_y = self.cur_y;
+            self.last_y = self.cur_y;
+        } else if self.down && !self.pending_release {
+            let dist = (self.cur_x - self.start_x).hypot(self.cur_y - self.start_y);
+            if dist > tap_slop {
+                self.dragged = true;
+            }
+            if self.dragged {
+                let dy = self.cur_y - self.last_y;
+                if dy.abs() > 0.5 && dy.abs() < 400.0 {
+                    out.push(InputAction::Scroll(dy));
+                }
+            }
+            self.last_y = self.cur_y;
+        }
+
+        if self.pending_release {
+            self.pending_release = false;
+            if self.down {
+                self.down = false;
+                if !self.dragged {
+                    out.push(InputAction::Tap(self.cur_x, self.cur_y));
+                }
+                self.dragged = false;
+            }
         }
     }
 }
@@ -148,9 +190,14 @@ impl TouchInput {
                     min_y: if has_y { abs_y.minimum } else { 0 },
                     max_y: if has_y { abs_y.maximum } else { 0 },
                     slot: 0,
+                    uses_mt_tracking: false,
+                    pending_press: false,
+                    pending_release: false,
                     down: false,
+                    dragged: false,
                     start_x: 0.0,
                     start_y: 0.0,
+                    last_y: 0.0,
                     cur_x: 0.0,
                     cur_y: 0.0,
                 });
@@ -179,9 +226,11 @@ impl TouchInput {
     pub fn poll(&mut self) -> Vec<InputAction> {
         let mut out = Vec::new();
         let ev_size = std::mem::size_of::<InputEvent>();
-        let mut buf = vec![0u8; ev_size * 64];
+        let mut buf = vec![0u8; ev_size * 128];
         let sw = self.screen_w;
         let sh = self.screen_h;
+        // ~10dp tap slop scaled to display density
+        let tap_slop = (sw / 360.0) * 10.0;
 
         for dev in &mut self.devices {
             while let Ok(n) = dev.file.read(&mut buf) {
@@ -197,44 +246,23 @@ impl TouchInput {
                         }
                         (EV_ABS, ABS_MT_POSITION_X) if dev.slot == 0 => {
                             dev.cur_x = dev.map_x(ev.value, sw);
-                            if !dev.down {
-                                dev.start_x = dev.cur_x;
-                            }
                         }
                         (EV_ABS, ABS_MT_POSITION_Y) if dev.slot == 0 => {
-                            let prev_y = dev.cur_y;
                             dev.cur_y = dev.map_y(ev.value, sh);
-                            if dev.down {
-                                let dy = dev.cur_y - prev_y;
-                                if dy.abs() > 2.0 && dy.abs() < 240.0 {
-                                    out.push(InputAction::Scroll(dy));
-                                }
-                            } else {
-                                dev.start_y = dev.cur_y;
-                            }
                         }
                         (EV_ABS, ABS_MT_TRACKING_ID) if dev.slot == 0 => {
+                            dev.uses_mt_tracking = true;
                             if ev.value >= 0 {
-                                dev.down = true;
-                                dev.start_x = dev.cur_x;
-                                dev.start_y = dev.cur_y;
-                            } else if dev.down {
-                                dev.down = false;
-                                if (dev.cur_x - dev.start_x).hypot(dev.cur_y - dev.start_y) < 36.0 {
-                                    out.push(InputAction::Tap(dev.cur_x, dev.cur_y));
-                                }
+                                dev.pending_press = true;
+                            } else {
+                                dev.pending_release = true;
                             }
                         }
-                        (EV_KEY, BTN_TOUCH) => {
+                        (EV_KEY, BTN_TOUCH) if !dev.uses_mt_tracking => {
                             if ev.value == 1 {
-                                dev.down = true;
-                                dev.start_x = dev.cur_x;
-                                dev.start_y = dev.cur_y;
-                            } else if ev.value == 0 && dev.down {
-                                dev.down = false;
-                                if (dev.cur_x - dev.start_x).hypot(dev.cur_y - dev.start_y) < 36.0 {
-                                    out.push(InputAction::Tap(dev.cur_x, dev.cur_y));
-                                }
+                                dev.pending_press = true;
+                            } else if ev.value == 0 {
+                                dev.pending_release = true;
                             }
                         }
                         (EV_KEY, KEY_VOLUMEUP) if ev.value == 1 => {
@@ -246,7 +274,9 @@ impl TouchInput {
                         (EV_KEY, KEY_POWER) if ev.value == 1 => {
                             out.push(InputAction::Key(HardwareKey::Power));
                         }
-                        (EV_SYN, _) => {}
+                        (EV_SYN, SYN_REPORT) => {
+                            dev.commit_syn(tap_slop, &mut out);
+                        }
                         _ => {}
                     }
                 }

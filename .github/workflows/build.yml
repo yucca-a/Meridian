@@ -146,4 +146,5 @@ jobs:
               --prerelease --title "Meridian Recovery (Dev)" \
               --notes "Automated Meridian Recovery development builds."
           fi
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*.tar dist/*.sha256 --clobber
+          cp target/aarch64-unknown-linux-musl/release/meridian-recovery dist/meridian-recovery-aarch64
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*.tar dist/*.sha256 dist/meridian-recovery-aarch64 --clobber

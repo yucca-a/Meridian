@@ -196,6 +196,7 @@ fn run() -> Result<()> {
             app.page = Page::Home;
             dirty = true;
         }
+        let mut scroll_accum = 0.0f32;
         for ev in input.poll() {
             match ev {
                 InputAction::Tap(x, y) => {
@@ -204,17 +205,14 @@ fn run() -> Result<()> {
                     }
                 }
                 InputAction::Scroll(dy) => {
-                    app.on_scroll(dy);
-                    dirty = true;
+                    scroll_accum += dy;
                 }
                 InputAction::Key(key) => match key {
                     HardwareKey::VolumeUp => {
-                        app.on_scroll(140.0);
-                        dirty = true;
+                        scroll_accum += 160.0;
                     }
                     HardwareKey::VolumeDown => {
-                        app.on_scroll(-140.0);
-                        dirty = true;
+                        scroll_accum -= 160.0;
                     }
                     HardwareKey::Power => {
                         if app.page != Page::Home {
@@ -226,11 +224,24 @@ fn run() -> Result<()> {
                 },
             }
         }
+        if scroll_accum.abs() > 0.5 {
+            app.on_scroll(scroll_accum);
+            dirty = true;
+        }
         if dirty {
             app.render(&mut pixmap, &fonts, &backend);
             display.present(&pixmap);
         }
-        std::thread::sleep(Duration::from_millis(16));
+        // Remote screenshot trigger via ADB: `adb shell touch /tmp/meridian_shot`
+        if Path::new("/tmp/meridian_shot").exists() {
+            let _ = std::fs::remove_file("/tmp/meridian_shot");
+            if let Err(e) = pixmap.save_png("/tmp/meridian_screen.png") {
+                log_line(&format!("screenshot failed: {e}"));
+            } else {
+                log_line("saved /tmp/meridian_screen.png");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(8));
     }
 }
 
