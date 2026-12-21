@@ -52,7 +52,7 @@ impl Palette {
                 warning: rgba(253, 214, 99, 255),
                 danger: rgba(242, 139, 130, 255),
                 switch_off: rgba(99, 99, 104, 255),     // #636368 sesl_switch_track_off_dark
-                card_radius_dp: 28.0,                   // homepage_preference_corner_radius
+                card_radius_dp: 26.0,                   // sesl_rounded_corner_radius (SecSettings.apk)
                 is_dark: true,
             },
             (SkinStyle::OneUi, ColorMode::Light) => Self {
@@ -69,7 +69,7 @@ impl Palette {
                 warning: rgba(137, 89, 0, 255),
                 danger: rgba(187, 51, 34, 255),
                 switch_off: rgba(153, 153, 158, 255),   // #99999E sesl_switch_track_off
-                card_radius_dp: 28.0,                   // homepage_preference_corner_radius
+                card_radius_dp: 26.0,                   // sesl_rounded_corner_radius (SecSettings.apk)
                 is_dark: false,
             },
             (SkinStyle::OxygenOs, ColorMode::Dark) => Self {

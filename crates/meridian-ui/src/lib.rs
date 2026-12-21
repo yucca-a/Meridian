@@ -62,7 +62,18 @@ pub enum Action {
     TermExec,
     TermQuickCmd(&'static str),
     ToolPlaceholder(&'static str),
+    ConfirmDialog,
+    CancelDialog,
     DismissToast,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmDialog {
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub destructive: bool,
+    pub action: Action,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -120,6 +131,7 @@ pub struct App {
     pub last_screen_h: f32,
     pub last_gesture_origin: (i32, i32),
     pub gesture_fired: bool,
+    pub confirm_dialog: Option<ConfirmDialog>,
     pub hitboxes: Vec<HitBox>,
 }
 
@@ -172,6 +184,7 @@ impl Default for App {
             last_screen_h: 2316.0,
             last_gesture_origin: (-1, -1),
             gesture_fired: false,
+            confirm_dialog: None,
             hitboxes: Vec::new(),
         }
     }
@@ -225,6 +238,10 @@ impl App {
             .map(|h| h.action.clone());
 
         let Some(action) = clicked else {
+            if self.confirm_dialog.is_some() {
+                self.confirm_dialog = None;
+                return true;
+            }
             if self.quick_panel_open {
                 self.quick_panel_open = false;
                 return true;
@@ -240,6 +257,90 @@ impl App {
             backend.vibrate(self.haptic_pct.min(70), 15);
         }
 
+        // Handle active One UI 9 bottom confirmation dialog first
+        match &action {
+            Action::CancelDialog => {
+                self.confirm_dialog = None;
+                return true;
+            }
+            Action::ConfirmDialog => {
+                if let Some(dlg) = self.confirm_dialog.take() {
+                    self.execute_action(dlg.action, backend);
+                }
+                return true;
+            }
+            _ => {}
+        }
+
+        // Gate destructive / high-impact operations behind native One UI 9 bottom confirm dialog
+        match &action {
+            Action::Wipe(target) => {
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("确认执行「{target}」？"),
+                    message: if target.contains("格式化") {
+                        "此操作将彻底清空 /data 分区及所有个人数据与加密元数据，无法撤销。".into()
+                    } else if target.contains("出厂") {
+                        "此操作将清除所有应用与系统设置（保留内置存储照片与下载）。".into()
+                    } else {
+                        "将安全清理 Dalvik 与 Cache 缓存，不会丢失个人文件。".into()
+                    },
+                    confirm_label: "确认清除".into(),
+                    destructive: !target.contains("Dalvik"),
+                    action,
+                });
+                return true;
+            }
+            Action::RestoreBackup(dir) => {
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: "确认恢复分区备份？".into(),
+                    message: format!("将把快照「{name}」写回对应底层分区，请勿中途断电或重启。"),
+                    confirm_label: "立即恢复".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
+            Action::RemoveModule(id) => {
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("卸载模块「{id}」？"),
+                    message: "将在模块目录写入卸载标记，下次重启进入系统时自动移除。".into(),
+                    confirm_label: "标记卸载".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
+            Action::DeleteFile(p) => {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("删除「{name}」？"),
+                    message: "文件将从存储中永久移除，无法恢复。".into(),
+                    confirm_label: "删除".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
+            Action::FlashFile(p) => {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: "确认刷入文件？".into(),
+                    message: format!("即将刷入「{name}」，请确认该包适用于当前机型。"),
+                    confirm_label: "开始刷入".into(),
+                    destructive: false,
+                    action,
+                });
+                return true;
+            }
+            _ => {}
+        }
+
+        self.execute_action(action, backend);
+        true
+    }
+
+    fn execute_action(&mut self, action: Action, backend: &mut dyn PlatformBackend) {
         match action {
             Action::Navigate(p) => {
                 self.page = p;
@@ -449,11 +550,11 @@ impl App {
                 }
             }
             Action::ToolPlaceholder(name) => {
-                self.toast = Some(format!("{name}将在 3.2/3.3 阶段接入实机能力"));
+                self.toast = Some(format!("{name}将在后续版本接入实机能力"));
             }
+            Action::ConfirmDialog | Action::CancelDialog => {}
             Action::DismissToast => self.toast = None,
         }
-        true
     }
 
     pub fn on_drag(
@@ -833,7 +934,9 @@ impl App {
             }
         }
 
-        if let Some(msg) = &self.toast {
+        if let Some(dlg) = self.confirm_dialog.clone() {
+            self.render_confirm_dialog(&mut c, &pal, &dlg);
+        } else if let Some(msg) = &self.toast {
             let w = c.pixmap.width() as f32;
             let h = c.pixmap.height() as f32;
             let pw = w - c.dp(36.0);
@@ -855,6 +958,111 @@ impl App {
                 action: Action::DismissToast,
             });
         }
+    }
+
+    /// Authentic One UI 9 bottom-anchored SeslAlertDialog
+    /// (measured from SecSettings.apk: 26dp radius, 17sp title, 14sp body, 48dp 2-button bar).
+    fn render_confirm_dialog(&mut self, c: &mut Canvas, pal: &Palette, dlg: &ConfirmDialog) {
+        let w = c.pixmap.width() as f32;
+        let h = c.pixmap.height() as f32;
+        // Block background taps via scrim
+        self.hitboxes.clear();
+        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 122));
+        self.hitboxes.push(HitBox {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            action: Action::CancelDialog,
+        });
+
+        let margin_x = c.dp(12.0);
+        let margin_b = c.dp(20.0);
+        let dw = w - margin_x * 2.0;
+        let radius = c.dp(26.0); // sesl_dialog_background_corner_radius
+        let pad_x = c.dp(24.0);
+
+        // Simple UTF-8 char wrap (~22 CJK chars per line)
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut units = 0usize;
+        for ch in dlg.message.chars() {
+            let cw = if ch.is_ascii() { 1 } else { 2 };
+            if units + cw > 38 {
+                lines.push(std::mem::take(&mut cur));
+                units = 0;
+            }
+            cur.push(ch);
+            units += cw;
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        let body_h = (lines.len().max(1) as f32) * c.dp(21.0);
+        let btn_bar_h = c.dp(48.0); // sesl_alert_dialog_button_bar_height
+        let dh = c.dp(24.0 + 26.0 + 10.0) + body_h + c.dp(18.0) + btn_bar_h + c.dp(8.0);
+        let dx = margin_x;
+        let dy = h - dh - margin_b;
+
+        let dlg_bg = if pal.is_dark {
+            Color::from_rgba8(37, 37, 40, 255) // #252528 sesl floating surface
+        } else {
+            Color::from_rgba8(252, 252, 255, 255) // #FCFCFF One UI light dialog
+        };
+        c.fill_round_rect(dx, dy, dw, dh, radius, dlg_bg);
+
+        // Title (17sp bold) & Body (14sp)
+        c.draw_text(&dlg.title, dx + pad_x, dy + c.dp(24.0), c.dp(17.0), pal.text_primary, true);
+        for (i, line) in lines.iter().enumerate() {
+            c.draw_text(
+                line,
+                dx + pad_x,
+                dy + c.dp(56.0) + i as f32 * c.dp(21.0),
+                c.dp(14.0),
+                pal.text_secondary,
+                false,
+            );
+        }
+
+        // Bottom horizontal button bar with vertical center divider (authentic One UI AlertDialog)
+        let by = dy + dh - btn_bar_h - c.dp(8.0);
+        let half_w = dw * 0.5;
+        let div_h = c.dp(20.0);
+        c.fill_round_rect(dx + half_w - 0.5, by + (btn_bar_h - div_h) * 0.5, 1.0, div_h, 0.0, pal.divider);
+
+        c.draw_text_centered("取消", dx + half_w * 0.5, by + c.dp(14.0), c.dp(16.5), pal.text_primary, true);
+        let confirm_col = if dlg.destructive { pal.danger } else { pal.accent };
+        c.draw_text_centered(&dlg.confirm_label, dx + half_w * 1.5, by + c.dp(14.0), c.dp(16.5), confirm_col, true);
+
+        self.hitboxes.push(HitBox {
+            x: dx,
+            y: by,
+            w: half_w,
+            h: btn_bar_h + c.dp(8.0),
+            action: Action::CancelDialog,
+        });
+        self.hitboxes.push(HitBox {
+            x: dx + half_w,
+            y: by,
+            w: half_w,
+            h: btn_bar_h + c.dp(8.0),
+            action: Action::ConfirmDialog,
+        });
+    }
+
+    /// Unified authentic One UI 9 SeslSwitch pill (44x24dp track + 20dp white thumb with subtle halo).
+    fn draw_oneui_switch(&self, c: &mut Canvas, pal: &Palette, right_x: f32, cy: f32, on: bool) {
+        let sw = c.dp(44.0);
+        let sh = c.dp(24.0);
+        let sx = right_x - sw;
+        let sy = cy - sh * 0.5;
+        let track = if on { pal.accent } else { pal.switch_off };
+        c.fill_round_rect(sx, sy, sw, sh, sh * 0.5, track);
+        let knob_r = c.dp(9.5);
+        let knob_x = if on { sx + sw - sh * 0.5 } else { sx + sh * 0.5 };
+        // Subtle 1dp outline shadow ring around thumb
+        c.fill_circle(knob_x, cy, knob_r + c.dp(0.8), Color::from_rgba8(0, 0, 0, 32));
+        c.fill_circle(knob_x, cy, knob_r, Color::WHITE);
     }
 
     fn render_splash(&mut self, c: &mut Canvas, pal: &Palette, info: &DeviceInfo) {
@@ -1141,9 +1349,9 @@ impl App {
         // Live Hardware Telemetry Pill (Data / Slot / Battery / Temperature)
         let tel_y = c.dp(278.0);
         let tel_h = c.dp(60.0);
-        let pad = c.dp(18.0);
+        let pad = c.dp(16.0); // qs_panel_padding (SystemUI.apk)
         let cw = w - pad * 2.0;
-        c.fill_round_rect(pad, tel_y, cw, tel_h, c.dp(20.0), pal.card);
+        c.fill_round_rect(pad, tel_y, cw, tel_h, c.dp(24.0), pal.card);
 
         let dec_val = if info.data_decrypted { "已解密" } else { "已加密" };
         let batt_val = format!("{}%", info.battery_pct);
@@ -1161,9 +1369,9 @@ impl App {
             c.draw_text_centered(cap, sx, tel_y + c.dp(34.0), c.dp(11.0), pal.text_secondary, false);
         }
 
-        // Side-by-side One UI Pill Sliders: Brightness & Haptic Strength
+        // Side-by-side One UI Pill Sliders: Brightness & Haptic Strength (24dp radius from SystemUI.apk)
         let sl_y = c.dp(354.0);
-        let sl_h = c.dp(46.0);
+        let sl_h = c.dp(48.0);
         let sl_gap = c.dp(12.0);
         let sl_w = (cw - sl_gap) * 0.5;
 
@@ -1214,9 +1422,10 @@ impl App {
         let cw = w - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
-        let collapse = (self.scroll_y / c.dp(84.0)).clamp(0.0, 1.0);
-        let header_h = c.dp(126.0 - 40.0 * collapse);
-        let mut y = c.dp(132.0) - self.scroll_y * 0.85;
+        // Authentic One UI 9 collapsible AppBar (SecSettings.apk: 56dp toolbar + ~105dp extended title)
+        let collapse = (self.scroll_y / c.dp(92.0)).clamp(0.0, 1.0);
+        let header_h = c.dp(156.0 - 66.0 * collapse);
+        let mut y = c.dp(162.0) - self.scroll_y * 0.85;
 
         // Top Device Profile Card (just like One UI Settings top Samsung Account / Device card)
         let dev_h = c.dp(86.0);
@@ -1360,14 +1569,9 @@ impl App {
         if collapse > 0.65 {
             c.fill_round_rect(0.0, header_h - 1.0, w, 1.0, 0.0, pal.divider);
         }
-        let title_size = c.dp(34.0 - 12.0 * collapse);
-        let title_y = c.dp(66.0 - 19.0 * collapse);
-        let hero_title = if self.skin == SkinStyle::OneUi {
-            "Meridian"
-        } else {
-            "Meridian · Oxygen"
-        };
-        c.draw_text(hero_title, c.dp(24.0), title_y, title_size, pal.text_primary, true);
+        let title_size = c.dp(34.0 - 14.0 * collapse); // 34sp -> 20sp (sesl_appbar_extended_title_text_size)
+        let title_y = c.dp(84.0 - 34.0 * collapse);
+        c.draw_text("Meridian", c.dp(24.0), title_y, title_size, pal.text_primary, true);
 
         let icon_cx = w - c.dp(34.0);
         let icon_cy = title_y + title_size * 0.55;
@@ -1858,25 +2062,36 @@ impl App {
     }
 
     fn render_install(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
-        let mut y = self.render_sub_header(c, pal, "安装刷机包");
+        let mut y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
-        c.draw_text("存储位置：/sdcard", pad + c.dp(6.0), y, c.dp(12.5), pal.text_secondary, false);
-        y += c.dp(24.0);
+        // Current path bar + Up button
+        let path_str = self.current_dir.to_string_lossy().to_string();
+        c.fill_round_rect(pad, y, cw, c.dp(46.0), c.dp(23.0), pal.card);
+        c.draw_text(&format!("目录：{path_str}"), pad + c.dp(16.0), y + c.dp(14.0), c.dp(12.5), pal.text_secondary, false);
+        if self.current_dir != std::path::Path::new("/") {
+            let up_w = c.dp(64.0);
+            let up_x = pad + cw - up_w - c.dp(8.0);
+            c.fill_round_rect(up_x, y + c.dp(8.0), up_w, c.dp(30.0), c.dp(15.0), pal.card_alt);
+            c.draw_text_centered("上一级", up_x + up_w * 0.5, y + c.dp(15.0), c.dp(11.5), pal.text_primary, true);
+            self.hitboxes.push(HitBox { x: up_x, y: y + c.dp(4.0), w: up_w, h: c.dp(38.0), action: Action::DirUp });
+        }
+        y += c.dp(58.0);
 
-        let files = backend.list_dir(std::path::Path::new("/sdcard")).unwrap_or_default();
+        let files = backend.list_dir(&self.current_dir).unwrap_or_default();
         if files.is_empty() {
             c.fill_round_rect(pad, y, cw, c.dp(74.0), r, pal.card);
-            c.draw_text("未检测到文件（请先在「分区挂载」挂载 Data）", pad + c.dp(18.0), y + c.dp(28.0), c.dp(13.5), pal.text_secondary, false);
+            c.draw_text("当前目录为空（可在「分区挂载」确认 /data 已挂载）", pad + c.dp(18.0), y + c.dp(28.0), c.dp(13.0), pal.text_secondary, false);
+            y += c.dp(88.0);
         } else {
             let row_h = c.dp(66.0);
             c.fill_round_rect(pad, y, cw, row_h * files.len() as f32, r, pal.card);
             for (i, f) in files.iter().enumerate() {
                 let ry = y + i as f32 * row_h;
                 if i > 0 {
-                    c.fill_round_rect(pad + c.dp(60.0), ry, cw - c.dp(78.0), 1.0, 0.0, pal.divider);
+                    c.fill_round_rect(pad + c.dp(58.0), ry, cw - c.dp(76.0), 1.0, 0.0, pal.divider);
                 }
                 let icon = if f.is_dir { IconKind::Files } else { IconKind::Install };
                 let ic_col = if f.is_dir {
@@ -1886,38 +2101,41 @@ impl App {
                 };
                 c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(16.0), ic_col);
                 draw_icon(c, icon, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(16.0), Color::WHITE);
-                c.draw_text(&f.name, pad + c.dp(58.0), ry + c.dp(14.0), c.dp(14.5), pal.text_primary, false);
+                let dname: String = f.name.chars().take(26).collect();
+                c.draw_text(&dname, pad + c.dp(58.0), ry + c.dp(14.0), c.dp(14.5), pal.text_primary, false);
                 let meta = if f.is_dir {
-                    "文件夹".to_string()
+                    "文件夹 · 点击进入".to_string()
                 } else {
-                    format!("{:.1} MB", f.size_bytes as f64 / 1_048_576.0)
+                    format!("{:.1} MB · 点击刷入", f.size_bytes as f64 / 1_048_576.0)
                 };
                 c.draw_text(&meta, pad + c.dp(58.0), ry + c.dp(37.0), c.dp(12.0), pal.text_secondary, false);
-                if !f.is_dir {
-                    self.hitboxes.push(HitBox {
-                        x: pad,
-                        y: ry,
-                        w: cw,
-                        h: row_h,
-                        action: Action::FlashFile(f.path.clone()),
-                    });
-                }
+                let act = if f.is_dir {
+                    Action::OpenDir(f.path.clone())
+                } else {
+                    Action::FlashFile(f.path.clone())
+                };
+                self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: act });
             }
             y += row_h * files.len() as f32 + c.dp(14.0);
         }
 
         if !self.logs.is_empty() {
-            let lh = c.dp(24.0 + self.logs.len() as f32 * 20.0);
+            c.draw_text("刷机输出日志", pad + c.dp(16.0), y, c.dp(12.5), pal.text_muted, true);
+            y += c.dp(22.0);
+            let show_n = self.logs.len().min(20);
+            let start = self.logs.len() - show_n;
+            let lh = c.dp(24.0 + show_n as f32 * 19.0);
             c.fill_round_rect(pad, y, cw, lh, r, pal.card);
-            for (i, line) in self.logs.iter().enumerate() {
-                c.draw_text(line, pad + c.dp(16.0), y + c.dp(12.0 + i as f32 * 20.0), c.dp(12.0), pal.text_secondary, false);
+            for (i, line) in self.logs[start..].iter().enumerate() {
+                let s: String = line.chars().take(44).collect();
+                c.draw_text(&s, pad + c.dp(16.0), y + c.dp(12.0 + i as f32 * 19.0), c.dp(11.8), pal.text_secondary, false);
             }
         }
         self.render_sub_header_overlay(c, pal, "安装刷机包");
     }
 
     fn render_wipe(&mut self, c: &mut Canvas, pal: &Palette) {
-        let y = self.render_sub_header(c, pal, "清除与格式化");
+        let y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let _ = self.render_settings_group(
@@ -1945,15 +2163,16 @@ impl App {
                     IconKind::Wipe,
                     Color::from_rgba8(239, 68, 68, 255),
                     "格式化 Data（解除加密）",
-                    "彻底清空内置存储与加密元数据，需二次确认",
+                    "彻底清空内置存储与加密元数据（弹出二次确认）",
                     Action::Wipe("格式化 Data".into()),
                 ),
             ],
         );
+        self.render_sub_header_overlay(c, pal, "清除与格式化");
     }
 
     fn render_mount(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
-        let y = self.render_sub_header(c, pal, "分区挂载");
+        let y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
@@ -1975,15 +2194,7 @@ impl App {
                 pal.text_secondary,
                 false,
             );
-            // One UI Switch Pill
-            let sw = c.dp(46.0);
-            let sh = c.dp(26.0);
-            let sx = pad + cw - sw - c.dp(18.0);
-            let sy = ry + (row_h - sh) * 0.5;
-            let track = if p.mounted { pal.accent } else { pal.switch_off };
-            c.fill_round_rect(sx, sy, sw, sh, sh * 0.5, track);
-            let knob_x = if p.mounted { sx + sw - sh * 0.5 } else { sx + sh * 0.5 };
-            c.fill_circle(knob_x, sy + sh * 0.5, c.dp(10.0), Color::WHITE);
+            self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), ry + row_h * 0.5, p.mounted);
             self.hitboxes.push(HitBox {
                 x: pad,
                 y: ry,
@@ -1992,10 +2203,11 @@ impl App {
                 action: Action::ToggleMount(p.mount_point.clone()),
             });
         }
+        self.render_sub_header_overlay(c, pal, "分区挂载");
     }
 
     fn render_reboot(&mut self, c: &mut Canvas, pal: &Palette) {
-        let y = self.render_sub_header(c, pal, "电源与重启");
+        let y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let _ = self.render_settings_group(
@@ -2005,24 +2217,25 @@ impl App {
             y,
             cw,
             &[
-                (IconKind::Reboot, Color::from_rgba8(52, 184, 101, 255), "重启系统", "正常启动至 YuccaOS", Action::Reboot(RebootTarget::System)),
+                (IconKind::Reboot, Color::from_rgba8(52, 184, 101, 255), "重启系统", "正常启动至 Android 系统", Action::Reboot(RebootTarget::System)),
                 (IconKind::Reboot, Color::from_rgba8(59, 130, 246, 255), "重启至 Recovery", "重新进入 Meridian Recovery", Action::Reboot(RebootTarget::Recovery)),
                 (IconKind::Reboot, Color::from_rgba8(24, 184, 153, 255), "重启至 Download 模式", "进入 Odin / Brokkr 线刷模式", Action::Reboot(RebootTarget::Download)),
                 (IconKind::Reboot, Color::from_rgba8(123, 97, 255, 255), "重启至 Fastbootd", "进入用户态 Fastboot 模式", Action::Reboot(RebootTarget::Fastbootd)),
                 (IconKind::Reboot, Color::from_rgba8(239, 83, 80, 255), "关机", "安全关闭设备电源", Action::Reboot(RebootTarget::PowerOff)),
             ],
         );
+        self.render_sub_header_overlay(c, pal, "电源与重启");
     }
 
     fn render_settings(&mut self, c: &mut Canvas, pal: &Palette, _info: &DeviceInfo) {
-        let y = self.render_sub_header(c, pal, "外观与设置");
+        let y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
-        let mode_sub = if pal.is_dark { "当前：深色模式" } else { "当前：浅色模式（One UI 默认）" };
+        let mode_sub = if pal.is_dark { "当前：深色模式 (AMOLED)" } else { "当前：浅色模式 (One UI 9 默认)" };
         let skin_sub = if self.skin == SkinStyle::OneUi {
-            "当前：One UI 9"
+            "当前：One UI 9（原生组件规范）"
         } else {
-            "当前：OxygenOS"
+            "当前：OxygenOS（实验性配色）"
         };
         let tz_sub = format!("当前：UTC{:+}", self.tz_hours);
         let _ = self.render_settings_group(
@@ -2042,7 +2255,7 @@ impl App {
                 (
                     IconKind::Settings,
                     Color::from_rgba8(123, 97, 255, 255),
-                    "界面主题风格",
+                    "界面外观风格",
                     skin_sub,
                     Action::ToggleSkinStyle,
                 ),
@@ -2055,6 +2268,7 @@ impl App {
                 ),
             ],
         );
+        self.render_sub_header_overlay(c, pal, "外观与设置");
     }
 
     fn render_modules(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
@@ -2076,29 +2290,31 @@ impl App {
                 if i > 0 {
                     c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
                 }
-                let title: String = m.name.chars().take(20).collect();
+                let title: String = m.name.chars().take(18).collect();
                 let sub = format!("{} · {}", m.version, if m.pending_remove { "待卸载" } else if m.author.is_empty() { &m.id } else { &m.author });
-                c.draw_text(&title, pad + c.dp(18.0), ry + c.dp(14.0), c.dp(15.0), pal.text_primary, true);
-                c.draw_text(&sub, pad + c.dp(18.0), ry + c.dp(40.0), c.dp(12.0), pal.text_secondary, false);
+                c.draw_text(&title, pad + c.dp(18.0), ry + c.dp(15.0), c.dp(15.0), pal.text_primary, true);
+                c.draw_text(&sub, pad + c.dp(18.0), ry + c.dp(41.0), c.dp(12.0), pal.text_secondary, false);
 
-                // Enable/Disable pill
-                let pill_w = c.dp(56.0);
+                // Unified One UI 9 Switch for Enable/Disable
+                let sw_right = pad + cw - c.dp(68.0);
+                self.draw_oneui_switch(c, pal, sw_right, ry + row_h * 0.5, m.enabled);
+                self.hitboxes.push(HitBox {
+                    x: sw_right - c.dp(50.0),
+                    y: ry + c.dp(10.0),
+                    w: c.dp(54.0),
+                    h: row_h - c.dp(20.0),
+                    action: Action::ToggleModule(m.id.clone()),
+                });
+
+                // Compact circular trash / remove pill (triggers One UI 9 confirm dialog)
+                let rx = pad + cw - c.dp(54.0);
                 let pill_h = c.dp(28.0);
-                let px = pad + cw - pill_w - c.dp(66.0);
                 let py = ry + (row_h - pill_h) * 0.5;
-                let pbg = if m.enabled { pal.accent } else { pal.card_alt };
-                let pfg = if m.enabled { Color::WHITE } else { pal.text_secondary };
-                c.fill_round_rect(px, py, pill_w, pill_h, pill_h * 0.5, pbg);
-                c.draw_text_centered(if m.enabled { "启用" } else { "禁用" }, px + pill_w * 0.5, py + c.dp(7.0), c.dp(11.5), pfg, true);
-                self.hitboxes.push(HitBox { x: px, y: py, w: pill_w, h: pill_h, action: Action::ToggleModule(m.id.clone()) });
-
-                // Remove pill
-                let rx = pad + cw - c.dp(58.0);
                 let rbg = if m.pending_remove { pal.danger } else { pal.card_alt };
                 let rfg = if m.pending_remove { Color::WHITE } else { pal.danger };
-                c.fill_round_rect(rx, py, c.dp(44.0), pill_h, pill_h * 0.5, rbg);
-                c.draw_text_centered("删", rx + c.dp(22.0), py + c.dp(7.0), c.dp(11.5), rfg, true);
-                self.hitboxes.push(HitBox { x: rx, y: py, w: c.dp(44.0), h: pill_h, action: Action::RemoveModule(m.id.clone()) });
+                c.fill_round_rect(rx, py, c.dp(40.0), pill_h, pill_h * 0.5, rbg);
+                c.draw_text_centered("删", rx + c.dp(20.0), py + c.dp(7.0), c.dp(11.5), rfg, true);
+                self.hitboxes.push(HitBox { x: rx, y: py, w: c.dp(40.0), h: pill_h, action: Action::RemoveModule(m.id.clone()) });
             }
             y += row_h * mods.len() as f32 + c.dp(14.0);
             let _ = y;
@@ -2114,7 +2330,7 @@ impl App {
 
         // Section 1: Selectable Partitions to Backup
         let parts = backend.backup_partitions_info();
-        let row_h = c.dp(58.0);
+        let row_h = c.dp(62.0);
         if !parts.is_empty() {
             c.fill_round_rect(pad, y, cw, row_h * parts.len() as f32, r, pal.card);
             for (i, p) in parts.iter().enumerate() {
@@ -2123,16 +2339,9 @@ impl App {
                     c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
                 }
                 let selected = self.backup_selected.iter().any(|s| s == &p.name);
-                c.draw_text(&p.label, pad + c.dp(18.0), ry + c.dp(10.0), c.dp(14.5), pal.text_primary, false);
-                c.draw_text(&format!("{} · {} MB", p.name, p.size_mb), pad + c.dp(18.0), ry + c.dp(32.0), c.dp(11.8), pal.text_secondary, false);
-
-                let sw = c.dp(40.0);
-                let sh = c.dp(22.0);
-                let sx = pad + cw - sw - c.dp(16.0);
-                let sy = ry + (row_h - sh) * 0.5;
-                c.fill_round_rect(sx, sy, sw, sh, sh * 0.5, if selected { pal.accent } else { pal.switch_off });
-                let knob_x = if selected { sx + sw - sh * 0.5 } else { sx + sh * 0.5 };
-                c.fill_circle(knob_x, sy + sh * 0.5, sh * 0.38, Color::WHITE);
+                c.draw_text(&p.label, pad + c.dp(18.0), ry + c.dp(12.0), c.dp(15.0), pal.text_primary, false);
+                c.draw_text(&format!("{} · {} MB", p.name, p.size_mb), pad + c.dp(18.0), ry + c.dp(35.0), c.dp(12.0), pal.text_secondary, false);
+                self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), ry + row_h * 0.5, selected);
                 self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::ToggleBackupPart(p.name.clone()) });
             }
             y += row_h * parts.len() as f32 + c.dp(14.0);

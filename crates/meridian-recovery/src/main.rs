@@ -899,17 +899,30 @@ fn configure_cpu_power_management() {
 
 fn auto_mount_data() {
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    if mounts.lines().any(|l| l.split_whitespace().nth(1) == Some("/data")) {
-        return;
+    if !mounts.lines().any(|l| l.split_whitespace().nth(1) == Some("/data")) {
+        let _ = std::fs::create_dir_all("/data");
+        let ok = Command::new("mount")
+            .args(["-t", "f2fs", "/dev/block/by-name/userdata", "/data"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            log_line("auto-mounted /data (f2fs)");
+        }
     }
-    let _ = std::fs::create_dir_all("/data");
-    let ok = Command::new("mount")
-        .args(["-t", "f2fs", "/dev/block/by-name/userdata", "/data"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if ok {
-        log_line("auto-mounted /data (f2fs)");
+    if Path::new("/data/media/0").is_dir() {
+        let mounts2 = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        if !mounts2.lines().any(|l| l.split_whitespace().nth(1) == Some("/sdcard")) {
+            let _ = std::fs::create_dir_all("/sdcard");
+            let ok = Command::new("mount")
+                .args(["--bind", "/data/media/0", "/sdcard"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                log_line("bind-mounted /data/media/0 -> /sdcard");
+            }
+        }
     }
 }
 
@@ -928,7 +941,7 @@ fn detect_default_skin() -> SkinStyle {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.6.2 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.6.3 starting (AGPL-3.0)");
     configure_cpu_power_management();
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
@@ -949,6 +962,12 @@ fn run() -> Result<()> {
     let haptics = Haptics::open();
     log_line(&format!("haptics opened: {}", haptics.device_name()));
     let mut backend = AndroidBackend::new(haptics);
+    let mod_cnt = backend.list_modules().len();
+    let part_cnt = backend.backup_partitions_info().len();
+    let sd_cnt = backend.list_dir(Path::new("/sdcard")).map(|v| v.len()).unwrap_or(0);
+    log_line(&format!(
+        "stage3.4 probe: modules={mod_cnt}, backup_parts={part_cnt}, sdcard_entries={sd_cnt}"
+    ));
     let mut input = TouchInput::open_all(display.width(), display.height());
     log_line(&format!("input devices: {}", input.summary()));
 
