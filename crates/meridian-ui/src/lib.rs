@@ -81,6 +81,9 @@ pub struct App {
     pub brightness_slider: Option<SliderRect>,
     pub haptic_slider: Option<SliderRect>,
     pub last_screen_w: f32,
+    pub last_screen_h: f32,
+    pub last_gesture_origin: (i32, i32),
+    pub gesture_fired: bool,
     pub hitboxes: Vec<HitBox>,
 }
 
@@ -105,6 +108,9 @@ impl Default for App {
             brightness_slider: None,
             haptic_slider: None,
             last_screen_w: 1080.0,
+            last_screen_h: 2316.0,
+            last_gesture_origin: (-1, -1),
+            gesture_fired: false,
             hitboxes: Vec::new(),
         }
     }
@@ -284,6 +290,12 @@ impl App {
         backend: &mut dyn PlatformBackend,
     ) -> bool {
         let dp = (self.last_screen_w / 360.0).max(1.0);
+        let origin = (start_x as i32, start_y as i32);
+        if origin != self.last_gesture_origin {
+            self.last_gesture_origin = origin;
+            self.gesture_fired = false;
+        }
+
         if self.quick_panel_open {
             // Live brightness slider drag
             if let Some(s) = self.brightness_slider {
@@ -318,16 +330,25 @@ impl App {
                     return false;
                 }
             }
-            // Swipe up to dismiss Quick Panel
-            if start_y - y > dp * 44.0 {
+            // Swipe up or edge-back to dismiss Quick Panel
+            if !self.gesture_fired
+                && (start_y - y > dp * 44.0
+                    || (start_x < dp * 26.0 && x - start_x > dp * 34.0)
+                    || (start_x > self.last_screen_w - dp * 26.0 && start_x - x > dp * 34.0))
+            {
+                self.gesture_fired = true;
                 self.quick_panel_open = false;
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(50), 15);
+                }
                 return true;
             }
             return false;
         }
 
-        // Pull down from top status bar area to open One UI 9 Quick Panel
-        if start_y < dp * 54.0 && y - start_y > dp * 28.0 {
+        // Full-screen gesture 1: Pull down from top status bar -> Quick Panel
+        if !self.gesture_fired && start_y < dp * 54.0 && y - start_y > dp * 28.0 {
+            self.gesture_fired = true;
             self.quick_panel_open = true;
             if self.haptic_enabled {
                 backend.vibrate(self.haptic_pct.min(55), 18);
@@ -335,7 +356,41 @@ impl App {
             return true;
         }
 
-        if dy.abs() > 0.5 {
+        // Full-screen gesture 2: Left or Right edge swipe inward -> Back
+        let from_left_edge = start_x < dp * 26.0 && x - start_x > dp * 34.0 && (y - start_y).abs() < dp * 90.0;
+        let from_right_edge = start_x > self.last_screen_w - dp * 26.0
+            && start_x - x > dp * 34.0
+            && (y - start_y).abs() < dp * 90.0;
+        if !self.gesture_fired && (from_left_edge || from_right_edge) {
+            self.gesture_fired = true;
+            if self.page != Page::Home {
+                self.page = Page::Home;
+                self.scroll_y = 0.0;
+                self.toast = None;
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(60), 18);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // Full-screen gesture 3: Bottom pill swipe up -> Home
+        if !self.gesture_fired && start_y > self.last_screen_h - dp * 40.0 && start_y - y > dp * 38.0 {
+            self.gesture_fired = true;
+            if self.page != Page::Home || self.scroll_y > 0.0 {
+                self.page = Page::Home;
+                self.scroll_y = 0.0;
+                self.toast = None;
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(60), 18);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        if !self.gesture_fired && dy.abs() > 0.5 {
             self.on_scroll(dy);
             return true;
         }
@@ -351,6 +406,7 @@ impl App {
         self.brightness_slider = None;
         self.haptic_slider = None;
         self.last_screen_w = pixmap.width() as f32;
+        self.last_screen_h = pixmap.height() as f32;
         let pal = Palette::resolve(self.skin, self.mode);
         let info = backend.device_info();
         let (real_advice, clock) = NoonAdvice::now_with_tz(self.tz_hours);
@@ -381,6 +437,13 @@ impl App {
 
         if self.quick_panel_open {
             self.render_quick_panel(&mut c, &pal, &info, &clock, &date_zh);
+        } else {
+            // Subtle One UI 9 bottom full-screen gesture hint pill
+            let w = c.pixmap.width() as f32;
+            let h = c.pixmap.height() as f32;
+            let pw = c.dp(116.0);
+            let ph = c.dp(4.0);
+            c.fill_round_rect((w - pw) * 0.5, h - c.dp(12.0), pw, ph, ph * 0.5, pal.text_muted);
         }
 
         if let Some(msg) = &self.toast {

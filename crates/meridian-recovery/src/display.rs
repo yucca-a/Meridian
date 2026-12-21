@@ -14,6 +14,11 @@ use tiny_skia::Pixmap;
 // ---------------------------------------------------------------------------
 
 const DRM_IOCTL_SET_CLIENT_CAP: libc::c_ulong = 0x4010640d;
+const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::c_ulong = 0xc00c642d;
+const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x40086200;
+const DMA_BUF_SYNC_WRITE: u64 = 0x2;
+const DMA_BUF_SYNC_START: u64 = 0x0;
+const DMA_BUF_SYNC_END: u64 = 0x4;
 const DRM_IOCTL_SET_MASTER: libc::c_ulong = 0x641e;
 const DRM_IOCTL_DROP_MASTER: libc::c_ulong = 0x641f;
 const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = 0xc04064a0;
@@ -302,9 +307,24 @@ struct DrmModeAtomic {
     user_data: u64,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DrmPrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DmaBufSync {
+    flags: u64,
+}
+
 struct DumbBuffer {
     handle: u32,
     fb_id: u32,
+    dma_fd: i32,
     pitch: usize,
     size: usize,
     ptr: *mut u8,
@@ -423,18 +443,34 @@ impl DrmDisplay {
                 .copied()
                 .find(|m| (m.type_ & DRM_MODE_TYPE_PREFERRED) != 0)
                 .unwrap_or(modes[0]);
-            // Prefer native resolution at 60Hz (16.67ms TE window) to prevent 120Hz DSI command-mode TE overrun
-            let mode = modes
-                .iter()
-                .copied()
-                .find(|m| m.hdisplay == pref.hdisplay && m.vdisplay == pref.vdisplay && m.vrefresh == 60)
-                .or_else(|| {
-                    modes
-                        .iter()
-                        .copied()
-                        .find(|m| m.hdisplay == pref.hdisplay && m.vdisplay == pref.vdisplay && m.vrefresh > 0 && m.vrefresh <= 60)
-                })
-                .unwrap_or(pref);
+            // On WQHD+ (>=1440px) panels, prefer Samsung's native FHD+ (1080px) @ 60Hz mode:
+            // cuts SDE/DSC memory bandwidth by 44% (eliminates Recovery DSC slice underrun artifacts)
+            // and doubles software rendering framerate while staying razor-sharp.
+            let mode = if pref.hdisplay >= 1440 {
+                modes
+                    .iter()
+                    .copied()
+                    .find(|m| m.hdisplay == 1080 && m.vrefresh == 60)
+                    .or_else(|| {
+                        modes
+                            .iter()
+                            .copied()
+                            .find(|m| m.hdisplay == pref.hdisplay && m.vdisplay == pref.vdisplay && m.vrefresh == 60)
+                    })
+                    .unwrap_or(pref)
+            } else {
+                modes
+                    .iter()
+                    .copied()
+                    .find(|m| m.hdisplay == pref.hdisplay && m.vdisplay == pref.vdisplay && m.vrefresh == 60)
+                    .or_else(|| {
+                        modes
+                            .iter()
+                            .copied()
+                            .find(|m| m.hdisplay == pref.hdisplay && m.vdisplay == pref.vdisplay && m.vrefresh > 0 && m.vrefresh <= 60)
+                    })
+                    .unwrap_or(pref)
+            };
             let is_dsi = conn.connector_type == DRM_MODE_CONNECTOR_DSI;
             if is_dsi || chosen.is_none() {
                 chosen = Some((conn_id, conn.encoder_id, mode, conn_encs, is_dsi));
@@ -659,9 +695,21 @@ impl DrmDisplay {
             std::ptr::write_bytes(ptr as *mut u8, 0, creq.size as usize);
         }
 
+        let mut prime = DrmPrimeHandle {
+            handle: creq.handle,
+            flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32,
+            fd: -1,
+        };
+        let dma_fd = if unsafe { libc::ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD as _, &mut prime) } == 0 {
+            prime.fd
+        } else {
+            -1
+        };
+
         Ok(DumbBuffer {
             handle: creq.handle,
             fb_id,
+            dma_fd,
             pitch: creq.pitch as usize,
             size: creq.size as usize,
             ptr: ptr as *mut u8,
@@ -675,6 +723,15 @@ impl DrmDisplay {
         let h = (self.height as usize).min(pixmap.height() as usize);
         let src_stride = (pixmap.width() as usize) * 4;
 
+        if buf.dma_fd >= 0 {
+            let mut sync = DmaBufSync {
+                flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE,
+            };
+            unsafe {
+                let _ = libc::ioctl(buf.dma_fd, DMA_BUF_IOCTL_SYNC as _, &mut sync);
+            }
+        }
+
         // Convert each row in cached RAM then burst-copy to uncached WC dumb buffer
         for y in 0..h {
             let src_row = &src[y * src_stride..y * src_stride + w * 4];
@@ -687,6 +744,15 @@ impl DrmDisplay {
             unsafe {
                 let dst_row = buf.ptr.add(y * buf.pitch) as *mut u32;
                 std::ptr::copy_nonoverlapping(self.row_buf.as_ptr(), dst_row, w);
+            }
+        }
+
+        if buf.dma_fd >= 0 {
+            let mut sync = DmaBufSync {
+                flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE,
+            };
+            unsafe {
+                let _ = libc::ioctl(buf.dma_fd, DMA_BUF_IOCTL_SYNC as _, &mut sync);
             }
         }
 
@@ -790,6 +856,9 @@ impl Drop for DrmDisplay {
         let fd = self.file.as_raw_fd();
         for buf in &self.bufs {
             unsafe {
+                if buf.dma_fd >= 0 {
+                    libc::close(buf.dma_fd);
+                }
                 libc::munmap(buf.ptr as *mut libc::c_void, buf.size);
                 let mut fb_id = buf.fb_id;
                 let _ = libc::ioctl(fd, DRM_IOCTL_MODE_RMFB as _, &mut fb_id);
@@ -1061,5 +1130,7 @@ mod tests {
         assert_eq!(size_of::<DrmModeObjGetProperties>(), 32);
         assert_eq!(size_of::<DrmModeGetProperty>(), 64);
         assert_eq!(size_of::<DrmModeAtomic>(), 56);
+        assert_eq!(size_of::<DrmPrimeHandle>(), 12);
+        assert_eq!(size_of::<DmaBufSync>(), 8);
     }
 }
