@@ -2,8 +2,8 @@ mod display;
 mod input;
 
 use anyhow::Result;
-use display::Display;
-use input::{HardwareKey, InputAction, TouchInput};
+use display::{set_backlight_percent, Display};
+use input::{Haptics, HardwareKey, InputAction, TouchInput};
 use meridian_core::{DeviceInfo, FileEntry, PartitionEntry, PlatformBackend, RebootTarget};
 use meridian_ui::canvas::FontPack;
 use meridian_ui::{App, Page};
@@ -129,7 +129,9 @@ fn statvfs_gb(path: &str) -> (f32, f32) {
     ((total - free).max(0.0) as f32, total as f32)
 }
 
-struct AndroidBackend;
+struct AndroidBackend {
+    haptics: Haptics,
+}
 
 impl PlatformBackend for AndroidBackend {
     fn device_info(&self) -> DeviceInfo {
@@ -193,6 +195,11 @@ impl PlatformBackend for AndroidBackend {
         let charging = std::fs::read_to_string("/sys/class/power_supply/battery/status")
             .map(|s| s.trim().eq_ignore_ascii_case("Charging"))
             .unwrap_or(false);
+        let temp_celsius = std::fs::read_to_string("/sys/class/power_supply/battery/temp")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|v| if v > 150.0 { v / 10.0 } else { v })
+            .unwrap_or(32.0);
         let (used_gb, total_gb) = statvfs_gb("/data");
         let codename_clean = if codename.is_empty() { "dm3q".into() } else { codename };
         let model_clean = if model.is_empty() { "SM-S9180".into() } else { model };
@@ -212,6 +219,7 @@ impl PlatformBackend for AndroidBackend {
             storage_total_gb: total_gb,
             battery_pct: batt,
             charging,
+            temp_celsius,
             slot_info: "Dynamic · Non-A/B".into(),
             data_decrypted: Path::new("/data/media/0").is_dir(),
         }
@@ -339,25 +347,53 @@ impl PlatformBackend for AndroidBackend {
         let _ = cmd.status();
         Ok(format!("正在重启至 {target:?}..."))
     }
+
+    fn set_brightness(&mut self, pct: u8) {
+        set_backlight_percent(pct as u32);
+    }
+
+    fn vibrate(&mut self, strength_pct: u8, duration_ms: u16) {
+        self.haptics.pulse(strength_pct, duration_ms);
+    }
+}
+
+fn auto_mount_data() {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    if mounts.lines().any(|l| l.split_whitespace().nth(1) == Some("/data")) {
+        return;
+    }
+    let _ = std::fs::create_dir_all("/data");
+    let ok = Command::new("mount")
+        .args(["-t", "f2fs", "/dev/block/by-name/userdata", "/data"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        log_line("auto-mounted /data (f2fs)");
+    }
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.3.1 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.3.2 starting (AGPL-3.0)");
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
+    auto_mount_data();
 
     let mut display = Display::open()?;
     log_line(&format!(
-        "display opened: mode={} {}x{}",
+        "display opened: mode={} {}x{}@{}Hz",
         display.backend_name(),
         display.width(),
-        display.height()
+        display.height(),
+        display.refresh_hz()
     ));
 
     let fonts = FontPack::load_system_or_path(None)?;
     log_line("font pack loaded");
 
-    let mut backend = AndroidBackend;
+    let mut backend = AndroidBackend {
+        haptics: Haptics::open(),
+    };
     let mut input = TouchInput::open_all(display.width(), display.height());
     log_line(&format!("input devices: {}", input.summary()));
 
@@ -381,6 +417,7 @@ fn run() -> Result<()> {
             dirty = true;
         }
         let mut scroll_accum = 0.0f32;
+        let mut last_drag: Option<(f32, f32, f32, f32)> = None;
         for ev in input.poll() {
             match ev {
                 InputAction::Tap(x, y) => {
@@ -388,8 +425,9 @@ fn run() -> Result<()> {
                         dirty = true;
                     }
                 }
-                InputAction::Scroll(dy) => {
+                InputAction::Drag { start_x, start_y, x, y, dy } => {
                     scroll_accum += dy;
+                    last_drag = Some((start_x, start_y, x, y));
                 }
                 InputAction::Key(key) => match key {
                     HardwareKey::VolumeUp => {
@@ -399,7 +437,14 @@ fn run() -> Result<()> {
                         scroll_accum -= 160.0;
                     }
                     HardwareKey::Power => {
-                        if app.page != Page::Home {
+                        if app.screen_asleep {
+                            app.screen_asleep = false;
+                            backend.set_brightness(app.brightness_pct.max(15));
+                            dirty = true;
+                        } else if app.quick_panel_open {
+                            app.quick_panel_open = false;
+                            dirty = true;
+                        } else if app.page != Page::Home {
                             app.page = Page::Home;
                             app.scroll_y = 0.0;
                             dirty = true;
@@ -408,7 +453,11 @@ fn run() -> Result<()> {
                 },
             }
         }
-        if scroll_accum.abs() > 0.5 {
+        if let Some((sx, sy, x, y)) = last_drag {
+            if app.on_drag(sx, sy, x, y, scroll_accum, &mut backend) {
+                dirty = true;
+            }
+        } else if scroll_accum.abs() > 0.5 {
             app.on_scroll(scroll_accum);
             dirty = true;
         }
@@ -420,12 +469,18 @@ fn run() -> Result<()> {
                 log_line(&format!("active flip path: {}", display.backend_name()));
             }
         }
-        if Path::new("/tmp/meridian_shot").exists() {
+        if app.screenshot_requested || Path::new("/tmp/meridian_shot").exists() {
+            app.screenshot_requested = false;
             let _ = std::fs::remove_file("/tmp/meridian_shot");
             if let Err(e) = pixmap.save_png("/tmp/meridian_screen.png") {
                 log_line(&format!("screenshot failed: {e}"));
             } else {
                 log_line("saved /tmp/meridian_screen.png");
+                if Path::new("/data/media/0").is_dir() {
+                    let dir = Path::new("/data/media/0/Pictures/Meridian");
+                    let _ = std::fs::create_dir_all(dir);
+                    let _ = std::fs::copy("/tmp/meridian_screen.png", dir.join("meridian_latest.png"));
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(8));

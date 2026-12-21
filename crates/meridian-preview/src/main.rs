@@ -44,5 +44,17 @@ fn main() -> anyhow::Result<()> {
     render_shot(&out_dir, "02-home-oneui9-dark.png", &fonts, &backend, Page::Home, SkinStyle::OneUi, ColorMode::Dark, None)?;
     render_shot(&out_dir, "03-about-oneui9-light.png", &fonts, &backend, Page::About, SkinStyle::OneUi, ColorMode::Light, Some(NoonAdvice::PrimeNoon))?;
     render_shot(&out_dir, "04-tools-oneui9-light.png", &fonts, &backend, Page::Tools, SkinStyle::OneUi, ColorMode::Light, None)?;
+
+    let mut qp_pixmap = Pixmap::new(1080, 2316).unwrap();
+    let mut qp_app = App {
+        page: Page::Home,
+        skin: SkinStyle::OneUi,
+        mode: ColorMode::Light,
+        quick_panel_open: true,
+        ..App::default()
+    };
+    qp_app.render(&mut qp_pixmap, &fonts, &backend);
+    qp_pixmap.save_png(out_dir.join("05-quick-panel-oneui9-light.png"))?;
+    println!("Rendered {}", out_dir.join("05-quick-panel-oneui9-light.png").display());
     Ok(())
 }

@@ -1,8 +1,8 @@
-//! Clean-room Linux /dev/input/event* evdev multi-touch (MT Protocol B) & hardware key reader
-//! with automatic EVIOCGABS coordinate calibration and SYN_REPORT frame committing.
+//! Clean-room Linux /dev/input/event* evdev multi-touch (MT Protocol B),
+//! hardware key reader, and EV_FF linear-motor haptics driver.
 
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 
@@ -27,10 +27,38 @@ struct InputAbsInfo {
     resolution: i32,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FfTrigger {
+    button: u16,
+    interval: u16,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FfReplay {
+    length: u16,
+    delay: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FfEffect {
+    effect_type: u16,
+    id: i16,
+    direction: u16,
+    trigger: FfTrigger,
+    replay: FfReplay,
+    _pad: u16,
+    u: [u64; 4],
+}
+
 const EV_SYN: u16 = 0x00;
 const SYN_REPORT: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
+const EV_FF: u16 = 0x15;
+const FF_RUMBLE: u16 = 0x50;
 
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
@@ -45,6 +73,7 @@ const ABS_MT_TRACKING_ID: u16 = 0x39;
 const EVIOCGABS_MT_X: libc::c_ulong = 0x80184575;
 const EVIOCGABS_MT_Y: libc::c_ulong = 0x80184576;
 const EVIOCGNAME_128: libc::c_ulong = 0x80804506;
+const EVIOCSFF: libc::c_ulong = 0x40304580;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwareKey {
@@ -56,7 +85,13 @@ pub enum HardwareKey {
 #[derive(Debug, Clone, Copy)]
 pub enum InputAction {
     Tap(f32, f32),
-    Scroll(f32),
+    Drag {
+        start_x: f32,
+        start_y: f32,
+        x: f32,
+        y: f32,
+        dy: f32,
+    },
     Key(HardwareKey),
 }
 
@@ -69,10 +104,8 @@ struct EvdevDevice {
     max_y: i32,
     slot: i32,
     uses_mt_tracking: bool,
-    // Buffered frame state committed on SYN_REPORT
     pending_press: bool,
     pending_release: bool,
-    // Active touch state
     down: bool,
     dragged: bool,
     start_x: f32,
@@ -116,8 +149,14 @@ impl EvdevDevice {
             }
             if self.dragged {
                 let dy = self.cur_y - self.last_y;
-                if dy.abs() > 0.5 && dy.abs() < 400.0 {
-                    out.push(InputAction::Scroll(dy));
+                if dy.abs() < 400.0 {
+                    out.push(InputAction::Drag {
+                        start_x: self.start_x,
+                        start_y: self.start_y,
+                        x: self.cur_x,
+                        y: self.cur_y,
+                        dy,
+                    });
                 }
             }
             self.last_y = self.cur_y;
@@ -229,7 +268,6 @@ impl TouchInput {
         let mut buf = vec![0u8; ev_size * 128];
         let sw = self.screen_w;
         let sh = self.screen_h;
-        // ~10dp tap slop scaled to display density
         let tap_slop = (sw / 360.0) * 10.0;
 
         for dev in &mut self.devices {
@@ -286,13 +324,99 @@ impl TouchInput {
     }
 }
 
+/// Clean-room Linux EV_FF force-feedback linear motor haptics driver (e.g. Samsung sec_vibrator_inputff).
+pub struct Haptics {
+    file: Option<File>,
+    effect_id: i16,
+}
+
+impl Haptics {
+    pub fn open() -> Self {
+        if let Ok(entries) = std::fs::read_dir("/dev/input") {
+            for e in entries.flatten() {
+                let path = e.path();
+                if !path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().starts_with("event"))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+                    continue;
+                };
+                let mut name_buf = [0u8; 128];
+                if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGNAME_128 as _, name_buf.as_mut_ptr()) }
+                    >= 0
+                {
+                    let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+                    let name = String::from_utf8_lossy(&name_buf[..end]).to_lowercase();
+                    if name.contains("vibrator") || name.contains("haptic") {
+                        return Self {
+                            file: Some(file),
+                            effect_id: -1,
+                        };
+                    }
+                }
+            }
+        }
+        Self {
+            file: None,
+            effect_id: -1,
+        }
+    }
+
+    pub fn pulse(&mut self, strength_pct: u8, duration_ms: u16) {
+        if strength_pct == 0 {
+            return;
+        }
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let mag = ((strength_pct.min(100) as u32 * 0xffff) / 100) as u16;
+        let mut eff = FfEffect {
+            effect_type: FF_RUMBLE,
+            id: self.effect_id,
+            direction: 0,
+            trigger: FfTrigger::default(),
+            replay: FfReplay {
+                length: duration_ms.clamp(10, 120),
+                delay: 0,
+            },
+            _pad: 0,
+            u: [0u64; 4],
+        };
+        // ff_rumble_effect: strong_magnitude (u16) + weak_magnitude (u16) at u[0]
+        eff.u[0] = (mag as u64) | ((mag as u64) << 16);
+
+        if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0 {
+            self.effect_id = eff.id;
+            let play = InputEvent {
+                tv_sec: 0,
+                tv_usec: 0,
+                ev_type: EV_FF,
+                code: eff.id as u16,
+                value: 1,
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&play as *const InputEvent) as *const u8,
+                    std::mem::size_of::<InputEvent>(),
+                )
+            };
+            let _ = file.write_all(bytes);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::mem::size_of;
 
     #[test]
-    fn evdev_absinfo_size_matches_linux_abi() {
+    fn evdev_absinfo_and_ff_sizes_match_linux_abi() {
         assert_eq!(size_of::<InputAbsInfo>(), 24);
+        assert_eq!(size_of::<FfEffect>(), 48);
     }
 }

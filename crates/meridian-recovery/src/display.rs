@@ -323,6 +323,7 @@ pub struct DrmDisplay {
     row_buf: Vec<u32>,
     pub width: u32,
     pub height: u32,
+    pub refresh_hz: u32,
     pub last_flip_mode: &'static str,
 }
 
@@ -417,11 +418,23 @@ impl DrmDisplay {
             if modes.is_empty() {
                 continue;
             }
-            let mode = modes
+            let pref = modes
                 .iter()
                 .copied()
                 .find(|m| (m.type_ & DRM_MODE_TYPE_PREFERRED) != 0)
                 .unwrap_or(modes[0]);
+            // Prefer native resolution at 60Hz (16.67ms TE window) to prevent 120Hz DSI command-mode TE overrun
+            let mode = modes
+                .iter()
+                .copied()
+                .find(|m| m.hdisplay == pref.hdisplay && m.vdisplay == pref.vdisplay && m.vrefresh == 60)
+                .or_else(|| {
+                    modes
+                        .iter()
+                        .copied()
+                        .find(|m| m.hdisplay == pref.hdisplay && m.vdisplay == pref.vdisplay && m.vrefresh > 0 && m.vrefresh <= 60)
+                })
+                .unwrap_or(pref);
             let is_dsi = conn.connector_type == DRM_MODE_CONNECTOR_DSI;
             if is_dsi || chosen.is_none() {
                 chosen = Some((conn_id, conn.encoder_id, mode, conn_encs, is_dsi));
@@ -502,6 +515,7 @@ impl DrmDisplay {
             row_buf: vec![0u32; width as usize],
             width,
             height,
+            refresh_hz: mode.vrefresh,
             last_flip_mode: if primary_plane_id != 0 && plane_fb_id_prop != 0 {
                 "atomic-ready"
             } else {
@@ -965,6 +979,13 @@ impl Display {
         }
     }
 
+    pub fn refresh_hz(&self) -> u32 {
+        match self {
+            Display::Drm(d) => d.refresh_hz,
+            Display::Fb(_) => 60,
+        }
+    }
+
     pub fn present(&mut self, pixmap: &Pixmap) {
         match self {
             Display::Drm(d) => d.present(pixmap),
@@ -986,9 +1007,13 @@ pub fn set_backlight_percent(pct: u32) {
         if let Ok(max_str) = std::fs::read_to_string(&max_path) {
             if let Ok(max_val) = max_str.trim().parse::<u32>() {
                 if max_val > 0 {
-                    let target = ((max_val as u64 * pct.min(100) as u64) / 100).max(1) as u32;
-                    let _ = std::fs::write(&power_path, "0");
-                    let _ = std::fs::write(&cur_path, target.to_string());
+                    if pct == 0 {
+                        let _ = std::fs::write(&cur_path, "0");
+                    } else {
+                        let target = ((max_val as u64 * pct.min(100) as u64) / 100).max(1) as u32;
+                        let _ = std::fs::write(&power_path, "0");
+                        let _ = std::fs::write(&cur_path, target.to_string());
+                    }
                 }
             }
         }

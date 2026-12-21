@@ -34,8 +34,23 @@ pub enum Action {
     ToggleSkinStyle,
     CycleTimezone,
     TapVersionEgg,
+    OpenQuickPanel,
+    CloseQuickPanel,
+    ToggleHaptic,
+    TakeScreenshot,
+    SleepScreen,
+    SetBrightness(u8),
+    SetHaptic(u8),
     ToolPlaceholder(&'static str),
     DismissToast,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SliderRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +72,15 @@ pub struct App {
     pub logs: Vec<String>,
     pub noon_override: Option<NoonAdvice>,
     pub egg_taps: u8,
+    pub quick_panel_open: bool,
+    pub brightness_pct: u8,
+    pub haptic_pct: u8,
+    pub haptic_enabled: bool,
+    pub screen_asleep: bool,
+    pub screenshot_requested: bool,
+    pub brightness_slider: Option<SliderRect>,
+    pub haptic_slider: Option<SliderRect>,
+    pub last_screen_w: f32,
     pub hitboxes: Vec<HitBox>,
 }
 
@@ -72,6 +96,15 @@ impl Default for App {
             logs: Vec::new(),
             noon_override: None,
             egg_taps: 0,
+            quick_panel_open: false,
+            brightness_pct: 65,
+            haptic_pct: 60,
+            haptic_enabled: true,
+            screen_asleep: false,
+            screenshot_requested: false,
+            brightness_slider: None,
+            haptic_slider: None,
+            last_screen_w: 1080.0,
             hitboxes: Vec::new(),
         }
     }
@@ -79,9 +112,37 @@ impl Default for App {
 
 impl App {
     pub fn on_tap(&mut self, x: f32, y: f32, backend: &mut dyn PlatformBackend) -> bool {
+        if self.screen_asleep {
+            self.screen_asleep = false;
+            backend.set_brightness(self.brightness_pct.max(15));
+            return true;
+        }
         if self.page == Page::Splash {
             self.page = Page::Home;
             return true;
+        }
+        // Check sliders inside Quick Panel first for instant tap-to-set
+        if self.quick_panel_open {
+            if let Some(s) = self.brightness_slider {
+                if x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h {
+                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.05, 1.0) * 100.0).round() as u8;
+                    self.brightness_pct = pct.clamp(5, 100);
+                    backend.set_brightness(self.brightness_pct);
+                    if self.haptic_enabled {
+                        backend.vibrate(self.haptic_pct / 2, 16);
+                    }
+                    return true;
+                }
+            }
+            if let Some(s) = self.haptic_slider {
+                if x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h {
+                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.0, 1.0) * 100.0).round() as u8;
+                    self.haptic_pct = pct.clamp(0, 100);
+                    self.haptic_enabled = self.haptic_pct > 0;
+                    backend.vibrate(self.haptic_pct, 25);
+                    return true;
+                }
+            }
         }
         let clicked = self
             .hitboxes
@@ -91,6 +152,10 @@ impl App {
             .map(|h| h.action.clone());
 
         let Some(action) = clicked else {
+            if self.quick_panel_open {
+                self.quick_panel_open = false;
+                return true;
+            }
             if self.toast.is_some() {
                 self.toast = None;
                 return true;
@@ -98,9 +163,14 @@ impl App {
             return false;
         };
 
+        if self.haptic_enabled {
+            backend.vibrate(self.haptic_pct.min(70), 15);
+        }
+
         match action {
             Action::Navigate(p) => {
                 self.page = p;
+                self.quick_panel_open = false;
                 self.scroll_y = 0.0;
                 self.toast = None;
             }
@@ -108,6 +178,40 @@ impl App {
                 self.page = Page::Home;
                 self.scroll_y = 0.0;
                 self.toast = None;
+            }
+            Action::OpenQuickPanel => {
+                self.quick_panel_open = true;
+            }
+            Action::CloseQuickPanel => {
+                self.quick_panel_open = false;
+            }
+            Action::ToggleHaptic => {
+                self.haptic_enabled = !self.haptic_enabled;
+                if self.haptic_enabled {
+                    if self.haptic_pct == 0 {
+                        self.haptic_pct = 60;
+                    }
+                    backend.vibrate(self.haptic_pct, 25);
+                }
+            }
+            Action::TakeScreenshot => {
+                self.quick_panel_open = false;
+                self.screenshot_requested = true;
+                self.toast = Some("已保存截图".into());
+            }
+            Action::SleepScreen => {
+                self.quick_panel_open = false;
+                self.screen_asleep = true;
+                backend.set_brightness(0);
+            }
+            Action::SetBrightness(pct) => {
+                self.brightness_pct = pct.clamp(5, 100);
+                backend.set_brightness(self.brightness_pct);
+            }
+            Action::SetHaptic(pct) => {
+                self.haptic_pct = pct.clamp(0, 100);
+                self.haptic_enabled = self.haptic_pct > 0;
+                backend.vibrate(self.haptic_pct, 22);
             }
             Action::ToggleMount(mp) => match backend.toggle_mount(&mp) {
                 Ok(m) => self.toast = Some(format!("{} {}", mp, if m { "已挂载" } else { "已卸载" })),
@@ -170,15 +274,87 @@ impl App {
         true
     }
 
+    pub fn on_drag(
+        &mut self,
+        start_x: f32,
+        start_y: f32,
+        x: f32,
+        y: f32,
+        dy: f32,
+        backend: &mut dyn PlatformBackend,
+    ) -> bool {
+        let dp = (self.last_screen_w / 360.0).max(1.0);
+        if self.quick_panel_open {
+            // Live brightness slider drag
+            if let Some(s) = self.brightness_slider {
+                if start_x >= s.x - 16.0
+                    && start_x <= s.x + s.w + 16.0
+                    && start_y >= s.y - 16.0
+                    && start_y <= s.y + s.h + 16.0
+                {
+                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.05, 1.0) * 100.0).round() as u8;
+                    if pct != self.brightness_pct {
+                        self.brightness_pct = pct;
+                        backend.set_brightness(self.brightness_pct);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            // Live haptic strength slider drag
+            if let Some(s) = self.haptic_slider {
+                if start_x >= s.x - 16.0
+                    && start_x <= s.x + s.w + 16.0
+                    && start_y >= s.y - 16.0
+                    && start_y <= s.y + s.h + 16.0
+                {
+                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.0, 1.0) * 100.0).round() as u8;
+                    if pct != self.haptic_pct {
+                        self.haptic_pct = pct;
+                        self.haptic_enabled = pct > 0;
+                        backend.vibrate(self.haptic_pct, 18);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            // Swipe up to dismiss Quick Panel
+            if start_y - y > dp * 44.0 {
+                self.quick_panel_open = false;
+                return true;
+            }
+            return false;
+        }
+
+        // Pull down from top status bar area to open One UI 9 Quick Panel
+        if start_y < dp * 54.0 && y - start_y > dp * 28.0 {
+            self.quick_panel_open = true;
+            if self.haptic_enabled {
+                backend.vibrate(self.haptic_pct.min(55), 18);
+            }
+            return true;
+        }
+
+        if dy.abs() > 0.5 {
+            self.on_scroll(dy);
+            return true;
+        }
+        false
+    }
+
     pub fn on_scroll(&mut self, dy: f32) {
         self.scroll_y = (self.scroll_y - dy).clamp(0.0, 560.0);
     }
 
     pub fn render(&mut self, pixmap: &mut Pixmap, fonts: &FontPack, backend: &dyn PlatformBackend) {
         self.hitboxes.clear();
+        self.brightness_slider = None;
+        self.haptic_slider = None;
+        self.last_screen_w = pixmap.width() as f32;
         let pal = Palette::resolve(self.skin, self.mode);
         let info = backend.device_info();
         let (real_advice, clock) = NoonAdvice::now_with_tz(self.tz_hours);
+        let date_zh = NoonAdvice::date_zh_with_tz(self.tz_hours);
         let advice = self.noon_override.unwrap_or(real_advice);
 
         let mut c = Canvas::new(pixmap, fonts);
@@ -201,6 +377,10 @@ impl App {
             Page::About => self.render_about(&mut c, &pal, &info, advice),
             Page::Reboot => self.render_reboot(&mut c, &pal),
             Page::Settings => self.render_settings(&mut c, &pal, &info),
+        }
+
+        if self.quick_panel_open {
+            self.render_quick_panel(&mut c, &pal, &info, &clock, &date_zh);
         }
 
         if let Some(msg) = &self.toast {
@@ -250,7 +430,7 @@ impl App {
     }
 
     fn render_status_bar(
-        &self,
+        &mut self,
         c: &mut Canvas,
         pal: &Palette,
         clock: &str,
@@ -259,19 +439,186 @@ impl App {
     ) {
         let w = c.pixmap.width() as f32;
         c.draw_text(clock, c.dp(22.0), c.dp(14.0), c.dp(13.5), pal.text_primary, true);
-        let batt_label = if charging {
-            format!("⚡ {batt}%")
+
+        // Crisp vector battery pill + charging indicator (replaces missing emoji glyph)
+        let pct_text = format!("{batt}%");
+        let bw = c.dp(22.0);
+        let bh = c.dp(11.0);
+        let bx = w - c.dp(22.0) - bw;
+        let by = c.dp(15.5);
+        c.stroke_round_rect(bx, by, bw, bh, c.dp(3.0), c.dp(1.2), pal.text_primary);
+        c.fill_round_rect(bx + bw + c.dp(1.0), by + c.dp(3.0), c.dp(2.0), c.dp(5.0), c.dp(1.0), pal.text_primary);
+        let fill_w = ((bw - c.dp(4.0)) * (batt.min(100) as f32 / 100.0)).max(c.dp(2.0));
+        let fill_col = if charging {
+            pal.success
+        } else if batt <= 15 {
+            pal.danger
         } else {
-            format!("{batt}%")
+            pal.text_primary
         };
+        c.fill_round_rect(bx + c.dp(2.0), by + c.dp(2.0), fill_w, bh - c.dp(4.0), c.dp(1.5), fill_col);
+        c.draw_text_right(&pct_text, bx - c.dp(6.0), c.dp(14.0), c.dp(12.5), pal.text_primary, false);
+
+        // Tapping status bar also opens Quick Panel
+        self.hitboxes.push(HitBox {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h: c.dp(40.0),
+            action: Action::OpenQuickPanel,
+        });
+    }
+
+    fn render_quick_panel(
+        &mut self,
+        c: &mut Canvas,
+        pal: &Palette,
+        info: &DeviceInfo,
+        clock: &str,
+        date_zh: &str,
+    ) {
+        let w = c.pixmap.width() as f32;
+        let h = c.pixmap.height() as f32;
+
+        // Dimmed backdrop covering full screen (tap outside sheet closes panel)
+        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 145));
+        self.hitboxes.clear(); // Modal overlay captures all taps
+        self.hitboxes.push(HitBox {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            action: Action::CloseQuickPanel,
+        });
+
+        // One UI 9 Quick Panel sheet
+        let sheet_h = c.dp(468.0);
+        let sheet_bg = if pal.is_dark {
+            Color::from_rgba8(24, 24, 29, 250)
+        } else {
+            Color::from_rgba8(248, 248, 251, 252)
+        };
+        c.fill_round_rect(0.0, -c.dp(24.0), w, sheet_h + c.dp(24.0), c.dp(30.0), sheet_bg);
+        // Absorb taps inside sheet so tapping empty sheet space doesn't dismiss accidentally
+        self.hitboxes.push(HitBox {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h: sheet_h,
+            action: Action::DismissToast,
+        });
+
+        // Big Clock + Date header
+        c.draw_text(clock, c.dp(24.0), c.dp(26.0), c.dp(34.0), pal.text_primary, true);
+        c.draw_text(date_zh, c.dp(128.0), c.dp(41.0), c.dp(13.5), pal.text_secondary, false);
+
+        // 4x2 Circular Quick Tiles
+        let tiles: [(IconKind, &str, bool, Action); 8] = [
+            (if pal.is_dark { IconKind::Sun } else { IconKind::Moon }, if pal.is_dark { "深色" } else { "浅色" }, pal.is_dark, Action::ToggleColorMode),
+            (IconKind::Vibrate, "震动", self.haptic_enabled, Action::ToggleHaptic),
+            (IconKind::Mount, "分区挂载", false, Action::Navigate(Page::Mount)),
+            (IconKind::Files, "安装刷机", false, Action::Navigate(Page::Install)),
+            (IconKind::Tools, "高级工具", false, Action::Navigate(Page::Tools)),
+            (IconKind::Camera, "截屏", false, Action::TakeScreenshot),
+            (IconKind::Reboot, "熄屏", false, Action::SleepScreen),
+            (IconKind::Settings, "设置", false, Action::Navigate(Page::Settings)),
+        ];
+
+        let cols = 4usize;
+        let pad_x = c.dp(20.0);
+        let cell_w = (w - pad_x * 2.0) / cols as f32;
+        let tile_y0 = c.dp(92.0);
+        let row_gap = c.dp(88.0);
+        let tile_r = c.dp(25.0);
+
+        for (idx, (icon, label, active, action)) in tiles.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let cx = pad_x + (col as f32 + 0.5) * cell_w;
+            let cy = tile_y0 + row as f32 * row_gap + tile_r;
+            let bg = if *active { pal.accent } else { pal.card_alt };
+            let fg = if *active { Color::WHITE } else { pal.text_primary };
+            c.fill_circle(cx, cy, tile_r, bg);
+            draw_icon(c, *icon, cx, cy, c.dp(21.0), fg);
+            c.draw_text_centered(label, cx, cy + tile_r + c.dp(8.0), c.dp(11.5), pal.text_secondary, false);
+            self.hitboxes.push(HitBox {
+                x: cx - tile_r - c.dp(6.0),
+                y: cy - tile_r - c.dp(4.0),
+                w: (tile_r + c.dp(6.0)) * 2.0,
+                h: tile_r * 2.0 + c.dp(26.0),
+                action: action.clone(),
+            });
+        }
+
+        // Live Hardware Telemetry Pill (Data / Slot / Battery / Temperature)
+        let tel_y = c.dp(278.0);
+        let tel_h = c.dp(60.0);
+        let pad = c.dp(18.0);
+        let cw = w - pad * 2.0;
+        c.fill_round_rect(pad, tel_y, cw, tel_h, c.dp(20.0), pal.card);
+
+        let dec_val = if info.data_decrypted { "已解密" } else { "已加密" };
+        let batt_val = format!("{}%", info.battery_pct);
+        let temp_val = format!("{:.1}°C", info.temp_celsius);
+        let stats = [
+            (dec_val, "数据"),
+            ("Non-A/B", "分区"),
+            (batt_val.as_str(), "电量"),
+            (temp_val.as_str(), "温度"),
+        ];
+        let seg_w = cw / 4.0;
+        for (i, (val, cap)) in stats.iter().enumerate() {
+            let sx = pad + (i as f32 + 0.5) * seg_w;
+            c.draw_text_centered(val, sx, tel_y + c.dp(12.0), c.dp(14.0), pal.text_primary, true);
+            c.draw_text_centered(cap, sx, tel_y + c.dp(34.0), c.dp(11.0), pal.text_secondary, false);
+        }
+
+        // Side-by-side One UI Pill Sliders: Brightness & Haptic Strength
+        let sl_y = c.dp(354.0);
+        let sl_h = c.dp(46.0);
+        let sl_gap = c.dp(12.0);
+        let sl_w = (cw - sl_gap) * 0.5;
+
+        // Brightness slider
+        let b_rect = SliderRect { x: pad, y: sl_y, w: sl_w, h: sl_h };
+        self.brightness_slider = Some(b_rect);
+        c.fill_round_rect(b_rect.x, b_rect.y, b_rect.w, b_rect.h, sl_h * 0.5, pal.card_alt);
+        let bf = (b_rect.w * (self.brightness_pct as f32 / 100.0)).max(sl_h);
+        c.fill_round_rect(b_rect.x, b_rect.y, bf, b_rect.h, sl_h * 0.5, pal.accent);
+        draw_icon(c, IconKind::Sun, b_rect.x + sl_h * 0.5, b_rect.y + sl_h * 0.5, c.dp(19.0), Color::WHITE);
         c.draw_text_right(
-            &batt_label,
-            w - c.dp(22.0),
-            c.dp(14.0),
-            c.dp(13.0),
-            pal.text_primary,
-            false,
+            &format!("{}%", self.brightness_pct),
+            b_rect.x + b_rect.w - c.dp(12.0),
+            b_rect.y + c.dp(15.0),
+            c.dp(12.0),
+            if self.brightness_pct > 72 { Color::WHITE } else { pal.text_primary },
+            true,
         );
+
+        // Haptic strength slider
+        let h_rect = SliderRect { x: pad + sl_w + sl_gap, y: sl_y, w: sl_w, h: sl_h };
+        self.haptic_slider = Some(h_rect);
+        c.fill_round_rect(h_rect.x, h_rect.y, h_rect.w, h_rect.h, sl_h * 0.5, pal.card_alt);
+        let hf = if self.haptic_pct == 0 {
+            sl_h
+        } else {
+            (h_rect.w * (self.haptic_pct as f32 / 100.0)).max(sl_h)
+        };
+        let h_col = if self.haptic_enabled && self.haptic_pct > 0 { pal.accent } else { pal.switch_off };
+        c.fill_round_rect(h_rect.x, h_rect.y, hf, h_rect.h, sl_h * 0.5, h_col);
+        draw_icon(c, IconKind::Vibrate, h_rect.x + sl_h * 0.5, h_rect.y + sl_h * 0.5, c.dp(19.0), Color::WHITE);
+        c.draw_text_right(
+            &format!("{}%", self.haptic_pct),
+            h_rect.x + h_rect.w - c.dp(12.0),
+            h_rect.y + c.dp(15.0),
+            c.dp(12.0),
+            if self.haptic_pct > 72 { Color::WHITE } else { pal.text_primary },
+            true,
+        );
+
+        // Bottom pill grab handle
+        let hw = c.dp(42.0);
+        c.fill_round_rect((w - hw) * 0.5, sheet_h - c.dp(16.0), hw, c.dp(4.5), c.dp(2.25), pal.text_muted);
     }
 
     /// Native One UI 9 Settings Home Screen:

@@ -15,6 +15,8 @@ pub enum IconKind {
     Settings,
     Sun,
     Moon,
+    Camera,
+    Vibrate,
     ChevronRight,
     Back,
     MeridianEmblem,
@@ -87,6 +89,19 @@ pub fn draw_icon(c: &mut Canvas, kind: IconKind, cx: f32, cy: f32, size: f32, co
         IconKind::Moon => {
             draw_arc(c, cx, cy, s * 0.52, 0.6, 5.1, sw * 1.15, color);
             draw_arc(c, cx + s * 0.22, cy - s * 0.12, s * 0.38, 1.4, 4.4, sw * 0.95, color);
+        }
+        IconKind::Camera => {
+            c.stroke_round_rect(cx - s * 0.62, cy - s * 0.38, s * 1.24, s * 0.84, s * 0.18, sw, color);
+            c.stroke_line(cx - s * 0.24, cy - s * 0.54, cx + s * 0.24, cy - s * 0.54, sw, color);
+            draw_arc(c, cx, cy + s * 0.04, s * 0.22, 0.0, std::f32::consts::TAU, sw * 0.9, color);
+        }
+        IconKind::Vibrate => {
+            // Sound/haptic vertical bars
+            c.stroke_line(cx, cy - s * 0.56, cx, cy + s * 0.56, sw * 1.1, color);
+            c.stroke_line(cx - s * 0.36, cy - s * 0.30, cx - s * 0.36, cy + s * 0.30, sw * 1.1, color);
+            c.stroke_line(cx + s * 0.36, cy - s * 0.30, cx + s * 0.36, cy + s * 0.30, sw * 1.1, color);
+            c.stroke_line(cx - s * 0.68, cy - s * 0.12, cx - s * 0.68, cy + s * 0.12, sw, color);
+            c.stroke_line(cx + s * 0.68, cy - s * 0.12, cx + s * 0.68, cy + s * 0.12, sw, color);
         }
         IconKind::ChevronRight => {
             c.stroke_line(cx - s * 0.20, cy - s * 0.38, cx + s * 0.22, cy, sw, color);

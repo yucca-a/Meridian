@@ -25,6 +25,7 @@ pub struct DeviceInfo {
     pub storage_total_gb: f32,
     pub battery_pct: u8,
     pub charging: bool,
+    pub temp_celsius: f32,
     pub slot_info: String,
     pub data_decrypted: bool,
 }
@@ -45,6 +46,7 @@ impl Default for DeviceInfo {
             storage_total_gb: 256.0,
             battery_pct: 86,
             charging: true,
+            temp_celsius: 33.6,
             slot_info: "Dynamic · Non-A/B".into(),
             data_decrypted: true,
         }
@@ -99,6 +101,14 @@ impl NoonAdvice {
         (advice, clock)
     }
 
+    pub fn date_zh_with_tz(tz_hours: i32) -> String {
+        use chrono::Datelike;
+        let offset = FixedOffset::east_opt(tz_hours * 3600)
+            .unwrap_or_else(|| FixedOffset::east_opt(8 * 3600).unwrap());
+        let now = Utc::now().with_timezone(&offset);
+        format!("{}年{}月{}日", now.year(), now.month(), now.day())
+    }
+
     pub fn now() -> (Self, String) {
         Self::now_with_tz(8)
     }
@@ -120,6 +130,8 @@ pub trait PlatformBackend {
     fn flash_package(&mut self, path: &Path) -> anyhow::Result<Vec<String>>;
     fn wipe_target(&mut self, target: &str) -> anyhow::Result<String>;
     fn reboot(&mut self, target: RebootTarget) -> anyhow::Result<String>;
+    fn set_brightness(&mut self, _pct: u8) {}
+    fn vibrate(&mut self, _strength_pct: u8, _duration_ms: u16) {}
 }
 
 /// Desktop / unit-test mock backend simulating Galaxy S23 Ultra (dm3q).
