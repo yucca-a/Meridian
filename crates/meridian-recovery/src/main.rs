@@ -900,13 +900,30 @@ fn configure_cpu_power_management() {
         let _ = std::fs::write(boot_done, "1");
     }
     // If Samsung sec_battery is stuck in VOTER_USB_100MA (unconfigured 100mA USB cap in Recovery),
-    // notify USB configured state via usb_conf_test=1 (safe 500mA standard USB High-Speed limit).
+    // notify USB configured state via usb_conf_test:
+    //   0=UNCONFIGURED(100mA), 1=SUSPENDED(0mA), 2=HIGH_SPEED(500mA), 3=SUPER_SPEED(900mA).
     let voter_path = Path::new("/sys/class/power_supply/battery/voter_status");
     let usb_conf = Path::new("/sys/class/power_supply/battery/usb_conf_test");
     if usb_conf.exists() {
         let voters = std::fs::read_to_string(voter_path).unwrap_or_default();
-        if voters.contains("VOTER_USB_100MA") && std::fs::write(usb_conf, "1").is_ok() {
-            log_line("triggered Samsung usb_conf_test=1 to lift VOTER_USB_100MA (100mA cap)");
+        if voters.contains("VOTER_USB_100MA") {
+            let is_ss = std::fs::read_dir("/sys/class/udc")
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    std::fs::read_to_string(e.path().join("current_speed"))
+                        .map(|s| s.contains("super-speed"))
+                        .unwrap_or(false)
+                });
+            let mode = if is_ss { "3" } else { "2" };
+            if std::fs::write(usb_conf, mode).is_ok() {
+                log_line(&format!(
+                    "triggered Samsung usb_conf_test={mode} ({}) to lift VOTER_USB_100MA",
+                    if is_ss { "SuperSpeed 900mA" } else { "HighSpeed 500mA" }
+                ));
+            }
         }
     }
 
