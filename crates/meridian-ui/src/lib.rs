@@ -95,6 +95,7 @@ pub struct App {
     pub edge_back_side: i8, // -1 left, 1 right, 0 none
     pub edge_back_y: f32,
     pub edge_back_progress: f32,
+    pub edge_back_engaged: bool,
     pub edge_back_ticked: bool,
     pub edge_back_retracting: bool,
     pub term_input: String,
@@ -136,6 +137,7 @@ impl Default for App {
             edge_back_side: 0,
             edge_back_y: 0.0,
             edge_back_progress: 0.0,
+            edge_back_engaged: false,
             edge_back_ticked: false,
             edge_back_retracting: false,
             term_input: String::new(),
@@ -163,6 +165,7 @@ impl App {
     pub fn on_tap(&mut self, x: f32, y: f32, backend: &mut dyn PlatformBackend) -> bool {
         self.edge_back_side = 0;
         self.edge_back_progress = 0.0;
+        self.edge_back_engaged = false;
         self.edge_back_ticked = false;
         self.edge_back_retracting = false;
         self.qp_dragging = false;
@@ -482,10 +485,16 @@ impl App {
                 self.edge_back_y = y.clamp(dp * 100.0, self.last_screen_h - dp * 100.0);
                 self.edge_back_progress = prog;
                 self.edge_back_retracting = false;
+                if prog >= 0.14 && !self.edge_back_engaged {
+                    self.edge_back_engaged = true;
+                    if self.haptic_enabled {
+                        backend.vibrate(self.haptic_pct.min(28).max(16), 8);
+                    }
+                }
                 if prog >= 0.72 && !self.edge_back_ticked {
                     self.edge_back_ticked = true;
                     if self.haptic_enabled {
-                        backend.vibrate(self.haptic_pct.min(55), 14);
+                        backend.vibrate(self.haptic_pct.min(52).max(24), 14);
                     }
                 } else if prog < 0.55 {
                     self.edge_back_ticked = false;
@@ -534,6 +543,7 @@ impl App {
         }
         if self.edge_back_side != 0 {
             let triggered = self.edge_back_progress >= 0.72;
+            self.edge_back_engaged = false;
             self.edge_back_ticked = false;
             if triggered && self.page != Page::Home {
                 self.edge_back_side = 0;
@@ -685,14 +695,14 @@ impl App {
             c.fill_round_rect((w - pw) * 0.5, h - c.dp(12.0), pw, ph, ph * 0.5, pal.text_muted);
         }
 
-        // Layer 4: Native One UI 9 / Android Bezier Jelly-Tab Edge-Back indicator
+        // Layer 4: Subtle One UI 9 / Android Bezier Jelly-Tab Edge-Back indicator
         if self.edge_back_side != 0 && self.edge_back_progress > 0.02 {
             let w = c.pixmap.width() as f32;
             let p = self.edge_back_progress.clamp(0.0, 1.0);
-            // Smooth rubber-band ease-out protrusion (0..38dp)
+            // Compact, refined rubber-band protrusion (0..24dp)
             let rubber = 1.0 - (1.0 - p).powi(2);
-            let depth = c.dp(38.0 * rubber);
-            let half_h = c.dp(66.0 + 10.0 * rubber);
+            let depth = c.dp(24.0 * rubber);
+            let half_h = c.dp(52.0 + 8.0 * rubber);
             let cy = self.edge_back_y;
             let is_left = self.edge_back_side < 0;
             let edge_x = if is_left { 0.0 } else { w };
@@ -721,22 +731,22 @@ impl App {
                 pb.finish()
             };
 
-            // Subtle soft shadow halo behind the jelly tab
-            if let Some(sh_path) = build_wave(depth + c.dp(2.5), half_h + c.dp(3.0)) {
+            // Whisper-soft outer shadow
+            if let Some(sh_path) = build_wave(depth + c.dp(1.8), half_h + c.dp(2.0)) {
                 let mut sh_paint = Paint::default();
-                sh_paint.set_color(Color::from_rgba8(0, 0, 0, (48.0 * rubber) as u8));
+                sh_paint.set_color(Color::from_rgba8(0, 0, 0, (28.0 * rubber) as u8));
                 sh_paint.anti_alias = true;
                 c.pixmap.fill_path(&sh_path, &sh_paint, FillRule::Winding, Transform::identity(), None);
             }
 
-            // Main frosted glass / One UI Accent Blue jelly tab
+            // Soft muted frosted pill; gently tints to soft One UI Blue when past trigger
             let ready = p >= 0.72;
             let tab_bg = if ready {
-                pal.accent
+                Color::from_rgba8(56, 122, 255, 192)
             } else if pal.is_dark {
-                Color::from_rgba8(242, 242, 248, (226.0 * rubber.max(0.35)) as u8)
+                Color::from_rgba8(232, 232, 240, (172.0 * rubber.max(0.3)) as u8)
             } else {
-                Color::from_rgba8(30, 30, 36, (214.0 * rubber.max(0.35)) as u8)
+                Color::from_rgba8(38, 38, 46, (164.0 * rubber.max(0.3)) as u8)
             };
             if let Some(tab_path) = build_wave(depth, half_h) {
                 let mut paint = Paint::default();
@@ -746,8 +756,8 @@ impl App {
             }
 
             // Crisp centered Back chevron (<) scaling smoothly with pull progress
-            if depth > c.dp(10.0) {
-                let icon_alpha = ((p - 0.15) / 0.45).clamp(0.0, 1.0);
+            if depth > c.dp(8.0) {
+                let icon_alpha = ((p - 0.14) / 0.45).clamp(0.0, 1.0);
                 let fg_base = if ready {
                     Color::WHITE
                 } else if pal.is_dark {
@@ -762,10 +772,9 @@ impl App {
                     icon_alpha,
                 )
                 .unwrap_or(fg_base);
-                let icx = edge_x + dir * (depth * 0.48);
-                let arm = c.dp(4.8 + 2.2 * rubber);
-                let stroke = c.dp(2.2);
-                // Always point '<' (universally Back) with subtle inward lean
+                let icx = edge_x + dir * (depth * 0.46);
+                let arm = c.dp(4.0 + 1.6 * rubber);
+                let stroke = c.dp(1.9);
                 c.stroke_line(icx + arm * 0.55, cy - arm, icx - arm * 0.55, cy, stroke, fg);
                 c.stroke_line(icx - arm * 0.55, cy, icx + arm * 0.55, cy + arm, stroke, fg);
             }
@@ -1288,8 +1297,8 @@ impl App {
         if collapse > 0.65 {
             c.fill_round_rect(0.0, header_h - 1.0, w, 1.0, 0.0, pal.divider);
         }
-        let title_size = c.dp(32.0 - 11.0 * collapse);
-        let title_y = c.dp(68.0 - 21.0 * collapse);
+        let title_size = c.dp(34.0 - 12.0 * collapse);
+        let title_y = c.dp(66.0 - 19.0 * collapse);
         let hero_title = if self.skin == SkinStyle::OneUi {
             "Meridian"
         } else {
@@ -1457,7 +1466,7 @@ impl App {
         let ver_h = c.dp(64.0);
         c.fill_round_rect(pad, y, cw, ver_h, r, pal.card);
         c.draw_text("Meridian Recovery", pad + c.dp(18.0), y + c.dp(13.0), c.dp(15.0), pal.text_primary, false);
-        c.draw_text("v0.5.2 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
+        c.draw_text("v0.5.3 · AGPL-3.0 · Rust Native", pad + c.dp(18.0), y + c.dp(36.0), c.dp(12.0), pal.text_secondary, false);
         self.hitboxes.push(HitBox {
             x: pad,
             y,

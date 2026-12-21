@@ -120,6 +120,26 @@ fn marketing_name_for(codename: &str, model: &str) -> String {
     }
 }
 
+fn physical_storage_tier_gb() -> Option<f32> {
+    for blk in ["/sys/block/sda/size", "/sys/block/mmcblk0/size"] {
+        if let Ok(s) = std::fs::read_to_string(blk) {
+            if let Ok(sectors) = s.trim().parse::<u64>() {
+                let raw_gb = (sectors as f64 * 512.0) / 1_000_000_000.0;
+                if raw_gb > 16.0 {
+                    // Snap to standard UFS/eMMC marketing tiers (matching Samsung Device Care)
+                    for tier in [32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0] {
+                        if raw_gb <= tier * 1.05 {
+                            return Some(tier as f32);
+                        }
+                    }
+                    return Some(raw_gb.round() as f32);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn statvfs_gb(path: &str) -> (f32, f32) {
     let Ok(cpath) = CString::new(path) else {
         return (0.0, 0.0);
@@ -129,9 +149,12 @@ fn statvfs_gb(path: &str) -> (f32, f32) {
         return (0.0, 0.0);
     }
     let frsize = st.f_frsize as f64;
-    let total = (st.f_blocks as f64 * frsize) / 1_073_741_824.0;
-    let free = (st.f_bavail as f64 * frsize) / 1_073_741_824.0;
-    ((total - free).max(0.0) as f32, total as f32)
+    // Match Samsung Settings / Android StorageManager decimal GB (10^9) + physical flash tier
+    let free_gb = (st.f_bavail as f64 * frsize) / 1_000_000_000.0;
+    let total_gb = physical_storage_tier_gb()
+        .map(|t| t as f64)
+        .unwrap_or_else(|| (st.f_blocks as f64 * frsize) / 1_000_000_000.0);
+    ((total_gb - free_gb).max(0.0) as f32, total_gb as f32)
 }
 
 struct AndroidBackend {
@@ -623,7 +646,7 @@ fn auto_mount_data() {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.5.2 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.5.3 starting (AGPL-3.0)");
     configure_cpu_power_management();
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
