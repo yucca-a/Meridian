@@ -70,12 +70,17 @@ jobs:
           file target/aarch64-unknown-linux-musl/release/meridian-recovery
 
       - name: Fetch magiskboot
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import json, urllib.request, zipfile, pathlib
+          import json, os, urllib.request, zipfile, pathlib
+          headers = {"User-Agent": "Meridian-CI"}
+          if os.environ.get("GH_TOKEN"):
+              headers["Authorization"] = f"Bearer {os.environ['GH_TOKEN']}"
           req = urllib.request.Request(
               "https://api.github.com/repos/topjohnwu/Magisk/releases/latest",
-              headers={"User-Agent": "Meridian-CI"},
+              headers=headers,
           )
           rel = json.loads(urllib.request.urlopen(req).read())
           apk_url = next(a["browser_download_url"] for a in rel["assets"] if a["name"].endswith(".apk"))
