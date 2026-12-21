@@ -7,6 +7,7 @@ use input::{HardwareKey, InputAction, TouchInput};
 use meridian_core::{DeviceInfo, FileEntry, PartitionEntry, PlatformBackend, RebootTarget};
 use meridian_ui::canvas::FontPack;
 use meridian_ui::{App, Page};
+use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
@@ -44,6 +45,90 @@ fn clear_bcb_misc() {
     log_line("warn: could not clear /misc BCB");
 }
 
+/// Sync Linux CLOCK_REALTIME from Qualcomm PMIC RTC + persist/data `ats_2` millisecond offset.
+fn sync_qualcomm_rtc_clock() {
+    let rtc_secs: u64 = match std::fs::read_to_string("/sys/class/rtc/rtc0/since_epoch")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        Some(v) => v,
+        None => return,
+    };
+
+    let read_ats2 = |p: &str| -> Option<u64> {
+        let b = std::fs::read(p).ok()?;
+        if b.len() >= 8 {
+            Some(u64::from_le_bytes(b[..8].try_into().ok()?))
+        } else {
+            None
+        }
+    };
+
+    let mut ats2_ms = read_ats2("/mnt/vendor/persist/time/ats_2")
+        .or_else(|| read_ats2("/persist/time/ats_2"))
+        .or_else(|| read_ats2("/data/vendor/time/ats_2"));
+
+    // If persist isn't mounted yet, temporarily mount /dev/block/by-name/persist read-only
+    if ats2_ms.is_none() {
+        let mp = "/tmp/meridian_persist";
+        let _ = std::fs::create_dir_all(mp);
+        let mounted = Command::new("mount")
+            .args(["-t", "ext4", "-o", "ro", "/dev/block/by-name/persist", mp])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if mounted {
+            ats2_ms = read_ats2("/tmp/meridian_persist/time/ats_2");
+            let _ = Command::new("umount").arg(mp).status();
+        }
+    }
+
+    if let Some(ms) = ats2_ms {
+        let real_secs = rtc_secs.saturating_add(ms / 1000);
+        if real_secs > 1_700_000_000 {
+            let ts = libc::timespec {
+                tv_sec: real_secs as libc::time_t,
+                tv_nsec: ((ms % 1000) * 1_000_000) as libc::c_long,
+            };
+            unsafe {
+                if libc::clock_settime(libc::CLOCK_REALTIME, &ts) == 0 {
+                    log_line(&format!("RTC synced via ats_2: unix={real_secs}"));
+                }
+            }
+        }
+    }
+}
+
+fn marketing_name_for(codename: &str, model: &str) -> String {
+    match codename {
+        "dm3q" => "Galaxy S23 Ultra".into(),
+        "dm2q" => "Galaxy S23+".into(),
+        "dm1q" => "Galaxy S23".into(),
+        "e3q" => "Galaxy S24 Ultra".into(),
+        "e2q" => "Galaxy S24+".into(),
+        "e1q" => "Galaxy S24".into(),
+        "pa3q" => "Galaxy S25 Ultra".into(),
+        "pa2q" => "Galaxy S25+".into(),
+        "pa1q" => "Galaxy S25".into(),
+        "q6q" => "Galaxy Z Fold6".into(),
+        _ => if model.is_empty() { "Galaxy Device".into() } else { model.into() },
+    }
+}
+
+fn statvfs_gb(path: &str) -> (f32, f32) {
+    let Ok(cpath) = CString::new(path) else {
+        return (0.0, 0.0);
+    };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } != 0 || st.f_blocks == 0 {
+        return (0.0, 0.0);
+    }
+    let frsize = st.f_frsize as f64;
+    let total = (st.f_blocks as f64 * frsize) / 1_073_741_824.0;
+    let free = (st.f_bavail as f64 * frsize) / 1_073_741_824.0;
+    ((total - free).max(0.0) as f32, total as f32)
+}
+
 struct AndroidBackend;
 
 impl PlatformBackend for AndroidBackend {
@@ -72,6 +157,35 @@ impl PlatformBackend for AndroidBackend {
                 c
             }
         };
+        let board = getprop("ro.board.platform");
+        let soc_name = match board.as_str() {
+            "kalama" => "Snapdragon 8 Gen 2 (kalama)".into(),
+            "pineapple" => "Snapdragon 8 Gen 3 (pineapple)".into(),
+            "sun" => "Snapdragon 8 Elite (sun)".into(),
+            "" => "Qualcomm Snapdragon".into(),
+            other => other.into(),
+        };
+        let kernel_version = std::fs::read_to_string("/proc/version")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(2).map(|v| v.to_string()))
+            .unwrap_or_else(|| "Linux Kernel".into());
+        let selinux_mode = match std::fs::read_to_string("/sys/fs/selinux/enforce")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .as_deref()
+        {
+            Some("1") => "Enforcing".into(),
+            Some("0") => "Permissive".into(),
+            _ => "Permissive".into(),
+        };
+        let avb_state = getprop("ro.boot.vbmeta.device_state");
+        let avb_status = if avb_state.eq_ignore_ascii_case("unlocked") {
+            "Unlocked (已解锁)".into()
+        } else if avb_state.is_empty() {
+            "Disabled / Custom".into()
+        } else {
+            avb_state
+        };
         let batt = std::fs::read_to_string("/sys/class/power_supply/battery/capacity")
             .ok()
             .and_then(|s| s.trim().parse::<u8>().ok())
@@ -79,13 +193,26 @@ impl PlatformBackend for AndroidBackend {
         let charging = std::fs::read_to_string("/sys/class/power_supply/battery/status")
             .map(|s| s.trim().eq_ignore_ascii_case("Charging"))
             .unwrap_or(false);
+        let (used_gb, total_gb) = statvfs_gb("/data");
+        let codename_clean = if codename.is_empty() { "dm3q".into() } else { codename };
+        let model_clean = if model.is_empty() { "SM-S9180".into() } else { model };
+        let marketing_name = marketing_name_for(&codename_clean, &model_clean);
+
         DeviceInfo {
-            codename: if codename.is_empty() { "dm3q".into() } else { codename },
-            model: if model.is_empty() { "Galaxy".into() } else { model },
-            os_name: "YuccaOS · One UI 9".into(),
+            marketing_name,
+            codename: codename_clean,
+            model: model_clean,
+            os_name: "YuccaOS · One UI 9.0".into(),
+            android_version: "Android 17".into(),
+            soc_name,
+            kernel_version,
+            selinux_mode,
+            avb_status,
+            storage_used_gb: used_gb,
+            storage_total_gb: total_gb,
             battery_pct: batt,
             charging,
-            slot_info: "Meridian Native".into(),
+            slot_info: "Dynamic · Non-A/B".into(),
             data_decrypted: Path::new("/data/media/0").is_dir(),
         }
     }
@@ -106,7 +233,14 @@ impl PlatformBackend for AndroidBackend {
                 mount_point: "/cache".into(),
                 fs_type: "ext4".into(),
                 mounted: is_mounted("/cache"),
-                size_label: "缓存".into(),
+                size_label: "缓存分区".into(),
+            },
+            PartitionEntry {
+                name: "Persist".into(),
+                mount_point: "/mnt/vendor/persist".into(),
+                fs_type: "ext4".into(),
+                mounted: is_mounted("/mnt/vendor/persist"),
+                size_label: "校准与时钟".into(),
             },
             PartitionEntry {
                 name: "USB-OTG".into(),
@@ -121,12 +255,34 @@ impl PlatformBackend for AndroidBackend {
     fn toggle_mount(&mut self, mount_point: &str) -> Result<bool> {
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
         let currently = mounts.lines().any(|l| l.split_whitespace().nth(1) == Some(mount_point));
-        let cmd = if currently { "umount" } else { "mount" };
-        let status = Command::new(cmd).arg(mount_point).status()?;
-        if !status.success() {
-            anyhow::bail!("{cmd} {mount_point} exited with {status}");
+        if currently {
+            let st = Command::new("umount").arg(mount_point).status()?;
+            if !st.success() {
+                anyhow::bail!("umount {mount_point} 失败 ({st})");
+            }
+            return Ok(false);
         }
-        Ok(!currently)
+
+        let _ = std::fs::create_dir_all(mount_point);
+        // Direct block-device mapping for Samsung recovery when /etc/fstab lacks entries
+        let direct: Option<(&str, &str)> = match mount_point {
+            "/data" => Some(("f2fs", "/dev/block/by-name/userdata")),
+            "/cache" => Some(("ext4", "/dev/block/by-name/cache")),
+            "/mnt/vendor/persist" => Some(("ext4", "/dev/block/by-name/persist")),
+            _ => None,
+        };
+        if let Some((fs, dev)) = direct {
+            if let Ok(st) = Command::new("mount").args(["-t", fs, dev, mount_point]).status() {
+                if st.success() {
+                    return Ok(true);
+                }
+            }
+        }
+        let status = Command::new("mount").arg(mount_point).status()?;
+        if !status.success() {
+            anyhow::bail!("mount {mount_point} 失败 ({status})");
+        }
+        Ok(true)
     }
 
     fn list_dir(&self, dir: &Path) -> Result<Vec<FileEntry>> {
@@ -148,7 +304,7 @@ impl PlatformBackend for AndroidBackend {
     fn flash_package(&mut self, path: &Path) -> Result<Vec<String>> {
         Ok(vec![
             format!("[Meridian] 准备刷入 {}", path.display()),
-            "[Meridian] Phase 3 将接入完整 ZIP/IMG 刷机引擎".into(),
+            "[Meridian] 3.3 阶段将接入完整 ZIP/IMG 刷机引擎".into(),
         ])
     }
 
@@ -186,11 +342,13 @@ impl PlatformBackend for AndroidBackend {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.3.1 starting (AGPL-3.0)");
     clear_bcb_misc();
+    sync_qualcomm_rtc_clock();
+
     let mut display = Display::open()?;
     log_line(&format!(
-        "display opened: backend={} {}x{}",
+        "display opened: mode={} {}x{}",
         display.backend_name(),
         display.width(),
         display.height()
@@ -203,8 +361,9 @@ fn run() -> Result<()> {
     let mut input = TouchInput::open_all(display.width(), display.height());
     log_line(&format!("input devices: {}", input.summary()));
 
-    let mut pixmap = Pixmap::new(display.width(), display.height())
-        .ok_or_else(|| anyhow::anyhow!("Invalid display size {}x{}", display.width(), display.height()))?;
+    let mut pixmap = Pixmap::new(display.width(), display.height()).ok_or_else(|| {
+        anyhow::anyhow!("Invalid display size {}x{}", display.width(), display.height())
+    })?;
 
     let mut app = App {
         page: Page::Splash,
@@ -214,9 +373,10 @@ fn run() -> Result<()> {
     display.present(&pixmap);
 
     let splash_start = Instant::now();
+    let mut logged_flip = false;
     loop {
         let mut dirty = false;
-        if app.page == Page::Splash && splash_start.elapsed() >= Duration::from_millis(1500) {
+        if app.page == Page::Splash && splash_start.elapsed() >= Duration::from_millis(1200) {
             app.page = Page::Home;
             dirty = true;
         }
@@ -255,8 +415,11 @@ fn run() -> Result<()> {
         if dirty {
             app.render(&mut pixmap, &fonts, &backend);
             display.present(&pixmap);
+            if !logged_flip {
+                logged_flip = true;
+                log_line(&format!("active flip path: {}", display.backend_name()));
+            }
         }
-        // Remote screenshot trigger via ADB: `adb shell touch /tmp/meridian_shot`
         if Path::new("/tmp/meridian_shot").exists() {
             let _ = std::fs::remove_file("/tmp/meridian_shot");
             if let Err(e) = pixmap.save_png("/tmp/meridian_screen.png") {
@@ -272,7 +435,6 @@ fn run() -> Result<()> {
 fn main() {
     if let Err(e) = run() {
         log_line(&format!("FATAL: {e:#}"));
-        // Keep recovery process alive so ADB remains accessible for diagnostics
         loop {
             std::thread::sleep(Duration::from_secs(60));
         }

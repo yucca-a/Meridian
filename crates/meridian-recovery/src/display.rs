@@ -1,4 +1,4 @@
-//! Clean-room Linux DRM/KMS dumb-buffer + fbdev fallback display backend for Meridian.
+//! Clean-room Linux DRM/KMS Atomic + PageFlip + fbdev fallback display backend for Meridian.
 //! Uses Linux kernel UAPI ioctls directly so the recovery binary stays 100% static (musl)
 //! with zero external C library dependencies.
 
@@ -13,6 +13,7 @@ use tiny_skia::Pixmap;
 // Linux DRM/KMS UAPI structs & ioctl constants (verified on x86_64 & aarch64)
 // ---------------------------------------------------------------------------
 
+const DRM_IOCTL_SET_CLIENT_CAP: libc::c_ulong = 0x4010640d;
 const DRM_IOCTL_SET_MASTER: libc::c_ulong = 0x641e;
 const DRM_IOCTL_DROP_MASTER: libc::c_ulong = 0x641f;
 const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = 0xc04064a0;
@@ -20,15 +21,25 @@ const DRM_IOCTL_MODE_GETCRTC: libc::c_ulong = 0xc06864a1;
 const DRM_IOCTL_MODE_SETCRTC: libc::c_ulong = 0xc06864a2;
 const DRM_IOCTL_MODE_GETENCODER: libc::c_ulong = 0xc01464a6;
 const DRM_IOCTL_MODE_GETCONNECTOR: libc::c_ulong = 0xc05064a7;
+const DRM_IOCTL_MODE_GETPROPERTY: libc::c_ulong = 0xc04064aa;
 const DRM_IOCTL_MODE_ADDFB: libc::c_ulong = 0xc01c64ae;
 const DRM_IOCTL_MODE_RMFB: libc::c_ulong = 0xc00464af;
 const DRM_IOCTL_MODE_PAGE_FLIP: libc::c_ulong = 0xc01864b0;
 const DRM_IOCTL_MODE_DIRTYFB: libc::c_ulong = 0xc01864b1;
-const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x1;
 const DRM_IOCTL_MODE_CREATE_DUMB: libc::c_ulong = 0xc02064b2;
 const DRM_IOCTL_MODE_MAP_DUMB: libc::c_ulong = 0xc01064b3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: libc::c_ulong = 0xc00464b4;
+const DRM_IOCTL_MODE_GETPLANERESOURCES: libc::c_ulong = 0xc01064b5;
+const DRM_IOCTL_MODE_GETPLANE: libc::c_ulong = 0xc02064b6;
 const DRM_IOCTL_MODE_ADDFB2: libc::c_ulong = 0xc06864b8;
+const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: libc::c_ulong = 0xc02064b9;
+const DRM_IOCTL_MODE_ATOMIC: libc::c_ulong = 0xc03864bc;
+
+const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+const DRM_MODE_OBJECT_PLANE: u32 = 0xeeeeeeee;
+const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
+const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x1;
 
 const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_MODE_CONNECTOR_DSI: u32 = 16;
@@ -37,6 +48,13 @@ const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 /// FourCC 'XR24' (DRM_FORMAT_XRGB8888: B, G, R, X in little-endian memory).
 const DRM_FORMAT_XRGB8888: u32 =
     (b'X' as u32) | ((b'R' as u32) << 8) | ((b'2' as u32) << 16) | ((b'4' as u32) << 24);
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DrmSetClientCap {
+    capability: u64,
+    value: u64,
+}
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -214,6 +232,76 @@ struct DrmModeCrtcPageFlip {
     user_data: u64,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DrmModeGetPlaneRes {
+    plane_id_ptr: u64,
+    count_planes: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DrmModeGetPlane {
+    plane_id: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    possible_crtcs: u32,
+    gamma_size: u32,
+    count_format_types: u32,
+    format_type_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DrmModeObjGetProperties {
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_props: u32,
+    obj_id: u32,
+    obj_type: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModeGetProperty {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; 32],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+impl Default for DrmModeGetProperty {
+    fn default() -> Self {
+        Self {
+            values_ptr: 0,
+            enum_blob_ptr: 0,
+            prop_id: 0,
+            flags: 0,
+            name: [0; 32],
+            count_values: 0,
+            count_enum_blobs: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DrmModeAtomic {
+    flags: u32,
+    count_objs: u32,
+    objs_ptr: u64,
+    count_props_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    reserved: u64,
+    user_data: u64,
+}
+
 struct DumbBuffer {
     handle: u32,
     fb_id: u32,
@@ -226,6 +314,8 @@ pub struct DrmDisplay {
     file: File,
     connector_id: u32,
     crtc_id: u32,
+    primary_plane_id: u32,
+    plane_fb_id_prop: u32,
     mode: DrmModeModeInfo,
     bufs: [DumbBuffer; 2],
     back: usize,
@@ -233,6 +323,7 @@ pub struct DrmDisplay {
     row_buf: Vec<u32>,
     pub width: u32,
     pub height: u32,
+    pub last_flip_mode: &'static str,
 }
 
 impl DrmDisplay {
@@ -258,6 +349,16 @@ impl DrmDisplay {
         let fd = file.as_raw_fd();
         unsafe {
             let _ = libc::ioctl(fd, DRM_IOCTL_SET_MASTER as _);
+            let mut cap_planes = DrmSetClientCap {
+                capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+                value: 1,
+            };
+            let _ = libc::ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP as _, &mut cap_planes);
+            let mut cap_atomic = DrmSetClientCap {
+                capability: DRM_CLIENT_CAP_ATOMIC,
+                value: 1,
+            };
+            let _ = libc::ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP as _, &mut cap_atomic);
         }
 
         // 1. Enumerate DRM resources
@@ -333,7 +434,7 @@ impl DrmDisplay {
         let (connector_id, encoder_id, mode, conn_encs, _) =
             chosen.ok_or_else(|| anyhow::anyhow!("No connected DRM display connector found"))?;
 
-        // 3. Resolve CRTC
+        // 3. Resolve CRTC + CRTC index
         let mut crtc_id = 0u32;
         if encoder_id != 0 {
             let mut enc = DrmModeGetEncoder {
@@ -365,8 +466,8 @@ impl DrmDisplay {
         if crtc_id == 0 {
             crtc_id = crtcs[0];
         }
+        let crtc_index = crtcs.iter().position(|&c| c == crtc_id).unwrap_or(0);
 
-        // Touch GETCRTC once to wake/inspect current state (best-effort)
         let mut cur_crtc = DrmModeCrtc {
             crtc_id,
             ..Default::default()
@@ -375,13 +476,16 @@ impl DrmDisplay {
             let _ = libc::ioctl(fd, DRM_IOCTL_MODE_GETCRTC as _, &mut cur_crtc);
         }
 
+        // 4. Find Primary Plane + FB_ID property for tear-free Atomic KMS commits
+        let (primary_plane_id, plane_fb_id_prop) = Self::find_primary_plane(fd, crtc_index);
+
         let width = mode.hdisplay as u32;
         let height = mode.vdisplay as u32;
         if width == 0 || height == 0 {
             bail!("Invalid DRM mode geometry {}x{}", width, height);
         }
 
-        // 4. Allocate double-buffered dumb buffers
+        // 5. Allocate double-buffered dumb buffers
         let buf0 = Self::create_dumb_buffer(fd, width, height)?;
         let buf1 = Self::create_dumb_buffer(fd, width, height)?;
 
@@ -389,6 +493,8 @@ impl DrmDisplay {
             file,
             connector_id,
             crtc_id,
+            primary_plane_id,
+            plane_fb_id_prop,
             mode,
             bufs: [buf0, buf1],
             back: 0,
@@ -396,7 +502,80 @@ impl DrmDisplay {
             row_buf: vec![0u32; width as usize],
             width,
             height,
+            last_flip_mode: if primary_plane_id != 0 && plane_fb_id_prop != 0 {
+                "atomic-ready"
+            } else {
+                "legacy"
+            },
         })
+    }
+
+    fn find_primary_plane(fd: i32, crtc_index: usize) -> (u32, u32) {
+        let mut pres = DrmModeGetPlaneRes::default();
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES as _, &mut pres) } < 0
+            || pres.count_planes == 0
+        {
+            return (0, 0);
+        }
+        let mut planes = vec![0u32; pres.count_planes as usize];
+        pres.plane_id_ptr = planes.as_mut_ptr() as u64;
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES as _, &mut pres) } < 0 {
+            return (0, 0);
+        }
+
+        let crtc_mask = 1u32 << (crtc_index as u32);
+        for &pid in &planes {
+            let mut pl = DrmModeGetPlane {
+                plane_id: pid,
+                ..Default::default()
+            };
+            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPLANE as _, &mut pl) } < 0 {
+                continue;
+            }
+            if (pl.possible_crtcs & crtc_mask) == 0 {
+                continue;
+            }
+            // Inspect plane properties for `type == PRIMARY` and `FB_ID`
+            let mut obj = DrmModeObjGetProperties {
+                obj_id: pid,
+                obj_type: DRM_MODE_OBJECT_PLANE,
+                ..Default::default()
+            };
+            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES as _, &mut obj) } < 0
+                || obj.count_props == 0
+            {
+                continue;
+            }
+            let mut prop_ids = vec![0u32; obj.count_props as usize];
+            let mut prop_vals = vec![0u64; obj.count_props as usize];
+            obj.props_ptr = prop_ids.as_mut_ptr() as u64;
+            obj.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
+            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES as _, &mut obj) } < 0 {
+                continue;
+            }
+
+            let mut is_primary = false;
+            let mut fb_prop_id = 0u32;
+            for (&prop_id, &val) in prop_ids.iter().zip(prop_vals.iter()) {
+                let mut gp = DrmModeGetProperty {
+                    prop_id,
+                    ..Default::default()
+                };
+                if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY as _, &mut gp) } == 0 {
+                    let end = gp.name.iter().position(|&b| b == 0).unwrap_or(gp.name.len());
+                    let name = std::str::from_utf8(&gp.name[..end]).unwrap_or("");
+                    if name == "type" && val == DRM_PLANE_TYPE_PRIMARY {
+                        is_primary = true;
+                    } else if name == "FB_ID" {
+                        fb_prop_id = prop_id;
+                    }
+                }
+            }
+            if is_primary && fb_prop_id != 0 {
+                return (pid, fb_prop_id);
+            }
+        }
+        (0, 0)
     }
 
     fn create_dumb_buffer(fd: i32, width: u32, height: u32) -> Result<DumbBuffer> {
@@ -410,7 +589,6 @@ impl DrmDisplay {
             bail!("DRM_IOCTL_MODE_CREATE_DUMB failed");
         }
 
-        // Prefer ADDFB2 (XRGB8888), fall back to legacy ADDFB
         let mut fb2 = DrmModeFbCmd2 {
             width,
             height,
@@ -486,7 +664,6 @@ impl DrmDisplay {
         for y in 0..h {
             let src_row = &src[y * src_stride..y * src_stride + w * 4];
             for (x, px) in src_row.chunks_exact(4).enumerate() {
-                // XRGB8888 little-endian: 0xFF_RR_GG_BB
                 self.row_buf[x] = 0xff00_0000
                     | ((px[0] as u32) << 16)
                     | ((px[1] as u32) << 8)
@@ -500,7 +677,31 @@ impl DrmDisplay {
 
         let fd = self.file.as_raw_fd();
         let mut flipped = false;
-        if self.mode_set {
+
+        // Path 1: Synchronous DRM Atomic Commit on Primary Plane FB_ID (tear-free on Qualcomm SDE)
+        if self.mode_set && self.primary_plane_id != 0 && self.plane_fb_id_prop != 0 {
+            let mut obj_ids = [self.primary_plane_id];
+            let mut prop_counts = [1u32];
+            let mut prop_ids = [self.plane_fb_id_prop];
+            let mut prop_vals = [buf.fb_id as u64];
+            let mut atomic = DrmModeAtomic {
+                flags: 0, // Blocking VSync/TE commit
+                count_objs: 1,
+                objs_ptr: obj_ids.as_mut_ptr() as u64,
+                count_props_ptr: prop_counts.as_mut_ptr() as u64,
+                props_ptr: prop_ids.as_mut_ptr() as u64,
+                prop_values_ptr: prop_vals.as_mut_ptr() as u64,
+                reserved: 0,
+                user_data: 0,
+            };
+            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_ATOMIC as _, &mut atomic) } == 0 {
+                self.last_flip_mode = "atomic";
+                flipped = true;
+            }
+        }
+
+        // Path 2: Legacy VSync Page Flip
+        if !flipped && self.mode_set {
             let mut pf = DrmModeCrtcPageFlip {
                 crtc_id: self.crtc_id,
                 fb_id: buf.fb_id,
@@ -520,10 +721,12 @@ impl DrmDisplay {
                         libc::read(fd, ev_buf.as_mut_ptr() as *mut libc::c_void, ev_buf.len())
                     };
                 }
+                self.last_flip_mode = "page_flip";
                 flipped = true;
             }
         }
 
+        // Path 3: Initial modeset (or fallback)
         if !flipped {
             let mut conn_id = self.connector_id;
             let mut crtc = DrmModeCrtc {
@@ -545,6 +748,7 @@ impl DrmDisplay {
                 };
                 let _ = libc::ioctl(fd, DRM_IOCTL_MODE_DIRTYFB as _, &mut dirty);
             }
+            self.last_flip_mode = "setcrtc";
             self.mode_set = true;
         }
         self.back ^= 1;
@@ -742,7 +946,7 @@ impl Display {
 
     pub fn backend_name(&self) -> &'static str {
         match self {
-            Display::Drm(_) => "drm-kms",
+            Display::Drm(d) => d.last_flip_mode,
             Display::Fb(_) => "fbdev",
         }
     }
@@ -798,6 +1002,7 @@ mod tests {
 
     #[test]
     fn drm_uapi_struct_sizes_match_linux_abi() {
+        assert_eq!(size_of::<DrmSetClientCap>(), 16);
         assert_eq!(size_of::<DrmModeCardRes>(), 64);
         assert_eq!(size_of::<DrmModeModeInfo>(), 68);
         assert_eq!(size_of::<DrmModeGetConnector>(), 80);
@@ -810,5 +1015,10 @@ mod tests {
         assert_eq!(size_of::<DrmModeFbCmd2>(), 104);
         assert_eq!(size_of::<DrmModeFbDirtyCmd>(), 24);
         assert_eq!(size_of::<DrmModeCrtcPageFlip>(), 24);
+        assert_eq!(size_of::<DrmModeGetPlaneRes>(), 16);
+        assert_eq!(size_of::<DrmModeGetPlane>(), 32);
+        assert_eq!(size_of::<DrmModeObjGetProperties>(), 32);
+        assert_eq!(size_of::<DrmModeGetProperty>(), 64);
+        assert_eq!(size_of::<DrmModeAtomic>(), 56);
     }
 }

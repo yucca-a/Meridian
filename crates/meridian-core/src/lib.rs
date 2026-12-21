@@ -1,4 +1,4 @@
-use chrono::{Local, Timelike};
+use chrono::{FixedOffset, Timelike, Utc};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,9 +12,17 @@ pub enum RebootTarget {
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
+    pub marketing_name: String,
     pub codename: String,
     pub model: String,
     pub os_name: String,
+    pub android_version: String,
+    pub soc_name: String,
+    pub kernel_version: String,
+    pub selinux_mode: String,
+    pub avb_status: String,
+    pub storage_used_gb: f32,
+    pub storage_total_gb: f32,
     pub battery_pct: u8,
     pub charging: bool,
     pub slot_info: String,
@@ -24,12 +32,20 @@ pub struct DeviceInfo {
 impl Default for DeviceInfo {
     fn default() -> Self {
         Self {
+            marketing_name: "Galaxy S23 Ultra".into(),
             codename: "dm3q".into(),
             model: "SM-S9180".into(),
-            os_name: "YuccaOS · One UI 9".into(),
+            os_name: "YuccaOS · One UI 9.0".into(),
+            android_version: "Android 17".into(),
+            soc_name: "Snapdragon 8 Gen 2 (kalama)".into(),
+            kernel_version: "5.15.149-android13-8".into(),
+            selinux_mode: "Permissive".into(),
+            avb_status: "Disabled (Unlocked)".into(),
+            storage_used_gb: 94.2,
+            storage_total_gb: 256.0,
             battery_pct: 86,
             charging: true,
-            slot_info: "Non-A/B · recovery".into(),
+            slot_info: "Dynamic · Non-A/B".into(),
             data_decrypted: true,
         }
     }
@@ -74,18 +90,24 @@ impl NoonAdvice {
         }
     }
 
-    pub fn now() -> (Self, String) {
-        let now = Local::now();
+    pub fn now_with_tz(tz_hours: i32) -> (Self, String) {
+        let offset = FixedOffset::east_opt(tz_hours * 3600)
+            .unwrap_or_else(|| FixedOffset::east_opt(8 * 3600).unwrap());
+        let now = Utc::now().with_timezone(&offset);
         let advice = Self::for_time(now.hour(), now.minute());
         let clock = format!("{:02}:{:02}", now.hour(), now.minute());
         (advice, clock)
     }
 
-    pub fn banner_zh(self) -> (&'static str, &'static str) {
+    pub fn now() -> (Self, String) {
+        Self::now_with_tz(8)
+    }
+
+    pub fn easter_egg_zh(self) -> &'static str {
         match self {
-            Self::PrimeNoon => ("午时已到，宜刷机", "正值 Meridian 正午吉时，放心开刷"),
-            Self::EarlyOrLate => ("早晚刷机容易出事", "玩机古训：早晚不刷机，确定不等中午再刷？"),
-            Self::Daytime => ("Meridian 就绪", "建议先备份关键分区，刷机过程请勿断电"),
+            Self::PrimeNoon => "午时已到，宜刷机",
+            Self::EarlyOrLate => "玩机古训：早晚刷机容易出事，确定不等中午？",
+            Self::Daytime => "Meridian · 静候午时正当时",
         }
     }
 }
@@ -111,10 +133,10 @@ impl Default for MockBackend {
         Self {
             info: DeviceInfo::default(),
             parts: vec![
-                PartitionEntry { name: "Data".into(), mount_point: "/data".into(), fs_type: "f2fs".into(), mounted: true, size_label: "218 GB 可用".into() },
-                PartitionEntry { name: "System".into(), mount_point: "/system_root".into(), fs_type: "ext4".into(), mounted: false, size_label: "可读写".into() },
+                PartitionEntry { name: "Data".into(), mount_point: "/data".into(), fs_type: "f2fs".into(), mounted: true, size_label: "161.8 GB 可用".into() },
+                PartitionEntry { name: "System".into(), mount_point: "/system_root".into(), fs_type: "ext4".into(), mounted: false, size_label: "动态分区".into() },
                 PartitionEntry { name: "Vendor".into(), mount_point: "/vendor".into(), fs_type: "erofs".into(), mounted: false, size_label: "只读".into() },
-                PartitionEntry { name: "Product".into(), mount_point: "/product".into(), fs_type: "ext4".into(), mounted: false, size_label: "可读写".into() },
+                PartitionEntry { name: "Product".into(), mount_point: "/product".into(), fs_type: "ext4".into(), mounted: false, size_label: "动态分区".into() },
                 PartitionEntry { name: "Cache".into(), mount_point: "/cache".into(), fs_type: "ext4".into(), mounted: true, size_label: "512 MB".into() },
                 PartitionEntry { name: "USB-OTG".into(), mount_point: "/usb_otg".into(), fs_type: "vfat".into(), mounted: false, size_label: "未插入".into() },
             ],
@@ -141,11 +163,11 @@ impl PlatformBackend for MockBackend {
 
     fn list_dir(&self, _dir: &Path) -> anyhow::Result<Vec<FileEntry>> {
         Ok(vec![
-            FileEntry { name: "YuccaOS_S9180ZHS8FZK2_Decrypted.zip".into(), path: PathBuf::from("/sdcard/YuccaOS_S9180ZHS8FZK2_Decrypted.zip"), is_dir: false, size_bytes: 6_480_000_000 },
+            FileEntry { name: "YuccaOS_S9180ZHS8GZK4_Decrypted.zip".into(), path: PathBuf::from("/sdcard/YuccaOS_S9180ZHS8GZK4_Decrypted.zip"), is_dir: false, size_bytes: 6_480_000_000 },
             FileEntry { name: "KernelSU_Next_v3.3.1.zip".into(), path: PathBuf::from("/sdcard/KernelSU_Next_v3.3.1.zip"), is_dir: false, size_bytes: 18_400_000 },
             FileEntry { name: "recovery.img".into(), path: PathBuf::from("/sdcard/recovery.img"), is_dir: false, size_bytes: 109_051_904 },
             FileEntry { name: "Download".into(), path: PathBuf::from("/sdcard/Download"), is_dir: true, size_bytes: 0 },
-            FileEntry { name: "TWRP".into(), path: PathBuf::from("/sdcard/TWRP"), is_dir: true, size_bytes: 0 },
+            FileEntry { name: "Meridian".into(), path: PathBuf::from("/sdcard/Meridian"), is_dir: true, size_bytes: 0 },
         ])
     }
 
