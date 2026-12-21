@@ -227,7 +227,7 @@ impl AndroidBackend {
             marketing_name,
             codename: codename_clean,
             model: model_clean,
-            os_name: "YuccaOS · One UI 9.0".into(),
+            os_name: "Meridian OS · One UI 9.0".into(),
             android_version: "Android 17".into(),
             soc_name,
             kernel_version,
@@ -369,7 +369,24 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn flash_package(&mut self, path: &Path) -> Result<Vec<String>> {
-        let mut logs = vec![format!("[Meridian] 开始刷入 {}", path.display())];
+        self.flash_package_stream(path, &mut |_| {})
+    }
+
+    fn flash_package_stream(
+        &mut self,
+        path: &Path,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<Vec<String>> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::Stdio;
+
+        let mut logs = Vec::new();
+        let mut emit = |msg: String| {
+            log_line(&format!("flash: {msg}"));
+            on_line(&msg);
+            logs.push(msg);
+        };
+        emit(format!("[Meridian] 开始刷入 {}", path.display()));
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -392,8 +409,12 @@ impl PlatformBackend for AndroidBackend {
                 "boot"
             } else if fname.contains("dtbo") {
                 "dtbo"
+            } else if fname.contains("vbmeta_system") {
+                "vbmeta_system"
             } else if fname.contains("vbmeta") {
                 "vbmeta"
+            } else if fname.contains("super") {
+                "super"
             } else {
                 anyhow::bail!("无法从文件名识别目标分区: {fname}");
             };
@@ -401,24 +422,42 @@ impl PlatformBackend for AndroidBackend {
             if !Path::new(&dev).exists() {
                 anyhow::bail!("目标分区节点不存在: {dev}");
             }
-            logs.push(format!("[Meridian] 直刷镜像 -> {dev}"));
-            let out = Command::new("dd")
-                .args([
-                    &format!("if={}", path.display()),
-                    &format!("of={dev}"),
-                    "bs=4M",
-                ])
-                .output()?;
-            if !out.status.success() {
-                anyhow::bail!("dd 失败: {}", String::from_utf8_lossy(&out.stderr));
+            let total_bytes = std::fs::metadata(path)?.len().max(1);
+            emit(format!(
+                "[Meridian] 直刷镜像 -> {dev} ({:.1} MB)",
+                total_bytes as f64 / 1_048_576.0
+            ));
+            let mut src = std::fs::File::open(path)?;
+            let mut dst = OpenOptions::new().write(true).open(&dev)?;
+            let mut buf = vec![0u8; 4 * 1024 * 1024];
+            let mut written = 0u64;
+            let mut last_pct = 0u64;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n])?;
+                written += n as u64;
+                let pct = (written * 100 / total_bytes).min(100);
+                if pct >= last_pct + 10 || pct == 100 {
+                    last_pct = pct;
+                    emit(format!(
+                        "[Meridian] 写入 {part}: {pct}% ({:.1} / {:.1} MB)",
+                        written as f64 / 1_048_576.0,
+                        total_bytes as f64 / 1_048_576.0
+                    ));
+                }
             }
+            dst.sync_all()?;
             let _ = Command::new("sync").status();
-            logs.push(format!("[Meridian] {part} 分区刷入完成并已 sync"));
+            emit(format!("[Meridian] {part} 分区刷入完成并已 sync"));
             return Ok(logs);
         }
 
         if ext == "zip" {
             let ub = Path::new("/tmp/meridian_update_binary");
+            emit("[Meridian] 正在从 ZIP 提取 update-binary...".into());
             let ext_out = Command::new("unzip")
                 .args(["-p", &path.to_string_lossy(), "META-INF/com/google/android/update-binary"])
                 .output()?;
@@ -427,30 +466,90 @@ impl PlatformBackend for AndroidBackend {
             }
             std::fs::write(ub, &ext_out.stdout)?;
             let _ = Command::new("chmod").args(["755", "/tmp/meridian_update_binary"]).status();
-            logs.push("[Meridian] 已提取 update-binary，开始执行刷机脚本...".into());
-            let run_out = Command::new("/system/bin/sh")
+            emit("[Meridian] 已提取 update-binary，开始流式执行刷机脚本...".into());
+            let mut child = Command::new("/system/bin/sh")
                 .args(["/tmp/meridian_update_binary", "3", "1", &path.to_string_lossy()])
-                .output()?;
-            for line in String::from_utf8_lossy(&run_out.stdout).lines() {
-                if let Some(msg) = line.strip_prefix("ui_print ") {
-                    if !msg.trim().is_empty() {
-                        logs.push(msg.to_string());
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(stdout) = child.stdout.take() {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(msg) = line.strip_prefix("ui_print ") {
+                        if !msg.trim().is_empty() {
+                            emit(msg.to_string());
+                        }
+                    } else if let Some(prog) = line.strip_prefix("set_progress ") {
+                        if let Ok(v) = prog.trim().parse::<f32>() {
+                            emit(format!("[进度] {:.0}%", (v.clamp(0.0, 1.0) * 100.0)));
+                        }
+                    } else if !line.trim().is_empty() && !line.starts_with("progress ") {
+                        emit(line);
                     }
                 }
             }
-            if !run_out.status.success() {
-                let err = String::from_utf8_lossy(&run_out.stderr);
-                if !err.trim().is_empty() {
-                    logs.push(format!("STDERR: {}", err.trim()));
+            let status = child.wait()?;
+            if !status.success() {
+                if let Some(mut stderr) = child.stderr.take() {
+                    let mut err = String::new();
+                    let _ = stderr.read_to_string(&mut err);
+                    if !err.trim().is_empty() {
+                        emit(format!("STDERR: {}", err.trim()));
+                    }
                 }
-                anyhow::bail!("update-binary 退出码 {}", run_out.status);
+                anyhow::bail!("update-binary 退出码 {status}");
             }
             let _ = Command::new("sync").status();
-            logs.push("[Meridian] ZIP 卡刷完成！".into());
+            emit("[Meridian] ZIP 卡刷完成！".into());
             return Ok(logs);
         }
 
         anyhow::bail!("暂不支持该文件格式（仅支持 .zip / .img）")
+    }
+
+    fn start_adb_sideload(&mut self, on_line: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
+        let mut logs = Vec::new();
+        let mut emit = |msg: String| {
+            log_line(&format!("sideload: {msg}"));
+            on_line(&msg);
+            logs.push(msg);
+        };
+        if !Path::new("/system/bin/minadbd").exists() {
+            anyhow::bail!("当前 Recovery 镜像缺少 /system/bin/minadbd");
+        }
+        emit("[Sideload] 正在切换至 minadbd 接收模式...".into());
+        emit("[Sideload] 请在电脑执行: adb sideload <刷机包.zip>".into());
+        let _ = Command::new("setprop").args(["ctl.stop", "adbd"]).status();
+        let _ = Command::new("setprop").args(["sys.usb.config", "sideload"]).status();
+        std::thread::sleep(Duration::from_millis(400));
+
+        let status = Command::new("/system/bin/minadbd")
+            .arg("--sideload")
+            .status();
+
+        // Restore normal ADB immediately after sideload ends or exits
+        let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
+        let _ = Command::new("setprop").args(["ctl.start", "adbd"]).status();
+
+        match status {
+            Ok(st) if st.success() => {
+                let pkg = Path::new("/sideload/package.zip");
+                if pkg.exists() {
+                    emit("[Sideload] 已接收到刷机包，开始刷入...".into());
+                    let flash_logs = self.flash_package_stream(pkg, on_line)?;
+                    logs.extend(flash_logs);
+                } else {
+                    emit("[Sideload] minadbd 已退出（未收到包或已取消）".into());
+                }
+            }
+            Ok(st) => {
+                emit(format!("[Sideload] 已退出 ({st})，ADB 已恢复"));
+            }
+            Err(e) => {
+                anyhow::bail!("启动 minadbd 失败: {e}");
+            }
+        }
+        Ok(logs)
     }
 
     fn wipe_target(&mut self, target: &str) -> Result<String> {
@@ -689,9 +788,21 @@ impl PlatformBackend for AndroidBackend {
             ("recovery", "Recovery"),
             ("vendor_boot", "Vendor Boot"),
             ("dtbo", "DTBO 设备树"),
+            ("super", "Super 动态系统分区 (大)"),
             ("efs", "EFS 基带校准"),
             ("sec_efs", "Sec EFS 安全校准"),
+            ("modem", "Modem 基带固件"),
+            ("modemst1", "Modemst1 射频校准"),
+            ("modemst2", "Modemst2 射频校准"),
+            ("fsg", "FSG 基带黄金备份"),
+            ("dsp", "DSP 音频/传感器固件"),
+            ("persist", "Persist 传感器校准"),
+            ("optics", "Optics 运营商配置"),
+            ("prism", "Prism 区域预置"),
+            ("param", "Param 启动参数"),
+            ("metadata", "Metadata 加密元数据"),
             ("vbmeta", "VBMeta 校验分区"),
+            ("vbmeta_system", "VBMeta System 校验"),
         ];
         let mut out = Vec::new();
         for (name, label) in candidates {
@@ -726,6 +837,14 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn create_backup(&mut self, names: &[String]) -> Result<String> {
+        self.create_backup_stream(names, &mut |_| {})
+    }
+
+    fn create_backup_stream(
+        &mut self,
+        names: &[String],
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<String> {
         use std::io::{Read, Write};
         if names.is_empty() {
             anyhow::bail!("请先选择至少一个分区");
@@ -742,24 +861,44 @@ impl PlatformBackend for AndroidBackend {
         };
         std::fs::create_dir_all(&root)?;
         let mut backed = 0usize;
-        let mut buf = vec![0u8; 65536];
+        let mut buf = vec![0u8; 4 * 1024 * 1024]; // 4 MiB streaming buffer for fast UFS backup
         for p in parts {
             if !names.iter().any(|n| n == &p.name) {
                 continue;
             }
+            on_line(&format!("[备份] 正在读取 {} ({} MB)...", p.name, p.size_mb));
             let mut src = std::fs::File::open(&p.block_path)?;
             let mut dst = std::fs::File::create(root.join(format!("{}.img", p.name)))?;
+            let total_bytes = (p.size_mb.max(1)) * 1024 * 1024;
+            let mut copied = 0u64;
+            let mut last_step = 0u64;
             loop {
                 let n = src.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
                 dst.write_all(&buf[..n])?;
+                copied += n as u64;
+                if total_bytes >= 64 * 1024 * 1024 {
+                    let pct = (copied * 100 / total_bytes).min(100);
+                    if pct >= last_step + 10 {
+                        last_step = pct;
+                        on_line(&format!(
+                            "[备份] {}: {pct}% ({} / {} MB)",
+                            p.name,
+                            copied / (1024 * 1024),
+                            p.size_mb
+                        ));
+                    }
+                }
             }
             dst.sync_all()?;
             backed += 1;
+            on_line(&format!("[备份] {} 完成 ({:.1} MB)", p.name, copied as f64 / 1_048_576.0));
         }
-        Ok(format!("已备份 {backed} 个分区到 Meridian/Backups/{ts}"))
+        let summary = format!("已备份 {backed} 个分区到 Meridian/Backups/{ts}");
+        log_line(&summary);
+        Ok(summary)
     }
 
     fn list_backups(&self) -> Vec<BackupSnapshot> {
@@ -806,7 +945,7 @@ impl PlatformBackend for AndroidBackend {
         use std::io::{Read, Write};
         let parts = self.backup_partitions_info();
         let mut restored = 0usize;
-        let mut buf = vec![0u8; 65536];
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
         for e in std::fs::read_dir(dir)? {
             let e = e?;
             let fp = e.path();
@@ -1102,6 +1241,8 @@ fn run() -> Result<()> {
     let mut last_tick = Instant::now();
     let mut boost = InteractiveBoost::new();
     let mut was_asleep = false;
+    let mut last_power_toggle = Instant::now() - Duration::from_secs(5);
+    let mut qp_prewarmed = false;
     let mut perf_logs = 0u8;
     let mut logged_flip = false;
     loop {
@@ -1147,35 +1288,33 @@ fn run() -> Result<()> {
                 }
                 InputAction::Key(key) => match key {
                     HardwareKey::VolumeUp => {
-                        scroll_accum += 160.0;
+                        if !app.screen_asleep {
+                            scroll_accum += 160.0;
+                        }
                     }
                     HardwareKey::VolumeDown => {
-                        scroll_accum -= 160.0;
+                        if !app.screen_asleep {
+                            scroll_accum -= 160.0;
+                        }
                     }
                     HardwareKey::Power => {
-                        if app.screen_asleep {
-                            app.screen_asleep = false;
-                            dirty = true;
-                        } else if app.quick_panel_open {
-                            app.quick_panel_open = false;
-                            dirty = true;
-                        } else if app.page != Page::Home {
-                            app.page = Page::Home;
-                            app.scroll_y = 0.0;
-                            dirty = true;
-                        } else {
-                            app.screen_asleep = true;
-                            backend.set_brightness(0);
+                        // Dedicated, instant Power-key blank/wake on every page (250ms debounce)
+                        if last_power_toggle.elapsed() >= Duration::from_millis(250) {
+                            last_power_toggle = Instant::now();
+                            app.screen_asleep = !app.screen_asleep;
+                            if !app.screen_asleep {
+                                dirty = true;
+                            }
                         }
                     }
                 },
             }
         }
         if let Some((sx, sy, x, y)) = last_drag {
-            if app.on_drag(sx, sy, x, y, scroll_accum, &mut backend) {
+            if !app.screen_asleep && app.on_drag(sx, sy, x, y, scroll_accum, &mut backend) {
                 dirty = true;
             }
-        } else if scroll_accum.abs() > 0.5 {
+        } else if !app.screen_asleep && scroll_accum.abs() > 0.5 {
             app.on_scroll(scroll_accum);
             dirty = true;
         }
@@ -1190,10 +1329,18 @@ fn run() -> Result<()> {
             log_line(&format!("display blanked (kms_detach={blanked})"));
         } else if !app.screen_asleep && was_asleep {
             was_asleep = false;
+            boost.pulse();
             display.set_blank(false);
             app.render(&mut pixmap, &fonts, &backend);
             display.present(&pixmap);
-            backend.set_brightness(app.brightness_pct.max(15));
+            let target_bl = app.brightness_pct.max(15);
+            backend.set_brightness(target_bl);
+            // Re-assert backlight after 35ms in case Samsung panel power-on sequence resets it
+            std::thread::sleep(Duration::from_millis(35));
+            backend.set_brightness(target_bl);
+            if app.haptic_enabled {
+                backend.vibrate(app.haptic_pct.min(70), 22);
+            }
             log_line("display woken (kms pipeline restored)");
             dirty = false;
         }
@@ -1206,6 +1353,11 @@ fn run() -> Result<()> {
             if !logged_flip {
                 logged_flip = true;
                 log_line(&format!("active flip path: {}", display.backend_name()));
+            }
+            if !qp_prewarmed && app.page == Page::Home {
+                qp_prewarmed = true;
+                app.prewarm_quick_panel(display.width(), display.height(), &fonts, &backend);
+                log_line("quick panel offscreen cache pre-warmed");
             }
             if perf_logs < 30 && app.page != Page::Splash {
                 perf_logs += 1;
@@ -1220,6 +1372,84 @@ fn run() -> Result<()> {
                     app.qp_anim
                 ));
             }
+        }
+        // Execute streaming flash / backup / sideload tasks with live DRM screen refresh per line
+        if let Some(flash_path) = app.pending_flash.take() {
+            app.render(&mut pixmap, &fonts, &backend);
+            display.present(&pixmap);
+            let mut stream_logs = app.logs.clone();
+            let res = backend.flash_package_stream(&flash_path, &mut |line| {
+                stream_logs.push(line.to_string());
+                if stream_logs.len() > 60 {
+                    stream_logs.remove(0);
+                }
+                app.logs = stream_logs.clone();
+                app.render(&mut pixmap, &fonts, &backend);
+                display.present(&pixmap);
+            });
+            match res {
+                Ok(lines) => {
+                    app.logs = lines;
+                    app.toast = Some(format!(
+                        "刷入完成: {}",
+                        flash_path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                }
+                Err(e) => {
+                    app.logs.push(format!("[错误] {e}"));
+                    app.toast = Some(format!("刷入失败: {e}"));
+                }
+            }
+            app.render(&mut pixmap, &fonts, &backend);
+            display.present(&pixmap);
+        }
+        if let Some(part_names) = app.pending_backup.take() {
+            app.render(&mut pixmap, &fonts, &backend);
+            display.present(&pixmap);
+            let mut stream_logs = app.logs.clone();
+            let res = backend.create_backup_stream(&part_names, &mut |line| {
+                stream_logs.push(line.to_string());
+                if stream_logs.len() > 40 {
+                    stream_logs.remove(0);
+                }
+                app.logs = stream_logs.clone();
+                app.toast = Some(line.to_string());
+                app.render(&mut pixmap, &fonts, &backend);
+                display.present(&pixmap);
+            });
+            match res {
+                Ok(msg) => app.toast = Some(msg),
+                Err(e) => app.toast = Some(format!("备份失败: {e}")),
+            }
+            app.render(&mut pixmap, &fonts, &backend);
+            display.present(&pixmap);
+        }
+        if app.pending_sideload {
+            app.pending_sideload = false;
+            app.render(&mut pixmap, &fonts, &backend);
+            display.present(&pixmap);
+            let mut stream_logs = app.logs.clone();
+            let res = backend.start_adb_sideload(&mut |line| {
+                stream_logs.push(line.to_string());
+                if stream_logs.len() > 60 {
+                    stream_logs.remove(0);
+                }
+                app.logs = stream_logs.clone();
+                app.render(&mut pixmap, &fonts, &backend);
+                display.present(&pixmap);
+            });
+            match res {
+                Ok(lines) => {
+                    app.logs = lines;
+                    app.toast = Some("ADB Sideload 已结束".into());
+                }
+                Err(e) => {
+                    app.logs.push(format!("[错误] {e}"));
+                    app.toast = Some(format!("Sideload 失败: {e}"));
+                }
+            }
+            app.render(&mut pixmap, &fonts, &backend);
+            display.present(&pixmap);
         }
         if app.screenshot_requested || Path::new("/tmp/meridian_shot").exists() {
             app.screenshot_requested = false;

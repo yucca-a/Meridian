@@ -36,7 +36,7 @@ impl Default for DeviceInfo {
             marketing_name: "Galaxy S23 Ultra".into(),
             codename: "dm3q".into(),
             model: "SM-S9180".into(),
-            os_name: "YuccaOS · One UI 9.0".into(),
+            os_name: "Meridian OS · One UI 9.0".into(),
             android_version: "Android 17".into(),
             soc_name: "Snapdragon 8 Gen 2 (kalama)".into(),
             kernel_version: "5.15.149-android13-8".into(),
@@ -153,6 +153,25 @@ pub trait PlatformBackend {
     fn toggle_mount(&mut self, mount_point: &str) -> anyhow::Result<bool>;
     fn list_dir(&self, dir: &Path) -> anyhow::Result<Vec<FileEntry>>;
     fn flash_package(&mut self, path: &Path) -> anyhow::Result<Vec<String>>;
+    fn flash_package_stream(
+        &mut self,
+        path: &Path,
+        on_line: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<Vec<String>> {
+        let lines = self.flash_package(path)?;
+        for l in &lines {
+            on_line(l);
+        }
+        Ok(lines)
+    }
+    fn start_adb_sideload(
+        &mut self,
+        on_line: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<Vec<String>> {
+        let msg = "[Meridian] ADB Sideload 仅在真机 Recovery 模式下可用";
+        on_line(msg);
+        Ok(vec![msg.into()])
+    }
     fn wipe_target(&mut self, target: &str) -> anyhow::Result<String>;
     fn reboot(&mut self, target: RebootTarget) -> anyhow::Result<String>;
     fn set_brightness(&mut self, _pct: u8) {}
@@ -210,6 +229,15 @@ pub trait PlatformBackend {
     fn create_backup(&mut self, names: &[String]) -> anyhow::Result<String> {
         Ok(format!("已备份 {} 个分区（模拟模式）", names.len()))
     }
+    fn create_backup_stream(
+        &mut self,
+        names: &[String],
+        on_line: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<String> {
+        let res = self.create_backup(names)?;
+        on_line(&res);
+        Ok(res)
+    }
     fn list_backups(&self) -> Vec<BackupSnapshot> {
         Vec::new()
     }
@@ -259,7 +287,7 @@ impl PlatformBackend for MockBackend {
 
     fn list_dir(&self, _dir: &Path) -> anyhow::Result<Vec<FileEntry>> {
         Ok(vec![
-            FileEntry { name: "YuccaOS_S9180ZHS8GZK4_Decrypted.zip".into(), path: PathBuf::from("/sdcard/YuccaOS_S9180ZHS8GZK4_Decrypted.zip"), is_dir: false, size_bytes: 6_480_000_000 },
+            FileEntry { name: "MeridianOS_S9180ZHS8GZK4_Decrypted.zip".into(), path: PathBuf::from("/sdcard/MeridianOS_S9180ZHS8GZK4_Decrypted.zip"), is_dir: false, size_bytes: 6_480_000_000 },
             FileEntry { name: "KernelSU_Next_v3.3.1.zip".into(), path: PathBuf::from("/sdcard/KernelSU_Next_v3.3.1.zip"), is_dir: false, size_bytes: 18_400_000 },
             FileEntry { name: "recovery.img".into(), path: PathBuf::from("/sdcard/recovery.img"), is_dir: false, size_bytes: 109_051_904 },
             FileEntry { name: "Download".into(), path: PathBuf::from("/sdcard/Download"), is_dir: true, size_bytes: 0 },

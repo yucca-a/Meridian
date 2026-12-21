@@ -57,6 +57,7 @@ pub enum Action {
     ToggleBackupPart(String),
     CreateBackup,
     RestoreBackup(PathBuf),
+    StartAdbSideload,
     TermKey(&'static str),
     TermBackspace,
     TermExec,
@@ -132,6 +133,10 @@ pub struct App {
     pub last_gesture_origin: (i32, i32),
     pub gesture_fired: bool,
     pub confirm_dialog: Option<ConfirmDialog>,
+    pub pending_flash: Option<PathBuf>,
+    pub pending_backup: Option<Vec<String>>,
+    pub pending_sideload: bool,
+    pub last_asleep_tap: Option<std::time::Instant>,
     pub hitboxes: Vec<HitBox>,
 }
 
@@ -185,6 +190,10 @@ impl Default for App {
             last_gesture_origin: (-1, -1),
             gesture_fired: false,
             confirm_dialog: None,
+            pending_flash: None,
+            pending_backup: None,
+            pending_sideload: false,
+            last_asleep_tap: None,
             hitboxes: Vec::new(),
         }
     }
@@ -199,9 +208,17 @@ impl App {
         self.edge_back_retracting = false;
         self.qp_dragging = false;
         if self.screen_asleep {
-            self.screen_asleep = false;
-            backend.set_brightness(self.brightness_pct.max(15));
-            return true;
+            // Double-tap to wake (350ms window) prevents pocket/accidental single-tap wakes
+            let now = std::time::Instant::now();
+            if let Some(prev) = self.last_asleep_tap {
+                if now.duration_since(prev) <= std::time::Duration::from_millis(350) {
+                    self.last_asleep_tap = None;
+                    self.screen_asleep = false;
+                    return true;
+                }
+            }
+            self.last_asleep_tap = Some(now);
+            return false;
         }
         if self.page == Page::Splash {
             self.page = Page::Home;
@@ -444,10 +461,26 @@ impl App {
                     self.backup_selected.push(name);
                 }
             }
-            Action::CreateBackup => match backend.create_backup(&self.backup_selected) {
-                Ok(msg) => self.toast = Some(msg),
-                Err(e) => self.toast = Some(format!("备份失败: {e}")),
-            },
+            Action::CreateBackup => {
+                if self.backup_selected.is_empty() {
+                    self.toast = Some("请先选择至少一个分区".into());
+                } else {
+                    self.logs = vec![format!(
+                        "[Meridian] 准备备份 {} 个分区...",
+                        self.backup_selected.len()
+                    )];
+                    self.pending_backup = Some(self.backup_selected.clone());
+                    self.toast = Some("正在备份分区，请勿断电...".into());
+                }
+            }
+            Action::StartAdbSideload => {
+                self.logs = vec![
+                    "[Meridian] 正在启动 ADB Sideload...".into(),
+                    "请在电脑端执行: adb sideload <刷机包.zip>".into(),
+                ];
+                self.pending_sideload = true;
+                self.toast = Some("已进入 ADB Sideload 模式".into());
+            }
             Action::RestoreBackup(dir) => match backend.restore_backup(&dir) {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("恢复失败: {e}")),
@@ -498,16 +531,12 @@ impl App {
                 Ok(m) => self.toast = Some(format!("{} {}", mp, if m { "已挂载" } else { "已卸载" })),
                 Err(e) => self.toast = Some(format!("挂载失败: {e}")),
             },
-            Action::FlashFile(path) => match backend.flash_package(&path) {
-                Ok(lines) => {
-                    self.logs = lines;
-                    self.toast = Some(format!(
-                        "已准备: {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                }
-                Err(e) => self.toast = Some(format!("刷入失败: {e}")),
-            },
+            Action::FlashFile(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                self.logs = vec![format!("[Meridian] 正在准备刷入 {name}...")];
+                self.pending_flash = Some(path);
+                self.toast = Some(format!("正在刷入: {name}"));
+            }
             Action::Wipe(target) => match backend.wipe_target(&target) {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("清除失败: {e}")),
@@ -775,6 +804,45 @@ impl App {
             self.scroll_vel = 0.0;
         }
         changed
+    }
+
+    /// Pre-warm the offscreen Quick Panel Pixmap cache during idle boot so the very first
+    /// pull-down frame hits the 8.2ms fast path instead of spending ~27ms building the sheet.
+    pub fn prewarm_quick_panel(
+        &mut self,
+        width: u32,
+        height: u32,
+        fonts: &FontPack,
+        backend: &dyn PlatformBackend,
+    ) {
+        if self.qp_sheet.is_some() || width == 0 || height == 0 {
+            return;
+        }
+        let pal = Palette::resolve(self.skin, self.mode);
+        let info = backend.device_info();
+        let (_, clock) = NoonAdvice::now_with_tz(self.tz_hours);
+        let date_zh = NoonAdvice::date_zh_with_tz(self.tz_hours);
+        let mtp_on = backend.mtp_enabled();
+        let scale = width as f32 / 360.0;
+        let sheet_h = 468.0 * scale;
+        let sheet_h_px = (sheet_h.ceil() as u32).min(height).max(1);
+        let cache_key = (
+            width,
+            sheet_h_px,
+            self.brightness_pct,
+            self.haptic_pct,
+            self.haptic_enabled,
+            mtp_on,
+            self.mode,
+            self.skin,
+            format!("{clock}|{date_zh}|{}|{:.1}|{}", info.battery_pct, info.temp_celsius, info.data_decrypted),
+        );
+        if let Some(mut sheet) = Pixmap::new(width, sheet_h_px) {
+            let mut sc = Canvas::new(&mut sheet, fonts);
+            self.paint_quick_panel_sheet(&mut sc, &pal, &info, &clock, &date_zh, sheet_h, mtp_on);
+            self.qp_sheet = Some(sheet);
+            self.qp_sheet_key = Some(cache_key);
+        }
     }
 
     pub fn render(&mut self, pixmap: &mut Pixmap, fonts: &FontPack, backend: &dyn PlatformBackend) {
@@ -1926,7 +1994,7 @@ impl App {
             &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
             &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
             &["a", "s", "d", "f", "g", "h", "j", "k", "l", "/"],
-            &["z", "x", "c", "v", "b", "n", "m", "-", ".", "⌫"],
+            &["z", "x", "c", "v", "b", "n", "m", "-", ".", "DEL"],
         ];
         let kb_y0 = chip_y + chip_h + c.dp(10.0);
         let key_h = c.dp(38.0);
@@ -1936,9 +2004,31 @@ impl App {
             let kw = (cw - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
             for (c_idx, &key) in row.iter().enumerate() {
                 let kx = pad + c_idx as f32 * (kw + gap);
-                c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), pal.card);
-                c.draw_text_centered(key, kx + kw * 0.5, ky + c.dp(11.0), c.dp(13.5), pal.text_primary, false);
-                let act = if key == "⌫" {
+                if key == "DEL" {
+                    c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), pal.card_alt);
+                    // Crisp vector backspace icon (avoids missing U+232B glyph box)
+                    let cx = kx + kw * 0.5;
+                    let cy = ky + key_h * 0.5;
+                    let hw = c.dp(7.5);
+                    let hh = c.dp(5.2);
+                    let st = c.dp(1.5);
+                    let col = pal.text_primary;
+                    // Left-pointing pentagon outline
+                    c.stroke_line(cx - hw, cy, cx - hw * 0.35, cy - hh, st, col);
+                    c.stroke_line(cx - hw * 0.35, cy - hh, cx + hw, cy - hh, st, col);
+                    c.stroke_line(cx + hw, cy - hh, cx + hw, cy + hh, st, col);
+                    c.stroke_line(cx + hw, cy + hh, cx - hw * 0.35, cy + hh, st, col);
+                    c.stroke_line(cx - hw * 0.35, cy + hh, cx - hw, cy, st, col);
+                    // Inner X
+                    let xoff = c.dp(2.3);
+                    let xcx = cx + c.dp(1.8);
+                    c.stroke_line(xcx - xoff, cy - xoff, xcx + xoff, cy + xoff, st, col);
+                    c.stroke_line(xcx + xoff, cy - xoff, xcx - xoff, cy + xoff, st, col);
+                } else {
+                    c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), pal.card);
+                    c.draw_text_centered(key, kx + kw * 0.5, ky + c.dp(11.0), c.dp(13.5), pal.text_primary, false);
+                }
+                let act = if key == "DEL" {
                     Action::TermBackspace
                 } else {
                     Action::TermKey(key)
@@ -1956,7 +2046,7 @@ impl App {
         let ex_x = pad + sp_w + c.dp(8.0);
         let ex_w = cw - sp_w - c.dp(8.0);
         c.fill_round_rect(ex_x, bot_y, ex_w, key_h, c.dp(10.0), pal.accent);
-        c.draw_text_centered("执行 ↵", ex_x + ex_w * 0.5, bot_y + c.dp(11.0), c.dp(13.5), Color::WHITE, true);
+        c.draw_text_centered("执行", ex_x + ex_w * 0.5, bot_y + c.dp(11.0), c.dp(13.5), Color::WHITE, true);
         self.hitboxes.push(HitBox { x: ex_x, y: bot_y, w: ex_w, h: key_h, action: Action::TermExec });
 
         self.render_sub_header_overlay(c, pal, "终端");
@@ -2066,6 +2156,17 @@ impl App {
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
+
+        // ADB Sideload action card at top of Install page
+        let sl_h = c.dp(62.0);
+        c.fill_round_rect(pad, y, cw, sl_h, r, pal.card);
+        c.fill_circle(pad + c.dp(30.0), y + sl_h * 0.5, c.dp(16.0), Color::from_rgba8(14, 165, 233, 255));
+        draw_icon(c, IconKind::Install, pad + c.dp(30.0), y + sl_h * 0.5, c.dp(16.0), Color::WHITE);
+        c.draw_text("ADB Sideload 线刷", pad + c.dp(58.0), y + c.dp(12.0), c.dp(14.8), pal.text_primary, true);
+        c.draw_text("启动 minadbd 接收电脑 adb sideload <包.zip>", pad + c.dp(58.0), y + c.dp(35.0), c.dp(11.8), pal.text_secondary, false);
+        draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), y + sl_h * 0.5, c.dp(13.0), pal.text_muted);
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: sl_h, action: Action::StartAdbSideload });
+        y += sl_h + c.dp(12.0);
 
         // Current path bar + Up button
         let path_str = self.current_dir.to_string_lossy().to_string();

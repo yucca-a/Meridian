@@ -42,6 +42,29 @@ struct FfReplay {
 }
 
 #[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FfEnvelope {
+    attack_length: u16,
+    attack_level: u16,
+    fade_length: u16,
+    fade_level: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FfPeriodicEffect {
+    waveform: u16,
+    period: u16,
+    magnitude: i16,
+    offset: i16,
+    phase: u16,
+    envelope: FfEnvelope,
+    _pad: u16,
+    custom_len: u32,
+    custom_data: *mut i16,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct FfEffect {
     effect_type: u16,
@@ -61,6 +84,7 @@ const EV_FF: u16 = 0x15;
 const FF_RUMBLE: u16 = 0x50;
 const FF_PERIODIC: u16 = 0x51;
 const FF_SINE: u16 = 0x5a;
+const FF_CUSTOM: u16 = 0x5d;
 const FF_GAIN: u16 = 0x60;
 
 const KEY_VOLUMEDOWN: u16 = 114;
@@ -462,15 +486,6 @@ impl Haptics {
         let _ = file.write_all(gain_bytes);
 
         let dur = duration_ms.clamp(12, 120);
-        // Samsung cs40l26 FF_SINE requires magnitude in 0..=255 (exceeding 255 triggers HW Reset!)
-        let mag = if is_sec {
-            ((strength_pct.min(100) as u32 * 255) / 100).clamp(32, 255) as u16
-        } else {
-            ((strength_pct.min(100) as u32 * 0x7fff) / 100).max(0x1200) as u16
-        };
-
-        // 1. Try FF_PERIODIC with FF_SINE (0x5a, 200Hz LRA) — native non-custom path for Samsung cs40l26.
-        // NOTE: 0x5d is FF_CUSTOM (NOT FF_SQUARE!) which causes NULL deref in cs40l26_upload_worker if custom_data=NULL.
         let mut eff = FfEffect {
             effect_type: FF_PERIODIC,
             id: self.effect_id,
@@ -480,19 +495,70 @@ impl Haptics {
             _pad: 0,
             u: [0u64; 4],
         };
-        // ff_periodic_effect: waveform(u16) | period(u16)<<16 | magnitude(i16)<<32 | offset(i16)<<48
-        eff.u[0] = (FF_SINE as u64) | (5u64 << 16) | ((mag as u64) << 32);
 
-        let mut path_used = "FF_PERIODIC";
-        let mut uploaded =
-            unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0;
+        let mut path_used = "FF_SINE";
+        let mut uploaded = false;
+        let mut custom_err = 0i32;
 
-        // 2. Fallback to FF_RUMBLE for generic Android vibrators
+        // 1. On Samsung CS40L26 (143 RAM waveforms loaded), try native FF_CUSTOM RAM bank (bank=0)
+        //    first for crisp One UI "tick" feedback; keep custom_buf alive across ioctl!
+        if is_sec && self.fw_status == "1" {
+            // Map duration buckets to crisp Samsung CS40L26 RAM waveform indices:
+            //   <=16ms: subtle crisp click (RAM idx 1)
+            //   17..=24ms: firm switch / edge-back tick (RAM idx 2)
+            //   >24ms: heavier confirmation / wake tick (RAM idx 5)
+            let ram_idx: i16 = if duration_ms <= 16 {
+                1
+            } else if duration_ms <= 24 {
+                2
+            } else {
+                5
+            };
+            let mut custom_buf: [i16; 2] = [0, ram_idx]; // [bank=0 (RAM), index]
+            let per = FfPeriodicEffect {
+                waveform: FF_CUSTOM,
+                period: 0,
+                magnitude: 0,
+                offset: 0,
+                phase: 0,
+                envelope: FfEnvelope::default(),
+                _pad: 0,
+                custom_len: custom_buf.len() as u32,
+                custom_data: custom_buf.as_mut_ptr(),
+            };
+            eff.replay.length = 0; // Let CS40L26 DSP play exact native RAM waveform duration
+            eff.u = unsafe { std::mem::transmute::<FfPeriodicEffect, [u64; 4]>(per) };
+            if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0 {
+                uploaded = true;
+                path_used = "FF_CUSTOM_RAM";
+            } else {
+                custom_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            }
+        }
+
+        // 2. Fallback to FF_PERIODIC + FF_SINE (0x5a, 200Hz LRA; Samsung requires mag in 0..=255)
+        if !uploaded {
+            let mag = if is_sec {
+                ((strength_pct.min(100) as u32 * 255) / 100).clamp(32, 255) as u16
+            } else {
+                ((strength_pct.min(100) as u32 * 0x7fff) / 100).max(0x1200) as u16
+            };
+            eff.effect_type = FF_PERIODIC;
+            eff.id = self.effect_id;
+            eff.replay = FfReplay { length: dur, delay: 0 };
+            eff.u = [0u64; 4];
+            eff.u[0] = (FF_SINE as u64) | (5u64 << 16) | ((mag as u64) << 32);
+            uploaded = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0;
+            path_used = if uploaded { "FF_SINE" } else { "FAILED" };
+        }
+
+        // 3. Fallback to FF_RUMBLE for generic Android vibrators
         if !uploaded {
             let periodic_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             let rmag = ((strength_pct.min(100) as u32 * 0xffff) / 100) as u16;
             eff.effect_type = FF_RUMBLE;
             eff.id = self.effect_id;
+            eff.replay = FfReplay { length: dur, delay: 0 };
             eff.u = [0u64; 4];
             eff.u[0] = (rmag as u64) | ((rmag as u64) << 16);
             uploaded = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSFF as _, &mut eff) } == 0;
@@ -503,7 +569,7 @@ impl Haptics {
                 if let Ok(mut f) = OpenOptions::new().create(true).append(true).open("/tmp/meridian.log") {
                     let _ = writeln!(
                         f,
-                        "[meridian] haptics pulse: path={path_used} periodic_errno={periodic_err} rumble_errno={rumble_err} id={}",
+                        "[meridian] haptics pulse: path={path_used} custom_errno={custom_err} periodic_errno={periodic_err} rumble_errno={rumble_err} id={}",
                         eff.id
                     );
                 }
@@ -513,7 +579,7 @@ impl Haptics {
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open("/tmp/meridian.log") {
                 let _ = writeln!(
                     f,
-                    "[meridian] haptics pulse: path={path_used} id={} dur={}ms strength={}%",
+                    "[meridian] haptics pulse: path={path_used} custom_errno={custom_err} id={} dur={}ms strength={}%",
                     eff.id, dur, strength_pct
                 );
             }
@@ -548,5 +614,6 @@ mod tests {
     fn evdev_absinfo_and_ff_sizes_match_linux_abi() {
         assert_eq!(size_of::<InputAbsInfo>(), 24);
         assert_eq!(size_of::<FfEffect>(), 48);
+        assert_eq!(size_of::<FfPeriodicEffect>(), 32);
     }
 }
