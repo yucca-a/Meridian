@@ -129,6 +129,8 @@ pub struct App {
     pub max_scroll_y: f32,
     pub current_dir: PathBuf,
     pub toast: Option<String>,
+    pub toast_set_at: Option<std::time::Instant>,
+    pub last_toast_text: Option<String>,
     pub logs: Vec<String>,
     pub noon_override: Option<NoonAdvice>,
     pub egg_taps: u8,
@@ -202,6 +204,8 @@ impl Default for App {
             max_scroll_y: 1200.0,
             current_dir: PathBuf::from("/sdcard"),
             toast: None,
+            toast_set_at: None,
+            last_toast_text: None,
             logs: Vec::new(),
             noon_override: None,
             egg_taps: 0,
@@ -313,7 +317,7 @@ impl App {
                         self.auto_brightness = !self.auto_brightness;
                         self.settings_dirty = true;
                         self.toast = Some(if self.auto_brightness {
-                            "自动亮度已开启（拖动滑条可叠加偏好）".into()
+                            "自动亮度已开启".into()
                         } else {
                             "自动亮度已关闭".into()
                         });
@@ -1095,6 +1099,17 @@ impl App {
         self.scroll_vel = self.scroll_vel * 0.45 + dy * 0.55;
     }
 
+    pub fn toast_remaining_ms(&self) -> Option<i32> {
+        let t0 = self.toast_set_at?;
+        let elapsed = t0.elapsed();
+        let total = std::time::Duration::from_millis(2200);
+        if elapsed >= total {
+            Some(0)
+        } else {
+            Some((total - elapsed).as_millis() as i32 + 10)
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
         let qp_target = if self.quick_panel_open { 1.0f32 } else { 0.0f32 };
         let qp_moving = !self.qp_dragging && (qp_target - self.qp_anim).abs() > 0.005;
@@ -1107,6 +1122,20 @@ impl App {
     pub fn tick_animation(&mut self, dt_secs: f32) -> bool {
         let mut changed = false;
         let dt = dt_secs.clamp(0.004, 0.05);
+
+        // Track toast auto-dismiss timer (2.2s crisp fade-out)
+        if self.toast != self.last_toast_text {
+            self.last_toast_text = self.toast.clone();
+            self.toast_set_at = self.toast.as_ref().map(|_| std::time::Instant::now());
+        }
+        if let Some(t0) = self.toast_set_at {
+            if t0.elapsed() >= std::time::Duration::from_millis(2200) {
+                self.toast = None;
+                self.last_toast_text = None;
+                self.toast_set_at = None;
+                changed = true;
+            }
+        }
 
         // Smooth unlock fade-out or spring-back on One UI 9 Lock Screen
         if self.screen_locked && !self.lock_dragging {

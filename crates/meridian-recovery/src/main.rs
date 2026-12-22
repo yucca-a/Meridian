@@ -1902,7 +1902,10 @@ fn run() -> Result<()> {
             als.on_manual_adjust(app.brightness_pct);
             app.auto_brightness_bias = als.bias();
         }
-        als.set_active(app.auto_brightness && !app.screen_asleep && app.page != Page::Splash);
+        als.set_active(
+            app.auto_brightness && !app.screen_asleep && app.page != Page::Splash,
+            app.brightness_pct,
+        );
         if !app.screen_asleep && app.page != Page::Splash {
             let (maybe_pct, first_lux) = als.tick(dt_secs);
             if let Some(lux) = first_lux {
@@ -2158,13 +2161,16 @@ fn run() -> Result<()> {
             boost.maybe_relax();
             // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup;
             // long timeout lets Qualcomm LPM enter C4 / cluster power collapse cleanly)
-            let wait_ms = if als.is_gliding() {
+            let mut wait_ms = if als.is_gliding() {
                 33
             } else if app.auto_brightness && als.is_available() && !app.screen_asleep {
                 350
             } else {
                 1000
             };
+            if let Some(rem) = app.toast_remaining_ms() {
+                wait_ms = wait_ms.min(rem.max(15));
+            }
             input.wait_events(wait_ms);
         } else if !dirty && app.page == Page::Splash {
             input.wait_events(40);

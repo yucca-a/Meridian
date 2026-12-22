@@ -110,7 +110,7 @@ impl AlsController {
         self.bias
     }
 
-    pub fn set_active(&mut self, enable: bool) {
+    pub fn set_active(&mut self, enable: bool, current_ui_pct: u8) {
         if self.active == enable {
             return;
         }
@@ -119,9 +119,15 @@ impl AlsController {
             let _ = std::fs::write(dir.join("als_enable"), if enable { "1" } else { "0" });
         }
         if enable {
-            // Sample promptly after enabling
-            self.last_sample = Instant::now() - Duration::from_secs(5);
+            // Anchor seamlessly at current UI brightness and wait 300ms for TSL2585 first
+            // integration cycle so we NEVER dip to 0-lux / 6% and bounce back!
+            let cur = (current_ui_pct.clamp(1, 100)) as f32;
+            self.current_pct = cur;
+            self.target_pct = cur;
+            self.last_applied_pct = current_ui_pct.clamp(1, 100);
+            self.last_sample = Instant::now();
             self.has_reading = false;
+            self.drift_since = None;
         }
     }
 
@@ -198,7 +204,11 @@ impl AlsController {
                 if !self.has_reading {
                     self.has_reading = true;
                     self.stable_lux = lux;
-                    self.target_pct = (Self::lux_to_base_pct(lux) + self.bias).clamp(2.0, 100.0);
+                    // Anchor bias to current brightness on enable so toggling Auto ON keeps
+                    // brightness completely steady, then smoothly adapts as ambient light changes.
+                    let base = Self::lux_to_base_pct(lux);
+                    self.bias = (self.current_pct - base).clamp(-40.0, 40.0);
+                    self.target_pct = self.current_pct;
                     self.drift_since = None;
                 } else {
                     let ratio = (lux + 2.0) / (self.stable_lux + 2.0);
