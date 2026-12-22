@@ -311,6 +311,19 @@ impl AndroidBackend {
         candidates.sort();
         candidates.into_iter().next()
     }
+
+    fn canonical_mp(mp: &str) -> String {
+        std::fs::canonicalize(mp)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| mp.to_string())
+    }
+
+    fn is_mp_mounted(mounts: &str, mp: &str) -> bool {
+        let canon = Self::canonical_mp(mp);
+        mounts.lines().any(|l| {
+            matches!(l.split_whitespace().nth(1), Some(m) if m == mp || m == canon.as_str())
+        })
+    }
 }
 
 impl PlatformBackend for AndroidBackend {
@@ -325,7 +338,7 @@ impl PlatformBackend for AndroidBackend {
 
     fn partitions(&self) -> Vec<PartitionEntry> {
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        let is_mounted = |mp: &str| mounts.lines().any(|l| l.split_whitespace().nth(1) == Some(mp));
+        let is_mounted = |mp: &str| Self::is_mp_mounted(&mounts, mp);
         vec![
             PartitionEntry {
                 name: "Data".into(),
@@ -371,32 +384,37 @@ impl PlatformBackend for AndroidBackend {
 
     fn toggle_mount(&mut self, mount_point: &str) -> Result<bool> {
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        let currently = mounts.lines().any(|l| l.split_whitespace().nth(1) == Some(mount_point));
+        let target_mp = Self::canonical_mp(mount_point);
+        let currently = Self::is_mp_mounted(&mounts, mount_point);
         if currently {
             if mount_point == "/data" {
                 let _ = Command::new("umount").arg("/sdcard").status();
+                if Self::is_mp_mounted(&mounts, "/cache") {
+                    let _ = Command::new("umount").arg(&Self::canonical_mp("/cache")).status();
+                }
             }
-            let st = Command::new("umount").arg(mount_point).status()?;
+            let st = Command::new("umount").arg(&target_mp).status()?;
             if !st.success() {
-                anyhow::bail!("umount {mount_point} 失败 ({st})");
+                anyhow::bail!("umount {target_mp} 失败 ({st})");
             }
             return Ok(false);
         }
 
-        let _ = std::fs::create_dir_all(mount_point);
+        let _ = std::fs::create_dir_all(&target_mp);
         if mount_point == "/usb_otg" {
+            unlock_samsung_usb_host();
             let Some(dev) = Self::find_usb_otg_block() else {
-                anyhow::bail!("未检测到 USB-OTG 存储设备 (/dev/block/sd*)");
+                anyhow::bail!("未检测到 USB-OTG 存储设备（若刚插入请拔插一次重试）");
             };
-            for fs in ["exfat", "vfat", "ext4", "f2fs", "ntfs"] {
-                if let Ok(st) = Command::new("mount").args(["-t", fs, &dev, mount_point]).status() {
+            for fs in ["exfat", "sdfat", "vfat", "ext4", "f2fs", "ntfs3"] {
+                if let Ok(st) = Command::new("mount").args(["-t", fs, &dev, &target_mp]).status() {
                     if st.success() {
-                        log_line(&format!("mounted USB-OTG {dev} ({fs}) -> {mount_point}"));
+                        log_line(&format!("mounted USB-OTG {dev} ({fs}) -> {target_mp}"));
                         return Ok(true);
                     }
                 }
             }
-            if let Ok(st) = Command::new("mount").args([&dev, mount_point]).status() {
+            if let Ok(st) = Command::new("mount").args([&dev, &target_mp]).status() {
                 if st.success() {
                     return Ok(true);
                 }
@@ -412,7 +430,7 @@ impl PlatformBackend for AndroidBackend {
             _ => &[],
         };
         for &(fs, dev) in direct {
-            if let Ok(st) = Command::new("mount").args(["-t", fs, dev, mount_point]).status() {
+            if let Ok(st) = Command::new("mount").args(["-t", fs, dev, &target_mp]).status() {
                 if st.success() {
                     if mount_point == "/data" && Path::new("/data/media/0").is_dir() {
                         let _ = std::fs::create_dir_all("/sdcard");
@@ -422,9 +440,9 @@ impl PlatformBackend for AndroidBackend {
                 }
             }
         }
-        let status = Command::new("mount").arg(mount_point).status()?;
+        let status = Command::new("mount").arg(&target_mp).status()?;
         if !status.success() {
-            anyhow::bail!("mount {mount_point} 失败 ({status})");
+            anyhow::bail!("mount {target_mp} 失败 ({status})");
         }
         Ok(true)
     }
@@ -796,7 +814,7 @@ impl PlatformBackend for AndroidBackend {
 
     fn fsck_partition(&mut self, mount_point: &str) -> Result<String> {
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        if mounts.lines().any(|l| l.split_whitespace().nth(1) == Some(mount_point)) {
+        if Self::is_mp_mounted(&mounts, mount_point) {
             anyhow::bail!("{mount_point} 当前已挂载，请先在上方关闭挂载开关再执行检查修复");
         }
         let (dev, tools): (&str, &[(&str, &[&str])]) = match mount_point {
@@ -1712,9 +1730,34 @@ fn save_persisted_settings(app: &App) {
     }
 }
 
+/// Unlock Samsung's USB Secure Lock (`usb_sl`) in Recovery so Type-C USB-OTG host mode
+/// is not blocked by `usb_notify` (`SKY_DEFAULT` -> `SUNNY_WORK_MODE` = `USB_NOTIFY_UNLOCK`).
+fn unlock_samsung_usb_host() {
+    let sl_path = Path::new("/sys/class/usb_notify/usb_control/usb_sl");
+    if sl_path.exists() {
+        let cur = std::fs::read_to_string(sl_path).unwrap_or_default();
+        if cur.trim() != "SUNNY_WORK_MODE" {
+            if std::fs::write(sl_path, "SUNNY_WORK_MODE").is_ok() {
+                log_line(&format!(
+                    "unlocked Samsung USB Host (usb_sl: {} -> SUNNY_WORK_MODE)",
+                    cur.trim()
+                ));
+            }
+        }
+    }
+    let dis_path = Path::new("/sys/class/usb_notify/usb_control/disable");
+    if dis_path.exists() {
+        let cur = std::fs::read_to_string(dis_path).unwrap_or_default();
+        if cur.trim() != "OFF" {
+            let _ = std::fs::write(dis_path, "OFF");
+        }
+    }
+}
+
 fn run() -> Result<()> {
     log_line("Meridian Recovery v0.6.5 starting (AGPL-3.0)");
     configure_cpu_power_management();
+    unlock_samsung_usb_host();
     clear_bcb_misc();
     sync_qualcomm_rtc_clock();
     auto_mount_data();
