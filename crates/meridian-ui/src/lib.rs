@@ -227,7 +227,9 @@ pub struct App {
     pub page_scroll_stack: Vec<f32>,
     pub page_snap_stack: Vec<Vec<u8>>, // Saved parent page snapshots for live 1:1 Predictive Back
     pub page_trans_snap: Option<Vec<u8>>,
-    pub page_trans_new_snap: Option<Vec<u8>>, // Cached incoming page frame for zero-redraw 120Hz transitions!
+    pub page_trans_new_buf: Vec<u8>, // Reusable incoming page buffer (zero 18MB heap alloc on Frame 0!)
+    pub page_trans_new_ready: bool,
+    pub page_trans_first_tick: bool, // Prevents Frame-0 dt spike from skipping first 55% of slide!
     pub page_trans_dir: i8, // +1 push, -1 pop, 0 idle
     pub page_trans_prog: f32,
     pub last_asleep_tap: Option<std::time::Instant>,
@@ -332,7 +334,9 @@ impl Default for App {
             page_scroll_stack: Vec::new(),
             page_snap_stack: Vec::new(),
             page_trans_snap: None,
-            page_trans_new_snap: None,
+            page_trans_new_buf: Vec::new(),
+            page_trans_new_ready: false,
+            page_trans_first_tick: false,
             page_trans_dir: 0,
             page_trans_prog: 1.0,
             last_asleep_tap: None,
@@ -1422,8 +1426,9 @@ impl App {
                 self.navigate_back(backend);
                 // Seamlessly continue the Pop slide-out from the finger's live release position!
                 if self.page_trans_dir < 0 {
-                    // Invert cubic ease-out: 1 - (1 - p)^3 = frac => p = 1 - (1 - frac)^(1/3)
-                    self.page_trans_prog = (1.0 - (1.0 - current_split_frac).cbrt()).clamp(0.0, 0.9);
+                    // Invert quartic ease-out: 1 - (1 - p)^4 = frac => p = 1 - (1 - frac)^0.25
+                    self.page_trans_prog = (1.0 - (1.0 - current_split_frac).powf(0.25)).clamp(0.0, 0.9);
+                    self.page_trans_first_tick = false;
                 }
                 if self.haptic_enabled {
                     backend.vibrate(self.haptic_pct.min(50), 12);
@@ -1551,14 +1556,24 @@ impl App {
             }
         }
 
-        // Smooth 120Hz One UI 9 Page Push/Pop transition (~210ms)
+        // Smooth 120Hz One UI 9 Page Push/Pop transition (300ms quartic ease-out, zero Frame-0 dt jump!)
         if self.page_trans_dir != 0 {
-            self.page_trans_prog += dt / 0.21;
+            if self.page_trans_first_tick {
+                // First frame after tap/release: hold near start so Frame-0 render latency never eats 50% of slide
+                self.page_trans_first_tick = false;
+                if self.page_trans_prog < 0.01 {
+                    self.page_trans_prog = 0.01;
+                }
+            } else {
+                // Cap per-frame step to 16ms so a cold CPU ramp frame never causes a visible teleport
+                let step_dt = dt.min(0.016);
+                self.page_trans_prog += step_dt / 0.30;
+            }
             if self.page_trans_prog >= 1.0 {
                 self.page_trans_prog = 1.0;
                 self.page_trans_dir = 0;
                 self.page_trans_snap = None;
-                self.page_trans_new_snap = None;
+                self.page_trans_new_ready = false;
             }
             changed = true;
         }
@@ -1580,7 +1595,8 @@ impl App {
     fn start_page_transition(&mut self, dir: i8) {
         if !self.prev_frame_buf.is_empty() && self.page != Page::Splash {
             self.page_trans_snap = Some(self.prev_frame_buf.clone());
-            self.page_trans_new_snap = None;
+            self.page_trans_new_ready = false;
+            self.page_trans_first_tick = true;
             self.page_trans_dir = dir;
             self.page_trans_prog = 0.0;
         }
@@ -1588,9 +1604,13 @@ impl App {
 
     /// Zero-redraw 120Hz One UI 9 Push/Pop composite (~2.0ms/frame!).
     fn composite_page_transition(&self, pixmap: &mut Pixmap) {
-        let (Some(old_snap), Some(new_snap)) = (&self.page_trans_snap, &self.page_trans_new_snap) else {
+        let Some(old_snap) = &self.page_trans_snap else {
             return;
         };
+        if !self.page_trans_new_ready {
+            return;
+        }
+        let new_snap = &self.page_trans_new_buf;
         let w = pixmap.width() as usize;
         let h = pixmap.height() as usize;
         let dst = pixmap.data_mut();
@@ -1598,7 +1618,8 @@ impl App {
             return;
         }
         let p = self.page_trans_prog.clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - p).powi(3);
+        // Authentic Samsung One UI 9 silky quartic ease-out curve (smooth long deceleration tail)
+        let ease = 1.0 - (1.0 - p).powi(4);
         let row_bytes = w * 4;
 
         if self.page_trans_dir > 0 {
@@ -2121,7 +2142,8 @@ impl App {
         let page_trans_fast = !locked_opaque
             && !qp_active
             && self.page_trans_dir != 0
-            && self.page_trans_new_snap.as_ref().map(|b| b.len() == pixmap.data().len()).unwrap_or(false);
+            && self.page_trans_new_ready
+            && self.page_trans_new_buf.len() == pixmap.data().len();
 
         if !locked_opaque && !live_edge_fast && !page_trans_fast && (!qp_active || self.qp_backdrop.is_none()) {
             let mut c = Canvas::new(pixmap, fonts);
@@ -2159,8 +2181,13 @@ impl App {
         // Composite 120Hz One UI 9 Page Push/Pop OR Live 1:1 Predictive Edge-Back (both zero-redraw fast paths!)
         if !locked_opaque && !qp_active {
             if self.page_trans_dir != 0 {
-                if self.page_trans_new_snap.is_none() {
-                    self.page_trans_new_snap = Some(pixmap.data().to_vec());
+                if !self.page_trans_new_ready {
+                    let src = pixmap.data();
+                    if self.page_trans_new_buf.len() != src.len() {
+                        self.page_trans_new_buf.resize(src.len(), 0);
+                    }
+                    self.page_trans_new_buf.copy_from_slice(src);
+                    self.page_trans_new_ready = true;
                 }
                 self.composite_page_transition(pixmap);
             } else if live_edge_fast {
