@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -78,6 +79,70 @@ def _patch_header_permissive(header_path: Path) -> None:
         header_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _patch_fstab_bytes(data: bytes, *, avb: bool, decrypt: bool) -> bytes:
+    """Strip AVB / fileencryption fs_mgr flags from fstab.* identically to Meridian OS."""
+    def _repl(match: re.Match[bytes]) -> bytes:
+        flags = match.group(4).split(b",")
+        remove = {b"avb", b"avb_keys", b"verify", b"verifyatboot"} if avb else set()
+        if decrypt and match.group(2) == b"/data":
+            remove |= {
+                b"fileencryption",
+                b"metadata_encryption",
+                b"forceencrypt",
+                b"forcefdeorfbe",
+                b"keydirectory",
+                b"wrappedkey",
+                b"inlinecrypt_optimized",
+            }
+        keep = [f for f in flags if f.partition(b"=")[0] not in remove]
+        return match.group(1) + match.group(2) + match.group(3) + (b",".join(keep) or b"defaults")
+
+    return re.sub(
+        rb"(?m)^([ \t]*[^#\s]+[ \t]+)(\S+)([ \t]+\S+[ \t]+\S+[ \t]+)([^\s#]+)",
+        _repl,
+        data,
+    )
+
+
+def _patch_cpio_fstabs(magiskboot: Path, cpio_path: Path, work: Path, *, avb: bool, decrypt: bool) -> int:
+    if not (avb or decrypt) or not cpio_path.is_file():
+        return 0
+    raw = cpio_path.read_bytes()
+    pos = 0
+    updates: list[str] = []
+    idx = 0
+    while raw[pos:pos + 6] == b"070701":
+        hdr = raw[pos + 6:pos + 110]
+        fields = [int(hdr[i:i + 8], 16) for i in range(0, 104, 8)]
+        nstart = pos + 110
+        name = raw[nstart:nstart + fields[11] - 1].decode("utf-8", errors="ignore")
+        dstart = (nstart + fields[11] + 3) & ~3
+        dend = dstart + fields[6]
+        if dend > len(raw):
+            break
+        if name == "TRAILER!!!":
+            break
+        base = Path(name).name
+        is_reg = (fields[1] >> 12) == 8
+        if is_reg and (base == "recovery.fstab" or base.startswith("fstab.")):
+            orig = raw[dstart:dend]
+            patched = _patch_fstab_bytes(orig, avb=avb, decrypt=decrypt)
+            if patched != orig:
+                tmp_f = work / f"fstab-patched-{idx}"
+                tmp_f.write_bytes(patched)
+                mode = fields[1] & 0o7777
+                updates.append(f"add {mode:o} {name} {tmp_f}")
+                print(
+                    f"[meridian] Patched {cpio_path.name}:{name} (avb={avb}, decrypt={decrypt})",
+                    flush=True,
+                )
+                idx += 1
+        pos = (dend + 3) & ~3
+    if updates:
+        _run([str(magiskboot), "cpio", str(cpio_path), *updates], cwd=work)
+    return len(updates)
+
+
 def _run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
     print(f"+ {' '.join(cmd)}", flush=True)
     return subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=check)
@@ -94,6 +159,9 @@ def pack_recovery(
     label: str,
     image_name: str = "recovery.img",
     firmware_dir: Path | None = None,
+    patch_avb: bool = False,
+    decrypt: bool = False,
+    variant_suffix: str = "",
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="meridian-pack-") as tmp:
@@ -128,6 +196,11 @@ def pack_recovery(
         # edits can prevent Samsung One UI 7/8 system boot). Only patch classic recovery.img header.
         if not is_vendor_boot:
             _patch_header_permissive(work / "header")
+        else:
+            # Patch platform ramdisk fstab.* (AVB / optional decrypt) so custom ROMs boot cleanly
+            plat_cpio = work / "vendor_ramdisk" / "ramdisk.cpio"
+            _patch_cpio_fstabs(magiskboot, plat_cpio, work, avb=patch_avb, decrypt=decrypt)
+            _patch_cpio_fstabs(magiskboot, ramdisk, work, avb=patch_avb, decrypt=decrypt)
 
         # Patch prop.default / system/etc/prop.default for root ADB if present
         for prop_entry in ("prop.default", "default.prop", "system/etc/prop.default"):
@@ -213,7 +286,8 @@ def pack_recovery(
         out_img = out_dir / image_name
         _run([str(magiskboot), "repack", str(stock_copy), str(out_img)], cwd=work)
 
-        tar_name = f"Meridian-{label}-{codename}-AP-Odin.tar"
+        suf = f"-{variant_suffix}" if variant_suffix else ""
+        tar_name = f"Meridian-{label}-{codename}{suf}-AP-Odin.tar"
         tar_path = out_dir / tar_name
         with tarfile.open(tar_path, "w", format=tarfile.USTAR_FORMAT) as tf:
             tf.add(out_img, arcname=image_name)
@@ -238,6 +312,9 @@ def main() -> int:
     parser.add_argument("--font", required=True, help="Path to TTF/OTF/TTC font file")
     parser.add_argument("--magiskboot", default="magiskboot", help="Path to magiskboot binary")
     parser.add_argument("--firmware-dir", default="", help="Optional directory of device firmware blobs (e.g. cs40l26*) to bundle into /vendor/firmware")
+    parser.add_argument("--patch-avb", action="store_true", help="Strip AVB/dm-verity flags from vendor_boot fstab.*")
+    parser.add_argument("--decrypt", action="store_true", help="Strip /data fileencryption flags from vendor_boot fstab.*")
+    parser.add_argument("--variant-suffix", default="", help="Optional suffix in output tar filename (e.g. Encrypted / Decrypted)")
     parser.add_argument("--out-dir", required=True, help="Output directory")
     args = parser.parse_args()
 
@@ -263,6 +340,9 @@ def main() -> int:
             label=label,
             image_name=image_name,
             firmware_dir=firmware_dir,
+            patch_avb=args.patch_avb,
+            decrypt=args.decrypt,
+            variant_suffix=args.variant_suffix,
         )
     elif args.base_tar:
         with tempfile.TemporaryDirectory(prefix="meridian-base-") as tmp:
@@ -284,6 +364,9 @@ def main() -> int:
                 label=label,
                 image_name=image_name,
                 firmware_dir=firmware_dir,
+                patch_avb=args.patch_avb,
+                decrypt=args.decrypt,
+                variant_suffix=args.variant_suffix,
             )
     else:
         with tempfile.TemporaryDirectory(prefix="meridian-fus-") as tmp:
@@ -300,6 +383,9 @@ def main() -> int:
                 label=label,
                 image_name=image_name,
                 firmware_dir=firmware_dir,
+                patch_avb=args.patch_avb,
+                decrypt=args.decrypt,
+                variant_suffix=args.variant_suffix,
             )
     return 0
 

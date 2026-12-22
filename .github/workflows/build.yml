@@ -119,17 +119,36 @@ jobs:
         env:
           TARGET_DEVICE: ${{ github.event.inputs.device || 'dm3q' }}
         run: |
-          EXTRA_ARGS=""
-          if [ -f /tmp/base.tar ]; then
-            EXTRA_ARGS="--base-tar /tmp/base.tar"
+          if [ "$TARGET_DEVICE" = "pa1q" ] || [ "$TARGET_DEVICE" = "pa2q" ] || [ "$TARGET_DEVICE" = "pa3q" ]; then
+            # S25 vendor_boot v4 shares platform fstab with Android OS: emit both Encrypted (AVB-off)
+            # and Decrypted (AVB-off + no fileencryption) Odin tars to match Meridian OS releases.
+            python3 scripts/pack_meridian_recovery.py \
+              --device "$TARGET_DEVICE" \
+              --patch-avb --variant-suffix Encrypted \
+              --meridian-bin target/aarch64-unknown-linux-musl/release/meridian-recovery \
+              --font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
+              --magiskboot /usr/local/bin/magiskboot \
+              --out-dir dist
+            python3 scripts/pack_meridian_recovery.py \
+              --device "$TARGET_DEVICE" \
+              --patch-avb --decrypt --variant-suffix Decrypted \
+              --meridian-bin target/aarch64-unknown-linux-musl/release/meridian-recovery \
+              --font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
+              --magiskboot /usr/local/bin/magiskboot \
+              --out-dir dist
+          else
+            EXTRA_ARGS=""
+            if [ -f /tmp/base.tar ]; then
+              EXTRA_ARGS="--base-tar /tmp/base.tar"
+            fi
+            python3 scripts/pack_meridian_recovery.py \
+              --device "$TARGET_DEVICE" \
+              $EXTRA_ARGS \
+              --meridian-bin target/aarch64-unknown-linux-musl/release/meridian-recovery \
+              --font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
+              --magiskboot /usr/local/bin/magiskboot \
+              --out-dir dist
           fi
-          python3 scripts/pack_meridian_recovery.py \
-            --device "$TARGET_DEVICE" \
-            $EXTRA_ARGS \
-            --meridian-bin target/aarch64-unknown-linux-musl/release/meridian-recovery \
-            --font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
-            --magiskboot /usr/local/bin/magiskboot \
-            --out-dir dist
           ls -lh dist/
 
       - name: Upload Odin package artifact
