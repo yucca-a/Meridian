@@ -4122,7 +4122,7 @@ impl App {
             };
 
             let kb_w = screen_w - kb_pad_x * 2.0;
-            let draw_row = |ui: &mut App, c: &mut Canvas, r_idx: usize, row: &[&str], inset: f32| {
+            let draw_row = |ui: &mut App, c: &mut Canvas, r_idx: usize, row: &[&'static str], inset: f32| {
                 let ky = kb_top + kb_pad_top + r_idx as f32 * (key_h + gap);
                 let rw = kb_w - inset * 2.0;
                 let kw = (rw - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
