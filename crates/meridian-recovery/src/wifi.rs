@@ -1,15 +1,21 @@
 //! Clean-room Universal Linux Wi-Fi manager for Meridian Recovery.
 //! Dynamically maps & mounts the device's own read-only `vendor_dlkm` / `vendor` / firmware
 //! partitions via `lptools`, loads the matching Wi-Fi kernel modules (`qca_cld3`, `cnss2`,
-//! `bcmdhd`, `wlan_drv_gen4m`, etc.) with zero per-device ramdisk bloat, and drives `wlan0`.
+//! `bcmdhd`, `wlan_drv_gen4m`, etc.) with zero per-device ramdisk bloat, brings up `wlan0`
+//! via native Linux ioctls, drives static `wpa_supplicant`/`wpa_cli`, and acquires IPv4 via
+//! a pure-Rust DHCPv4 client (zero `ip`/`ifconfig`/`udhcpc` dependency).
 
 use anyhow::{bail, Result};
 use meridian_core::{WifiNetwork, WifiStatus};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const WPA_CTRL_DIR: &str = "/tmp/wpa_ctrl";
+const WPA_CONF_PATH: &str = "/tmp/meridian_wpa.conf";
 
 fn wifi_log(msg: &str) {
     let line = format!("[meridian] wifi: {msg}\n");
@@ -33,7 +39,7 @@ fn find_wlan_iface() -> Option<String> {
 }
 
 fn find_bin(name: &str) -> Option<PathBuf> {
-    for dir in ["/system/bin", "/sbin", "/vendor/bin", "/vendor/bin/hw", "/bin"] {
+    for dir in ["/system/bin", "/sbin", "/bin", "/tmp"] {
         let p = Path::new(dir).join(name);
         if p.exists() {
             return Some(p);
@@ -166,6 +172,287 @@ fn insmod_if_match(all_kos: &[PathBuf], patterns: &[&str]) -> Vec<String> {
     loaded
 }
 
+#[cfg(target_os = "linux")]
+fn iface_up(iface: &str) -> Result<()> {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if fd < 0 {
+            bail!("socket(AF_INET) failed");
+        }
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        let bytes = iface.as_bytes();
+        let len = bytes.len().min(libc::IFNAMSIZ - 1);
+        for i in 0..len {
+            ifr.ifr_name[i] = bytes[i] as libc::c_char;
+        }
+        if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifr) < 0 {
+            libc::close(fd);
+            bail!("SIOCGIFFLAGS({iface}) failed");
+        }
+        ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        let rc = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &mut ifr);
+        libc::close(fd);
+        if rc < 0 {
+            bail!("SIOCSIFFLAGS({iface}, IFF_UP) failed");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn iface_up(_iface: &str) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn iface_ipv4(iface: &str) -> Option<String> {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if fd < 0 {
+            return None;
+        }
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        let bytes = iface.as_bytes();
+        let len = bytes.len().min(libc::IFNAMSIZ - 1);
+        for i in 0..len {
+            ifr.ifr_name[i] = bytes[i] as libc::c_char;
+        }
+        let rc = libc::ioctl(fd, libc::SIOCGIFADDR as _, &mut ifr);
+        libc::close(fd);
+        if rc < 0 {
+            return None;
+        }
+        let sa: libc::sockaddr_in = *(&ifr.ifr_ifru.ifru_addr as *const libc::sockaddr as *const libc::sockaddr_in);
+        let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+        if ip.is_unspecified() {
+            None
+        } else {
+            Some(ip.to_string())
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn iface_ipv4(_iface: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn configure_ipv4(iface: &str, ip: Ipv4Addr, mask: Ipv4Addr, gw: Option<Ipv4Addr>, dns: Option<Ipv4Addr>) -> Result<()> {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if fd < 0 {
+            bail!("socket(AF_INET) failed");
+        }
+        let make_sa = |addr: Ipv4Addr| -> libc::sockaddr {
+            let mut sin: libc::sockaddr_in = std::mem::zeroed();
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_addr.s_addr = u32::from(addr).to_be();
+            *(&sin as *const libc::sockaddr_in as *const libc::sockaddr)
+        };
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        let bytes = iface.as_bytes();
+        let len = bytes.len().min(libc::IFNAMSIZ - 1);
+        for i in 0..len {
+            ifr.ifr_name[i] = bytes[i] as libc::c_char;
+        }
+        ifr.ifr_ifru.ifru_addr = make_sa(ip);
+        if libc::ioctl(fd, libc::SIOCSIFADDR as _, &mut ifr) < 0 {
+            libc::close(fd);
+            bail!("SIOCSIFADDR failed");
+        }
+        ifr.ifr_ifru.ifru_netmask = make_sa(mask);
+        let _ = libc::ioctl(fd, libc::SIOCSIFNETMASK as _, &mut ifr);
+
+        if let Some(gateway) = gw {
+            let mut rt: libc::rtentry = std::mem::zeroed();
+            rt.rt_dst = make_sa(Ipv4Addr::UNSPECIFIED);
+            rt.rt_genmask = make_sa(Ipv4Addr::UNSPECIFIED);
+            rt.rt_gateway = make_sa(gateway);
+            rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
+            let mut dev_buf = [0u8; 32];
+            let dlen = bytes.len().min(31);
+            dev_buf[..dlen].copy_from_slice(&bytes[..dlen]);
+            rt.rt_dev = dev_buf.as_mut_ptr() as *mut libc::c_char;
+            let _ = libc::ioctl(fd, libc::SIOCADDRT as _, &mut rt);
+        }
+        libc::close(fd);
+    }
+    if let Some(d) = dns {
+        let _ = std::fs::write("/etc/resolv.conf", format!("nameserver {d}\nnameserver 8.8.8.8\n"));
+        let _ = std::fs::write("/tmp/resolv.conf", format!("nameserver {d}\nnameserver 8.8.8.8\n"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_ipv4(_iface: &str, _ip: Ipv4Addr, _mask: Ipv4Addr, _gw: Option<Ipv4Addr>, _dns: Option<Ipv4Addr>) -> Result<()> {
+    Ok(())
+}
+
+fn read_mac_bytes(iface: &str) -> [u8; 6] {
+    let mut mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    if let Ok(s) = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")) {
+        let parts: Vec<u8> = s
+            .trim()
+            .split(':')
+            .filter_map(|h| u8::from_str_radix(h, 16).ok())
+            .collect();
+        if parts.len() == 6 {
+            mac.copy_from_slice(&parts);
+        }
+    }
+    mac
+}
+
+fn parse_dhcp_options(pkt: &[u8]) -> (u8, Option<Ipv4Addr>, Option<Ipv4Addr>, Option<Ipv4Addr>, Option<Ipv4Addr>) {
+    let mut msg_type = 0u8;
+    let mut server_id = None;
+    let mut mask = None;
+    let mut router = None;
+    let mut dns = None;
+    if pkt.len() < 240 || &pkt[236..240] != &[99, 130, 83, 99] {
+        return (0, None, None, None, None);
+    }
+    let mut i = 240;
+    while i < pkt.len() {
+        let opt = pkt[i];
+        if opt == 255 {
+            break;
+        }
+        if opt == 0 {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= pkt.len() {
+            break;
+        }
+        let len = pkt[i + 1] as usize;
+        if i + 2 + len > pkt.len() {
+            break;
+        }
+        let val = &pkt[i + 2..i + 2 + len];
+        match opt {
+            53 if len >= 1 => msg_type = val[0],
+            54 if len >= 4 => server_id = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+            1 if len >= 4 => mask = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+            3 if len >= 4 => router = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+            6 if len >= 4 => dns = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+            _ => {}
+        }
+        i += 2 + len;
+    }
+    (msg_type, server_id, mask, router, dns)
+}
+
+/// Pure-Rust minimal DHCPv4 client (DISCOVER -> OFFER -> REQUEST -> ACK).
+fn dhcpv4_acquire(iface: &str) -> Result<Ipv4Addr> {
+    let mac = read_mac_bytes(iface);
+    let sock = UdpSocket::bind("0.0.0.0:68")?;
+    sock.set_broadcast(true)?;
+    sock.set_read_timeout(Some(Duration::from_millis(1800)))?;
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        let mut dev = [0u8; 32];
+        let b = iface.as_bytes();
+        let n = b.len().min(31);
+        dev[..n].copy_from_slice(&b[..n]);
+        let _ = libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            dev.as_ptr() as *const libc::c_void,
+            (n + 1) as libc::socklen_t,
+        );
+    }
+
+    let xid = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u32)
+        ^ 0x4d45_5244;
+
+    let build_pkt = |msg_type: u8, req_ip: Option<Ipv4Addr>, srv_ip: Option<Ipv4Addr>| -> Vec<u8> {
+        let mut p = vec![0u8; 300];
+        p[0] = 1; // BOOTREQUEST
+        p[1] = 1; // Ethernet
+        p[2] = 6; // HLEN
+        p[4..8].copy_from_slice(&xid.to_be_bytes());
+        p[10] = 0x80; // Broadcast flag
+        p[28..34].copy_from_slice(&mac);
+        p[236..240].copy_from_slice(&[99, 130, 83, 99]); // Magic cookie
+        let mut o = 240;
+        p[o..o + 3].copy_from_slice(&[53, 1, msg_type]);
+        o += 3;
+        if let Some(ip) = req_ip {
+            p[o..o + 2].copy_from_slice(&[50, 4]);
+            p[o + 2..o + 6].copy_from_slice(&ip.octets());
+            o += 6;
+        }
+        if let Some(srv) = srv_ip {
+            p[o..o + 2].copy_from_slice(&[54, 4]);
+            p[o + 2..o + 6].copy_from_slice(&srv.octets());
+            o += 6;
+        }
+        p[o..o + 5].copy_from_slice(&[55, 3, 1, 3, 6]); // Param request: mask, router, dns
+        o += 5;
+        p[o] = 255;
+        p
+    };
+
+    let mut offered_ip = None;
+    let mut server_ip = None;
+    let mut buf = [0u8; 1500];
+
+    for _attempt in 0..3 {
+        let disc = build_pkt(1, None, None);
+        let _ = sock.send_to(&disc, "255.255.255.255:67");
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(2) {
+            if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                if n >= 244 && buf[0] == 2 && buf[4..8] == xid.to_be_bytes() {
+                    let (mt, sid, _, _, _) = parse_dhcp_options(&buf[..n]);
+                    if mt == 2 {
+                        offered_ip = Some(Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]));
+                        server_ip = sid;
+                        break;
+                    }
+                }
+            }
+        }
+        if offered_ip.is_some() {
+            break;
+        }
+    }
+
+    let Some(yiaddr) = offered_ip else {
+        bail!("DHCP 未收到 Offer");
+    };
+
+    for _attempt in 0..3 {
+        let req = build_pkt(3, Some(yiaddr), server_ip);
+        let _ = sock.send_to(&req, "255.255.255.255:67");
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(2) {
+            if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                if n >= 244 && buf[0] == 2 && buf[4..8] == xid.to_be_bytes() {
+                    let (mt, _, mask, router, dns) = parse_dhcp_options(&buf[..n]);
+                    if mt == 5 {
+                        let ip = Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]);
+                        let m = mask.unwrap_or(Ipv4Addr::new(255, 255, 255, 0));
+                        configure_ipv4(iface, ip, m, router, dns)?;
+                        wifi_log(&format!("DHCP ACK: ip={ip} mask={m} gw={router:?} dns={dns:?}"));
+                        return Ok(ip);
+                    }
+                }
+            }
+        }
+    }
+    bail!("DHCP 未收到 ACK")
+}
+
 /// Universally bootstrap Wi-Fi by read-only mounting the device's own `vendor_dlkm` / `vendor` /
 /// firmware partitions and loading its matching Wi-Fi kernel modules.
 pub fn bootstrap_wifi_driver() -> String {
@@ -178,7 +465,6 @@ pub fn bootstrap_wifi_driver() -> String {
     let dlkm_ok = map_and_mount_logical("vendor_dlkm", "/vendor_dlkm");
     let vendor_ok = map_and_mount_logical("vendor", "/vendor");
 
-    // Mount modem/apnhlos firmware partition (Samsung Qualcomm uses apnhlos or modem)
     let mut fw_ok = is_mounted("/vendor/firmware_mnt");
     if !fw_ok {
         for dev in [
@@ -199,7 +485,18 @@ pub fn bootstrap_wifi_driver() -> String {
         &["ext4", "f2fs"],
     );
 
-    // 2. Collect .ko modules from mounted vendor_dlkm / vendor / ramdisk
+    // 2. Point kernel firmware loader to /vendor/firmware if Wi-Fi firmware lives there
+    // (Critical on Snapdragon 8 Gen 2/3/Elite: kiwi/amss20.bin lives in /vendor/firmware/kiwi/)
+    let vendor_fw_present = Path::new("/vendor/firmware/kiwi").is_dir()
+        || Path::new("/vendor/firmware/wlan").is_dir()
+        || Path::new("/vendor/firmware/qca6490").is_dir();
+    if vendor_fw_present {
+        if std::fs::write("/sys/module/firmware_class/parameters/path", "/vendor/firmware").is_ok() {
+            wifi_log("set firmware_class.path = /vendor/firmware");
+        }
+    }
+
+    // 3. Collect .ko modules from mounted vendor_dlkm / vendor / ramdisk
     let mut kos = Vec::new();
     for root in [
         "/vendor_dlkm/lib/modules",
@@ -213,7 +510,7 @@ pub fn bootstrap_wifi_driver() -> String {
         kos.len()
     ));
 
-    // 3. Load Wi-Fi dependency stack in order (Qualcomm CNSS/WCN, Broadcom, MediaTek)
+    // 4. Load Wi-Fi dependency stack in order (Qualcomm CNSS/WCN, Broadcom, MediaTek)
     let order = [
         "cnss_utils.ko",
         "cnss_prealloc.ko",
@@ -230,25 +527,38 @@ pub fn bootstrap_wifi_driver() -> String {
     ];
     let loaded = insmod_if_match(&kos, &order);
 
-    // 4. Start cnss-daemon if available and wlan0 not yet up (needed by Qualcomm WCN7850/6855)
-    if find_wlan_iface().is_none() && Path::new("/vendor/bin/cnss-daemon").exists() {
-        let _ = Command::new("/vendor/bin/cnss-daemon")
-            .args(["-n", "-l"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        wifi_log("spawned /vendor/bin/cnss-daemon");
+    // 5. Trigger Qualcomm cnss2 fs_ready + /dev/wlan ON (ONLY when firmware directory is mounted!)
+    if find_wlan_iface().is_none() && (vendor_fw_present || fw_ok) {
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/platform/soc") {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.contains("cnss") {
+                    let fs_ready = e.path().join("fs_ready");
+                    if fs_ready.exists() {
+                        if std::fs::write(&fs_ready, "1").is_ok() {
+                            wifi_log(&format!("triggered {}", fs_ready.display()));
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        if find_wlan_iface().is_none() && Path::new("/dev/wlan").exists() {
+            if std::fs::write("/dev/wlan", "ON").is_ok() {
+                wifi_log("triggered /dev/wlan ON");
+            }
+        }
     }
 
-    // 5. Wait up to 2.5s for kernel to register wlan0
+    // 6. Wait up to 16s for kernel to complete cold-boot calibration & register wlan0
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_millis(2500) {
+    while t0.elapsed() < Duration::from_secs(16) {
         if let Some(iface) = find_wlan_iface() {
+            let _ = iface_up(&iface);
             wifi_log(&format!("SUCCESS: {iface} came online after {:?}", t0.elapsed()));
-            return format!("{iface} 已自动加载 ({})", loaded.join(", "));
+            return format!("{iface} 已自动加载");
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(250));
     }
 
     let summary = format!(
@@ -259,6 +569,62 @@ pub fn bootstrap_wifi_driver() -> String {
     summary
 }
 
+fn ensure_wpa_supplicant(iface: &str) -> Result<()> {
+    let sock = Path::new(WPA_CTRL_DIR).join(iface);
+    if sock.exists() {
+        return Ok(());
+    }
+    let Some(wpa_supplicant) = find_bin("wpa_supplicant") else {
+        bail!("缺少静态 wpa_supplicant");
+    };
+    let _ = std::fs::create_dir_all(WPA_CTRL_DIR);
+    if !Path::new(WPA_CONF_PATH).exists() {
+        std::fs::write(
+            WPA_CONF_PATH,
+            format!("ctrl_interface={WPA_CTRL_DIR}\nupdate_config=1\n"),
+        )?;
+    }
+    let _ = iface_up(iface);
+    let st = Command::new(&wpa_supplicant)
+        .args(["-B", "-i", iface, "-c", WPA_CONF_PATH])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !st.success() {
+        bail!("wpa_supplicant 启动失败 ({st})");
+    }
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        if sock.exists() {
+            wifi_log("wpa_supplicant ctrl socket ready");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    Ok(())
+}
+
+fn unescape_wpa_ssid(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() && bytes[i + 1] == b'x' {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 4]) {
+                if let Ok(v) = u8::from_str_radix(hex_str, 16) {
+                    out.push(v);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 pub fn wifi_status() -> WifiStatus {
     let Some(iface) = find_wlan_iface() else {
         return WifiStatus {
@@ -266,46 +632,41 @@ pub fn wifi_status() -> WifiStatus {
             connected: false,
             ssid: String::new(),
             ip: String::new(),
-            detail: "点击下方扫描将自动挂载本机 vendor_dlkm 并加载 Wi-Fi 驱动".into(),
+            detail: "点击扫描将自动挂载本机驱动并拉起 Wi-Fi".into(),
         };
     };
 
     let mut ssid = String::new();
-    let mut ip = String::new();
+    let mut ip = iface_ipv4(&iface).unwrap_or_default();
     let mut connected = false;
 
     if let Some(wpa_cli) = find_bin("wpa_cli") {
-        if let Ok(out) = Command::new(wpa_cli).args(["-i", &iface, "status"]).output() {
+        if let Ok(out) = Command::new(wpa_cli)
+            .args(["-p", WPA_CTRL_DIR, "-i", &iface, "status"])
+            .output()
+        {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 if let Some(v) = line.strip_prefix("ssid=") {
-                    ssid = v.trim().to_string();
+                    ssid = unescape_wpa_ssid(v.trim());
                 } else if let Some(v) = line.strip_prefix("ip_address=") {
-                    ip = v.trim().to_string();
+                    if ip.is_empty() {
+                        ip = v.trim().to_string();
+                    }
                 } else if line.trim() == "wpa_state=COMPLETED" {
                     connected = true;
                 }
             }
         }
     }
-    if ip.is_empty() && has_bin("ifconfig") {
-        if let Ok(out) = Command::new("ifconfig").arg(&iface).output() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some(pos) = line.find("inet addr:") {
-                    let rest = &line[pos + 10..];
-                    if let Some(addr) = rest.split_whitespace().next() {
-                        ip = addr.to_string();
-                    }
-                }
-            }
-        }
-    }
 
-    let detail = if connected {
-        format!("{iface} · 已连接 {ssid} ({ip})")
+    let detail = if connected && !ip.is_empty() {
+        format!("{iface} · {ssid} · {ip}")
+    } else if connected {
+        format!("{iface} · 已关联 {ssid} (等待 IP)")
     } else if !has_bin("wpa_supplicant") {
-        format!("网卡 {iface} 已拉起，但缺少 wpa_supplicant")
+        format!("{iface} 已拉起 · 缺少 wpa_supplicant")
     } else {
-        format!("{iface} 就绪 · 未连接")
+        format!("{iface} 已就绪 · 未连接")
     };
 
     WifiStatus {
@@ -327,61 +688,40 @@ pub fn scan_networks() -> Result<Vec<WifiNetwork>> {
     let Some(iface) = find_wlan_iface() else {
         bail!("未检测到 wlan0 网卡");
     };
-    let _ = Command::new("ifconfig").args([&iface, "up"]).status();
+    let _ = iface_up(&iface);
+    ensure_wpa_supplicant(&iface)?;
 
     let mut nets: Vec<WifiNetwork> = Vec::new();
-    if let Some(wpa_cli) = find_bin("wpa_cli") {
-        let _ = Command::new(&wpa_cli).args(["-i", &iface, "scan"]).status();
-        std::thread::sleep(Duration::from_millis(800));
-        if let Ok(out) = Command::new(&wpa_cli).args(["-i", &iface, "scan_results"]).output() {
-            for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
-                let cols: Vec<&str> = line.split('\t').collect();
-                if cols.len() >= 5 {
-                    let rssi = cols[2].trim().parse::<i32>().unwrap_or(-70);
-                    let flags = cols[3];
-                    let ssid = cols[4].trim();
-                    if !ssid.is_empty() && !nets.iter().any(|n| n.ssid == ssid) {
-                        nets.push(WifiNetwork {
-                            ssid: ssid.to_string(),
-                            rssi,
-                            secured: flags.contains("WPA") || flags.contains("WEP") || flags.contains("SAE"),
-                        });
-                    }
+    let Some(wpa_cli) = find_bin("wpa_cli") else {
+        bail!("网卡 {iface} 已拉起，但缺少 wpa_cli");
+    };
+    let _ = Command::new(&wpa_cli)
+        .args(["-p", WPA_CTRL_DIR, "-i", &iface, "scan"])
+        .status();
+    std::thread::sleep(Duration::from_millis(1600));
+    if let Ok(out) = Command::new(&wpa_cli)
+        .args(["-p", WPA_CTRL_DIR, "-i", &iface, "scan_results"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 5 {
+                let rssi = cols[2].trim().parse::<i32>().unwrap_or(-70);
+                let flags = cols[3];
+                let ssid = unescape_wpa_ssid(cols[4].trim());
+                if !ssid.is_empty() && !nets.iter().any(|n| n.ssid == ssid) {
+                    nets.push(WifiNetwork {
+                        ssid,
+                        rssi,
+                        secured: flags.contains("WPA") || flags.contains("WEP") || flags.contains("SAE"),
+                    });
                 }
             }
         }
-    } else if let Some(iw) = find_bin("iw") {
-        if let Ok(out) = Command::new(iw).args(["dev", &iface, "scan"]).output() {
-            let mut cur_rssi = -70i32;
-            let mut cur_sec = false;
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let t = line.trim();
-                if let Some(v) = t.strip_prefix("signal:") {
-                    cur_rssi = v
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse::<f32>().ok())
-                        .unwrap_or(-70.0) as i32;
-                } else if t.contains("RSN:") || t.contains("WPA:") {
-                    cur_sec = true;
-                } else if let Some(v) = t.strip_prefix("SSID:") {
-                    let ssid = v.trim();
-                    if !ssid.is_empty() && !nets.iter().any(|n| n.ssid == ssid) {
-                        nets.push(WifiNetwork {
-                            ssid: ssid.to_string(),
-                            rssi: cur_rssi,
-                            secured: cur_sec,
-                        });
-                    }
-                    cur_sec = false;
-                }
-            }
-        }
-    } else {
-        bail!("网卡 {iface} 已拉起！但缺少 wpa_cli / iw 扫描工具");
     }
 
     nets.sort_by(|a, b| b.rssi.cmp(&a.rssi));
+    wifi_log(&format!("scan_networks found {} SSIDs", nets.len()));
     Ok(nets)
 }
 
@@ -389,32 +729,54 @@ pub fn connect_network(ssid: &str, password: &str) -> Result<String> {
     let Some(iface) = find_wlan_iface() else {
         bail!("未检测到 wlan0 网卡");
     };
-    let Some(wpa_supplicant) = find_bin("wpa_supplicant") else {
-        bail!("当前 Recovery 缺少 wpa_supplicant");
+    let Some(wpa_cli) = find_bin("wpa_cli") else {
+        bail!("缺少 wpa_cli");
     };
-    let _ = Command::new("ifconfig").args([&iface, "up"]).status();
-    let conf = if password.is_empty() {
-        format!(
-            "ctrl_interface=/tmp/wpa_ctrl\nupdate_config=1\nnetwork={{\n  ssid=\"{ssid}\"\n  key_mgmt=NONE\n}}\n"
-        )
+    let _ = iface_up(&iface);
+    ensure_wpa_supplicant(&iface)?;
+
+    let run_cli = |args: &[&str]| {
+        Command::new(&wpa_cli)
+            .args(["-p", WPA_CTRL_DIR, "-i", &iface])
+            .args(args)
+            .output()
+    };
+
+    let _ = run_cli(&["remove_network", "all"]);
+    let add_out = run_cli(&["add_network"])?;
+    let net_id = String::from_utf8_lossy(&add_out.stdout).trim().to_string();
+    let net_id = if net_id.is_empty() { "0" } else { net_id.as_str() };
+
+    let ssid_q = format!("\"{}\"", ssid.replace('\\', "\\\\").replace('"', "\\\""));
+    let _ = run_cli(&["set_network", net_id, "ssid", &ssid_q]);
+    if password.is_empty() {
+        let _ = run_cli(&["set_network", net_id, "key_mgmt", "NONE"]);
     } else {
-        format!(
-            "ctrl_interface=/tmp/wpa_ctrl\nupdate_config=1\nnetwork={{\n  ssid=\"{ssid}\"\n  psk=\"{password}\"\n}}\n"
-        )
-    };
-    let conf_path = "/tmp/meridian_wpa.conf";
-    std::fs::write(conf_path, conf)?;
-    let _ = Command::new("killall").arg("wpa_supplicant").status();
-    let st = Command::new(wpa_supplicant)
-        .args(["-B", "-i", &iface, "-c", conf_path])
-        .status()?;
-    if !st.success() {
-        bail!("wpa_supplicant 启动失败 ({st})");
+        let psk_q = format!("\"{}\"", password.replace('\\', "\\\\").replace('"', "\\\""));
+        let _ = run_cli(&["set_network", net_id, "psk", &psk_q]);
     }
-    if let Some(udhcpc) = find_bin("udhcpc") {
-        let _ = Command::new(udhcpc)
-            .args(["-i", &iface, "-n", "-q", "-t", "5"])
-            .status();
+    let _ = run_cli(&["enable_network", net_id]);
+    let _ = run_cli(&["select_network", net_id]);
+
+    // Wait up to 12s for WPA association
+    let t0 = Instant::now();
+    let mut associated = false;
+    while t0.elapsed() < Duration::from_secs(12) {
+        if let Ok(out) = run_cli(&["status"]) {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if txt.contains("wpa_state=COMPLETED") {
+                associated = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
     }
-    Ok(format!("已尝试连接 Wi-Fi: {ssid}"))
+    if !associated {
+        bail!("认证超时，请检查密码是否正确");
+    }
+
+    match dhcpv4_acquire(&iface) {
+        Ok(ip) => Ok(format!("已连接 {ssid} ({ip})")),
+        Err(e) => Ok(format!("已关联 {ssid}，DHCP 失败: {e}")),
+    }
 }

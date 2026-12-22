@@ -159,6 +159,7 @@ def pack_recovery(
     label: str,
     image_name: str = "recovery.img",
     firmware_dir: Path | None = None,
+    wpa_dir: Path | None = None,
     patch_avb: bool = False,
     decrypt: bool = False,
     variant_suffix: str = "",
@@ -278,6 +279,12 @@ def pack_recovery(
                     cpio_ops.append(f"add 0644 vendor/firmware/{fw.name} {fw}")
                     cpio_ops.append(f"add 0644 vendor/firmware_mnt/image/{fw.name} {fw}")
                 print(f"[meridian] Bundling {len(fw_files)} firmware blob(s) from {firmware_dir}", flush=True)
+        if wpa_dir and wpa_dir.is_dir():
+            for bin_name in ("wpa_supplicant", "wpa_cli"):
+                bp = wpa_dir / bin_name
+                if bp.is_file():
+                    cpio_ops.append(f"add 0755 system/bin/{bin_name} {bp}")
+                    print(f"[meridian] Bundling static {bin_name} ({bp.stat().st_size // 1024} KiB)", flush=True)
         _run(
             [str(magiskboot), "cpio", str(ramdisk), *cpio_ops],
             cwd=work,
@@ -312,6 +319,7 @@ def main() -> int:
     parser.add_argument("--font", required=True, help="Path to TTF/OTF/TTC font file")
     parser.add_argument("--magiskboot", default="magiskboot", help="Path to magiskboot binary")
     parser.add_argument("--firmware-dir", default="", help="Optional directory of device firmware blobs (e.g. cs40l26*) to bundle into /vendor/firmware")
+    parser.add_argument("--wpa-dir", default="", help="Optional directory containing static arm64 wpa_supplicant & wpa_cli")
     parser.add_argument("--patch-avb", action="store_true", help="Strip AVB/dm-verity flags from vendor_boot fstab.*")
     parser.add_argument("--decrypt", action="store_true", help="Strip /data fileencryption flags from vendor_boot fstab.*")
     parser.add_argument("--variant-suffix", default="", help="Optional suffix in output tar filename (e.g. Encrypted / Decrypted)")
@@ -326,6 +334,7 @@ def main() -> int:
     font_path = Path(args.font).resolve()
     magiskboot = Path(shutil.which(args.magiskboot) or args.magiskboot).resolve()
     firmware_dir = Path(args.firmware_dir).resolve() if args.firmware_dir else None
+    wpa_dir = Path(args.wpa_dir).resolve() if args.wpa_dir else None
     out_dir = Path(args.out_dir).resolve()
 
     if args.stock_recovery:
@@ -340,6 +349,7 @@ def main() -> int:
             label=label,
             image_name=image_name,
             firmware_dir=firmware_dir,
+            wpa_dir=wpa_dir,
             patch_avb=args.patch_avb,
             decrypt=args.decrypt,
             variant_suffix=args.variant_suffix,

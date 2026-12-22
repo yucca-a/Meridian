@@ -72,6 +72,55 @@ jobs:
           ls -lh target/aarch64-unknown-linux-musl/release/meridian-recovery
           file target/aarch64-unknown-linux-musl/release/meridian-recovery
 
+      - name: Cache static ARM64 wpa_supplicant
+        id: cache-wpa
+        uses: actions/cache@v4
+        with:
+          path: /tmp/wpa-static-arm64
+          key: wpa-2.11-arm64-static-v1
+
+      - name: Build static ARM64 wpa_supplicant + wpa_cli
+        if: steps.cache-wpa.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          sudo apt-get install -y --no-install-recommends bison flex pkg-config make autoconf automake libtool
+          mkdir -p /tmp/wpa-build /tmp/wpa-static-arm64
+          cd /tmp/wpa-build
+          # 1. Build static libnl-3 + libnl-genl-3 for aarch64
+          curl -fsSL https://github.com/thom311/libnl/releases/download/libnl3_10_0/libnl-3.10.0.tar.gz -o libnl.tar.gz
+          tar xf libnl.tar.gz
+          cd libnl-3.10.0
+          ./configure --host=aarch64-linux-gnu --prefix=/tmp/libnl-arm64 \
+            --enable-static --disable-shared --disable-cli --disable-pthreads
+          make -j"$(nproc)"
+          make install
+          cd /tmp/wpa-build
+          # 2. Build static wpa_supplicant + wpa_cli (internal TLS/crypto + WPA2/WPA3-SAE + nl80211)
+          curl -fsSL https://w1.fi/releases/wpa_supplicant-2.11.tar.gz -o wpa.tar.gz
+          tar xf wpa.tar.gz
+          cd wpa_supplicant-2.11/wpa_supplicant
+          cat > .config <<'EOF'
+          CONFIG_DRIVER_NL80211=y
+          CONFIG_LIBNL32=y
+          CONFIG_CTRL_IFACE=y
+          CONFIG_CTRL_IFACE_UNIX=y
+          CONFIG_TLS=internal
+          CONFIG_INTERNAL_LIBTOMMATH=y
+          CONFIG_INTERNAL_LIBTOMMATH_FAST=y
+          CONFIG_SAE=y
+          CONFIG_IEEE80211W=y
+          CONFIG_NO_STDOUT_DEBUG=y
+          CFLAGS += -Os -I/tmp/libnl-arm64/include/libnl3
+          LIBS += -static -L/tmp/libnl-arm64/lib -lnl-genl-3 -lnl-3 -lm
+          LIBS_c += -static
+          EOF
+          PKG_CONFIG_PATH=/tmp/libnl-arm64/lib/pkgconfig \
+            make -j"$(nproc)" CC=aarch64-linux-gnu-gcc wpa_supplicant wpa_cli
+          aarch64-linux-gnu-strip -s wpa_supplicant wpa_cli
+          cp wpa_supplicant wpa_cli /tmp/wpa-static-arm64/
+          ls -lh /tmp/wpa-static-arm64/
+          file /tmp/wpa-static-arm64/wpa_supplicant /tmp/wpa-static-arm64/wpa_cli
+
       - name: Fetch magiskboot
         env:
           GH_TOKEN: ${{ github.token }}
@@ -134,6 +183,7 @@ jobs:
               $EXTRA_ARGS \
               --patch-avb --decrypt --variant-suffix Decrypted \
               --meridian-bin target/aarch64-unknown-linux-musl/release/meridian-recovery \
+              --wpa-dir /tmp/wpa-static-arm64 \
               --font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
               --magiskboot /usr/local/bin/magiskboot \
               --out-dir dist
@@ -142,6 +192,7 @@ jobs:
               --device "$TARGET_DEVICE" \
               $EXTRA_ARGS \
               --meridian-bin target/aarch64-unknown-linux-musl/release/meridian-recovery \
+              --wpa-dir /tmp/wpa-static-arm64 \
               --font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
               --magiskboot /usr/local/bin/magiskboot \
               --out-dir dist
@@ -172,4 +223,6 @@ jobs:
           fi
           cp target/aarch64-unknown-linux-musl/release/meridian-recovery dist/meridian-recovery-aarch64
           cp /usr/local/bin/magiskboot dist/magiskboot-linux-x86_64
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*.tar dist/*.sha256 dist/meridian-recovery-aarch64 dist/magiskboot-linux-x86_64 --clobber
+          cp /tmp/wpa-static-arm64/wpa_supplicant dist/wpa_supplicant-aarch64
+          cp /tmp/wpa-static-arm64/wpa_cli dist/wpa_cli-aarch64
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*.tar dist/*.sha256 dist/meridian-recovery-aarch64 dist/magiskboot-linux-x86_64 dist/wpa_supplicant-aarch64 dist/wpa_cli-aarch64 --clobber

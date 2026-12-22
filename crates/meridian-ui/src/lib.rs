@@ -97,6 +97,10 @@ pub enum Action {
     WifiScan,
     WifiSelect(String),
     WifiConnect,
+    WifiCancelSelect,
+    WifiKey(&'static str),
+    WifiBackspace,
+    WifiToggleShift,
     TermKey(&'static str),
     TermBackspace,
     TermExec,
@@ -207,6 +211,8 @@ pub struct App {
     pub log_filter: &'static str,
     pub wifi_networks: Vec<meridian_core::WifiNetwork>,
     pub wifi_selected_ssid: Option<String>,
+    pub wifi_password: String,
+    pub wifi_kb_shift: bool,
     pub last_asleep_tap: Option<std::time::Instant>,
     pub hitboxes: Vec<HitBox>,
 }
@@ -296,6 +302,8 @@ impl Default for App {
             log_filter: "",
             wifi_networks: Vec::new(),
             wifi_selected_ssid: None,
+            wifi_password: String::new(),
+            wifi_kb_shift: false,
             last_asleep_tap: None,
             hitboxes: Vec::new(),
         }
@@ -851,13 +859,50 @@ impl App {
             },
             Action::WifiSelect(ssid) => {
                 self.wifi_selected_ssid = Some(ssid.clone());
-                self.toast = Some(format!("已选择 {ssid}，点击连接"));
+                self.wifi_password.clear();
+                self.wifi_kb_shift = false;
+                let secured = self
+                    .wifi_networks
+                    .iter()
+                    .find(|n| n.ssid == ssid)
+                    .map(|n| n.secured)
+                    .unwrap_or(true);
+                if !secured {
+                    match backend.wifi_connect(&ssid, "") {
+                        Ok(msg) => {
+                            self.wifi_selected_ssid = None;
+                            self.toast = Some(msg);
+                        }
+                        Err(e) => self.toast = Some(format!("连接失败: {e}")),
+                    }
+                } else {
+                    self.toast = Some(format!("请输入 {ssid} 的密码"));
+                }
+            }
+            Action::WifiCancelSelect => {
+                self.wifi_selected_ssid = None;
+                self.wifi_password.clear();
+            }
+            Action::WifiKey(s) => {
+                if self.wifi_password.len() < 64 {
+                    self.wifi_password.push_str(s);
+                }
+            }
+            Action::WifiBackspace => {
+                self.wifi_password.pop();
+            }
+            Action::WifiToggleShift => {
+                self.wifi_kb_shift = !self.wifi_kb_shift;
             }
             Action::WifiConnect => {
                 if let Some(ssid) = self.wifi_selected_ssid.clone() {
-                    let pw = self.term_input.trim().to_string();
+                    let pw = self.wifi_password.clone();
                     match backend.wifi_connect(&ssid, &pw) {
-                        Ok(msg) => self.toast = Some(msg),
+                        Ok(msg) => {
+                            self.wifi_selected_ssid = None;
+                            self.wifi_password.clear();
+                            self.toast = Some(msg);
+                        }
                         Err(e) => self.toast = Some(format!("连接失败: {e}")),
                     }
                 } else {
@@ -3708,6 +3753,87 @@ impl App {
         self.hitboxes.push(HitBox { x: pad, y, w: cw, h: bh, action: Action::WifiScan });
         y += bh + c.dp(14.0);
 
+        if let Some(sel_ssid) = self.wifi_selected_ssid.clone() {
+            // One UI 9 Password Input Card + Soft Keyboard
+            let pw_h = c.dp(132.0);
+            c.fill_round_rect(pad, y, cw, pw_h, r, pal.card);
+            c.draw_text(
+                &format!("连接到 {sel_ssid}"),
+                pad + c.dp(18.0),
+                y + c.dp(14.0),
+                c.dp(15.0),
+                pal.text_primary,
+                true,
+            );
+            let box_y = y + c.dp(42.0);
+            let box_h = c.dp(38.0);
+            c.fill_round_rect(pad + c.dp(16.0), box_y, cw - c.dp(32.0), box_h, c.dp(10.0), pal.card_alt);
+            let shown = if self.wifi_password.is_empty() {
+                "输入 Wi-Fi 密码...".to_string()
+            } else {
+                format!("{}_", self.wifi_password)
+            };
+            c.draw_text(
+                &shown,
+                pad + c.dp(26.0),
+                box_y + c.dp(10.0),
+                c.dp(13.5),
+                if self.wifi_password.is_empty() { pal.text_muted } else { pal.text_primary },
+                false,
+            );
+            let btn_y = box_y + box_h + c.dp(10.0);
+            let btn_h = c.dp(34.0);
+            let half = (cw - c.dp(42.0)) * 0.5;
+            c.fill_round_rect(pad + c.dp(16.0), btn_y, half, btn_h, btn_h * 0.5, pal.card_alt);
+            c.draw_text_centered("取消", pad + c.dp(16.0) + half * 0.5, btn_y + c.dp(8.0), c.dp(13.0), pal.text_primary, false);
+            self.hitboxes.push(HitBox { x: pad + c.dp(16.0), y: btn_y, w: half, h: btn_h, action: Action::WifiCancelSelect });
+
+            let cx = pad + c.dp(26.0) + half;
+            c.fill_round_rect(cx, btn_y, half, btn_h, btn_h * 0.5, pal.accent);
+            c.draw_text_centered("连接", cx + half * 0.5, btn_y + c.dp(8.0), c.dp(13.0), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: cx, y: btn_y, w: half, h: btn_h, action: Action::WifiConnect });
+            y += pw_h + c.dp(10.0);
+
+            // Soft Keyboard (supports lowercase/digits and Shift -> uppercase/symbols)
+            let rows: [&[&str]; 4] = if self.wifi_kb_shift {
+                [
+                    &["!", "@", "#", "$", "%", "^", "&", "*", "_", "-"],
+                    &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+                    &["A", "S", "D", "F", "G", "H", "J", "K", "L", "."],
+                    &["SHF", "Z", "X", "C", "V", "B", "N", "M", "DEL"],
+                ]
+            } else {
+                [
+                    &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+                    &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+                    &["a", "s", "d", "f", "g", "h", "j", "k", "l", "."],
+                    &["SHF", "z", "x", "c", "v", "b", "n", "m", "DEL"],
+                ]
+            };
+            let key_h = c.dp(38.0);
+            let gap = c.dp(4.0);
+            for (r_idx, row) in rows.iter().enumerate() {
+                let ky = y + r_idx as f32 * (key_h + gap);
+                let kw = (cw - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
+                for (c_idx, &key) in row.iter().enumerate() {
+                    let kx = pad + c_idx as f32 * (kw + gap);
+                    let (bg, fg, lbl, act) = if key == "DEL" {
+                        (pal.card_alt, pal.text_primary, "退格", Action::WifiBackspace)
+                    } else if key == "SHF" {
+                        let bg = if self.wifi_kb_shift { pal.accent } else { pal.card_alt };
+                        let fg = if self.wifi_kb_shift { Color::WHITE } else { pal.text_primary };
+                        (bg, fg, "Aa", Action::WifiToggleShift)
+                    } else {
+                        (pal.card, pal.text_primary, key, Action::WifiKey(key))
+                    };
+                    c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), bg);
+                    c.draw_text_centered(lbl, kx + kw * 0.5, ky + c.dp(10.5), c.dp(13.0), fg, key == "SHF");
+                    self.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: act });
+                }
+            }
+            y += 4.0 * (key_h + gap) + c.dp(10.0);
+        }
+
         if !self.wifi_networks.is_empty() {
             let row_h = c.dp(58.0);
             let nets = self.wifi_networks.clone();
@@ -3720,7 +3846,7 @@ impl App {
                 let sel = self.wifi_selected_ssid.as_deref() == Some(n.ssid.as_str());
                 c.draw_text(&n.ssid, pad + c.dp(18.0), ry + c.dp(11.0), c.dp(14.5), if sel { pal.accent } else { pal.text_primary }, sel);
                 c.draw_text(
-                    &format!("{} dBm · {}", n.rssi, if n.secured { "加密" } else { "开放" }),
+                    &format!("{} dBm · {}", n.rssi, if n.secured { "WPA 加密" } else { "开放" }),
                     pad + c.dp(18.0),
                     ry + c.dp(33.0),
                     c.dp(11.8),
@@ -3730,13 +3856,8 @@ impl App {
                 self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::WifiSelect(n.ssid.clone()) });
             }
             y += row_h * nets.len() as f32 + c.dp(14.0);
-
-            if self.wifi_selected_ssid.is_some() {
-                c.fill_round_rect(pad, y, cw, bh, bh * 0.5, pal.success);
-                c.draw_text_centered("连接已选网络", pad + cw * 0.5, y + c.dp(13.0), c.dp(14.5), Color::WHITE, true);
-                self.hitboxes.push(HitBox { x: pad, y, w: cw, h: bh, action: Action::WifiConnect });
-            }
         }
+        self.finish_scroll_bounds(c, y);
         self.render_sub_header_overlay(c, pal, "Wi-Fi 无线网络");
     }
 
