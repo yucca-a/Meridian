@@ -340,6 +340,9 @@ pub trait PlatformBackend {
     fn wifi_busy_label(&self) -> Option<String> {
         None
     }
+    fn wifi_set_enabled(&mut self, _enabled: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn wifi_scan(&mut self) -> anyhow::Result<Vec<WifiNetwork>> {
         Ok(Vec::new())
     }

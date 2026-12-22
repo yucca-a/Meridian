@@ -20,6 +20,7 @@ const WPA_CTRL_DIR: &str = "/tmp/wpa_ctrl";
 const WPA_CONF_PATH: &str = "/tmp/meridian_wpa.conf";
 
 struct WifiCache {
+    enabled: bool,
     status: WifiStatus,
     networks: Vec<WifiNetwork>,
     busy_label: Option<String>,
@@ -27,6 +28,7 @@ struct WifiCache {
 
 enum WifiCmd {
     Scan,
+    SetEnabled(bool),
     Connect { ssid: String, password: String },
 }
 
@@ -41,6 +43,7 @@ static WORKER: OnceLock<WifiWorker> = OnceLock::new();
 pub fn start_background_worker() {
     let _ = WORKER.get_or_init(|| {
         let initial = WifiCache {
+            enabled: true,
             status: WifiStatus {
                 available: find_wlan_iface().is_some(),
                 connected: false,
@@ -79,7 +82,59 @@ pub fn start_background_worker() {
             // 3. Command loop + periodic passive status refresh every 3s
             loop {
                 match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(WifiCmd::SetEnabled(en)) => {
+                        if !en {
+                            let _ = Command::new("killall").arg("wpa_supplicant").status();
+                            if let Some(iface) = find_wlan_iface() {
+                                let _ = std::fs::remove_file(Path::new(WPA_CTRL_DIR).join(&iface));
+                                let _ = iface_down(&iface);
+                            }
+                            if let Ok(mut g) = cache_bg.lock() {
+                                g.enabled = false;
+                                g.networks.clear();
+                                g.busy_label = None;
+                                g.status = WifiStatus {
+                                    available: false,
+                                    connected: false,
+                                    ssid: String::new(),
+                                    ip: String::new(),
+                                    detail: "已关闭".into(),
+                                };
+                            }
+                            dirty_bg.store(true, Ordering::Relaxed);
+                        } else {
+                            if let Ok(mut g) = cache_bg.lock() {
+                                g.enabled = true;
+                                g.busy_label = Some("正在开启...".into());
+                                g.status.available = true;
+                            }
+                            dirty_bg.store(true, Ordering::Relaxed);
+                            if find_wlan_iface().is_none() {
+                                let _ = bootstrap_wifi_driver();
+                            }
+                            if let Some(iface) = find_wlan_iface() {
+                                let _ = iface_up(&iface);
+                                let _ = ensure_wpa_supplicant(&iface);
+                            }
+                            let res = scan_networks_sync();
+                            let st = query_wifi_status_sync();
+                            if let Ok(mut g) = cache_bg.lock() {
+                                if g.enabled {
+                                    g.status = st;
+                                    if let Ok(list) = res {
+                                        g.networks = list;
+                                    }
+                                    g.busy_label = None;
+                                }
+                            }
+                            dirty_bg.store(true, Ordering::Relaxed);
+                        }
+                    }
                     Ok(WifiCmd::Scan) => {
+                        let is_en = cache_bg.lock().map(|g| g.enabled).unwrap_or(true);
+                        if !is_en {
+                            continue;
+                        }
                         if let Ok(mut g) = cache_bg.lock() {
                             g.busy_label = Some("正在扫描...".into());
                         }
@@ -87,11 +142,13 @@ pub fn start_background_worker() {
                         let res = scan_networks_sync();
                         let st = query_wifi_status_sync();
                         if let Ok(mut g) = cache_bg.lock() {
-                            g.status = st;
-                            if let Ok(list) = res {
-                                g.networks = list;
+                            if g.enabled {
+                                g.status = st;
+                                if let Ok(list) = res {
+                                    g.networks = list;
+                                }
+                                g.busy_label = None;
                             }
-                            g.busy_label = None;
                         }
                         dirty_bg.store(true, Ordering::Relaxed);
                     }
@@ -106,18 +163,25 @@ pub fn start_background_worker() {
                             st.detail = format!("连接失败: {e}");
                         }
                         if let Ok(mut g) = cache_bg.lock() {
-                            g.status = st;
-                            g.busy_label = None;
+                            if g.enabled {
+                                g.status = st;
+                                g.busy_label = None;
+                            }
                         }
                         dirty_bg.store(true, Ordering::Relaxed);
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let is_en = cache_bg.lock().map(|g| g.enabled).unwrap_or(true);
+                        if !is_en {
+                            continue;
+                        }
                         let st = query_wifi_status_sync();
                         if let Ok(mut g) = cache_bg.lock() {
-                            if g.status.connected != st.connected
-                                || g.status.ip != st.ip
-                                || g.status.ssid != st.ssid
-                                || g.status.available != st.available
+                            if g.enabled
+                                && (g.status.connected != st.connected
+                                    || g.status.ip != st.ip
+                                    || g.status.ssid != st.ssid
+                                    || g.status.available != st.available)
                             {
                                 g.status = st;
                                 dirty_bg.store(true, Ordering::Relaxed);
@@ -146,6 +210,14 @@ pub fn cached_networks() -> Vec<WifiNetwork> {
         .get()
         .and_then(|w| w.cache.lock().ok().map(|g| g.networks.clone()))
         .unwrap_or_default()
+}
+
+pub fn set_enabled(enabled: bool) -> Result<()> {
+    start_background_worker();
+    if let Some(w) = WORKER.get() {
+        let _ = w.tx.send(WifiCmd::SetEnabled(enabled));
+    }
+    Ok(())
 }
 
 pub fn busy_label() -> Option<String> {
@@ -349,6 +421,35 @@ fn iface_up(iface: &str) -> Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 fn iface_up(_iface: &str) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn iface_down(iface: &str) -> Result<()> {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if fd < 0 {
+            bail!("socket(AF_INET) failed");
+        }
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        let bytes = iface.as_bytes();
+        let len = bytes.len().min(libc::IFNAMSIZ - 1);
+        for i in 0..len {
+            ifr.ifr_name[i] = bytes[i] as libc::c_char;
+        }
+        if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifr) < 0 {
+            libc::close(fd);
+            bail!("SIOCGIFFLAGS({iface}) failed");
+        }
+        ifr.ifr_ifru.ifru_flags &= !(libc::IFF_UP as libc::c_short);
+        let _ = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &mut ifr);
+        libc::close(fd);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn iface_down(_iface: &str) -> Result<()> {
     Ok(())
 }
 

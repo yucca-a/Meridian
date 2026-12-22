@@ -649,8 +649,21 @@ impl PlatformBackend for AndroidBackend {
     fn wipe_target(&mut self, target: &str) -> Result<String> {
         match target {
             "Dalvik / Cache" => {
-                let _ = Command::new("rm").args(["-rf", "/data/dalvik-cache", "/cache/dalvik-cache"]).status();
-                Ok("已清除 Dalvik / Cache 缓存".into())
+                let _ = Command::new("rm")
+                    .args(["-rf", "/data/dalvik-cache", "/cache/dalvik-cache"])
+                    .status();
+                if let Ok(entries) = std::fs::read_dir("/cache") {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        } else {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+                let _ = Command::new("sync").status();
+                Ok("已清除 Dalvik / Cache".into())
             }
             "恢复出厂设置" => {
                 if !Path::new("/data").is_dir() {
@@ -660,7 +673,7 @@ impl PlatformBackend for AndroidBackend {
                     for e in entries.flatten() {
                         let name = e.file_name();
                         if name == "media" {
-                            continue; // Preserve /data/media internal storage!
+                            continue; // Preserve /data/media internal storage (TWRP standard)
                         }
                         let p = e.path();
                         if p.is_dir() {
@@ -671,9 +684,62 @@ impl PlatformBackend for AndroidBackend {
                     }
                 }
                 let _ = Command::new("sync").status();
-                Ok("已完成恢复出厂设置（已保留 /data/media 内置存储）".into())
+                Ok("已完成恢复出厂设置".into())
             }
-            _ => Ok("格式化 Data 属于高危操作，请通过终端执行 mkfs.f2fs 确认".into()),
+            "格式化 Data" => {
+                log_line("Format Data requested: unmounting /sdcard and /data...");
+                let _ = Command::new("umount").args(["-lf", "/sdcard"]).status();
+                let _ = Command::new("umount").args(["-lf", "/data/media/0"]).status();
+                let _ = Command::new("umount").args(["-lf", "/data"]).status();
+                let _ = Command::new("sync").status();
+
+                let dev = [
+                    "/dev/block/by-name/userdata",
+                    "/dev/block/bootdevice/by-name/userdata",
+                    "/dev/block/platform/soc/1d84000.ufshc/by-name/userdata",
+                ]
+                .into_iter()
+                .find(|p| Path::new(p).exists())
+                .ok_or_else(|| anyhow::anyhow!("未找到 userdata 分区设备节点"))?;
+
+                let formatted = if Path::new("/system/bin/make_f2fs").exists() {
+                    let st = Command::new("/system/bin/make_f2fs")
+                        .args(["-f", "-O", "extra_attr,inode_checksum,sb_checksum,compression", dev])
+                        .status();
+                    if st.map(|s| s.success()).unwrap_or(false) {
+                        true
+                    } else {
+                        Command::new("/system/bin/make_f2fs")
+                            .args(["-f", dev])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                    }
+                } else if Path::new("/system/bin/mke2fs").exists() {
+                    Command::new("/system/bin/mke2fs")
+                        .args(["-t", "ext4", "-F", dev])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+
+                if !formatted {
+                    anyhow::bail!("格式化 {dev} 失败，请检查分区是否仍被占用");
+                }
+
+                // Remount clean /data and bind-mount /sdcard
+                let _ = std::fs::create_dir_all("/data");
+                let _ = Command::new("mount").args(["-t", "f2fs", dev, "/data"]).status();
+                let _ = std::fs::create_dir_all("/data/media/0");
+                let _ = std::fs::create_dir_all("/sdcard");
+                let _ = Command::new("mount").args(["--bind", "/data/media/0", "/sdcard"]).status();
+                let _ = Command::new("sync").status();
+                log_line(&format!("Format Data succeeded on {dev}"));
+                Ok("已完成 Data 分区格式化".into())
+            }
+            _ => anyhow::bail!("未知清除目标: {target}"),
         }
     }
 
@@ -1467,6 +1533,10 @@ impl PlatformBackend for AndroidBackend {
 
     fn wifi_busy_label(&self) -> Option<String> {
         wifi::busy_label()
+    }
+
+    fn wifi_set_enabled(&mut self, enabled: bool) -> Result<()> {
+        wifi::set_enabled(enabled)
     }
 
     fn wifi_scan(&mut self) -> Result<Vec<WifiNetwork>> {
