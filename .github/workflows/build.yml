@@ -120,15 +120,7 @@ jobs:
           TARGET_DEVICE: ${{ github.event.inputs.device || 'dm3q' }}
         run: |
           if [ "$TARGET_DEVICE" = "pa1q" ] || [ "$TARGET_DEVICE" = "pa2q" ] || [ "$TARGET_DEVICE" = "pa3q" ]; then
-            # S25 vendor_boot v4 shares platform fstab with Android OS: emit both Encrypted (AVB-off)
-            # and Decrypted (AVB-off + no fileencryption) Odin tars to match Meridian OS releases.
-            python3 scripts/pack_meridian_recovery.py \
-              --device "$TARGET_DEVICE" \
-              --patch-avb --variant-suffix Encrypted \
-              --meridian-bin target/aarch64-unknown-linux-musl/release/meridian-recovery \
-              --font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
-              --magiskboot /usr/local/bin/magiskboot \
-              --out-dir dist
+            # S25 vendor_boot v4 shares platform fstab with Meridian OS (AVB-off + Decrypted Data).
             python3 scripts/pack_meridian_recovery.py \
               --device "$TARGET_DEVICE" \
               --patch-avb --decrypt --variant-suffix Decrypted \
