@@ -166,14 +166,24 @@ fn wifi_log(msg: &str) {
 }
 
 fn find_wlan_iface() -> Option<String> {
+    if Path::new("/sys/class/net/wlan0").exists() {
+        return Some("wlan0".to_string());
+    }
     let entries = std::fs::read_dir("/sys/class/net").ok()?;
+    let mut fallback = None;
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with("wlan") || name.starts_with("wlp") || e.path().join("wireless").exists() {
+        if name.starts_with("wifi-aware") || name.starts_with("p2p") || name.starts_with("ap") {
+            continue;
+        }
+        if name.starts_with("wlan") || name.starts_with("wlp") {
             return Some(name);
         }
+        if e.path().join("wireless").exists() {
+            fallback = Some(name);
+        }
     }
-    None
+    fallback
 }
 
 fn find_bin(name: &str) -> Option<PathBuf> {
@@ -724,7 +734,7 @@ fn ensure_wpa_supplicant(iface: &str) -> Result<()> {
     }
     let _ = iface_up(iface);
     let st = Command::new(&wpa_supplicant)
-        .args(["-B", "-i", iface, "-c", WPA_CONF_PATH])
+        .args(["-B", "-Dnl80211", "-i", iface, "-c", WPA_CONF_PATH])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
