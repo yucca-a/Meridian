@@ -12,7 +12,7 @@ use meridian_core::{
     PlatformBackend, RebootTarget, WifiNetwork, WifiStatus,
 };
 use meridian_ui::canvas::FontPack;
-use meridian_ui::theme::SkinStyle;
+use meridian_ui::theme::{ColorMode, SkinStyle};
 use meridian_ui::{App, Page};
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -1245,6 +1245,112 @@ fn detect_default_skin() -> SkinStyle {
     }
 }
 
+fn settings_file_path() -> Option<&'static Path> {
+    if Path::new("/data/adb").is_dir() || Path::new("/data/media/0").is_dir() {
+        Some(Path::new("/data/adb/meridian/settings.conf"))
+    } else if Path::new("/cache").is_dir() {
+        Some(Path::new("/cache/meridian/settings.conf"))
+    } else {
+        None
+    }
+}
+
+fn load_persisted_settings(app: &mut App, backend: &mut AndroidBackend) {
+    let candidates = [
+        Path::new("/data/adb/meridian/settings.conf"),
+        Path::new("/cache/meridian/settings.conf"),
+    ];
+    for path in candidates {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "mode" => {
+                    app.mode = if v == "dark" {
+                        ColorMode::Dark
+                    } else {
+                        ColorMode::Light
+                    };
+                }
+                "tz_hours" => {
+                    if let Ok(tz) = v.parse::<i32>() {
+                        app.tz_hours = tz.clamp(-12, 14);
+                    }
+                }
+                "brightness_pct" => {
+                    if let Ok(b) = v.parse::<u8>() {
+                        app.brightness_pct = b.clamp(1, 100);
+                    }
+                }
+                "haptic_enabled" => {
+                    app.haptic_enabled = v == "1" || v == "true";
+                }
+                "haptic_pct" => {
+                    if let Ok(h) = v.parse::<u8>() {
+                        app.haptic_pct = h.clamp(0, 100);
+                    }
+                }
+                "screen_timeout_secs" => {
+                    if let Ok(t) = v.parse::<u64>() {
+                        if matches!(t, 0 | 30 | 60 | 120 | 300) {
+                            app.screen_timeout_secs = t;
+                        }
+                    }
+                }
+                "lockscreen_enabled" => {
+                    app.lockscreen_enabled = v == "1" || v == "true";
+                }
+                _ => {}
+            }
+        }
+        backend.set_brightness(app.brightness_pct);
+        log_line(&format!(
+            "loaded settings from {} (mode={:?}, bl={}%, timeout={}s, lock={})",
+            path.display(),
+            app.mode,
+            app.brightness_pct,
+            app.screen_timeout_secs,
+            app.lockscreen_enabled
+        ));
+        return;
+    }
+}
+
+fn save_persisted_settings(app: &App) {
+    let Some(path) = settings_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mode_str = match app.mode {
+        ColorMode::Dark => "dark",
+        ColorMode::Light => "light",
+    };
+    let content = format!(
+        "mode={}\ntz_hours={}\nbrightness_pct={}\nhaptic_enabled={}\nhaptic_pct={}\nscreen_timeout_secs={}\nlockscreen_enabled={}\n",
+        mode_str,
+        app.tz_hours,
+        app.brightness_pct,
+        if app.haptic_enabled { 1 } else { 0 },
+        app.haptic_pct,
+        app.screen_timeout_secs,
+        if app.lockscreen_enabled { 1 } else { 0 },
+    );
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, content.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::write(path, content.as_bytes());
+    }
+}
+
 fn run() -> Result<()> {
     log_line("Meridian Recovery v0.6.5 starting (AGPL-3.0)");
     configure_cpu_power_management();
@@ -1285,11 +1391,13 @@ fn run() -> Result<()> {
         skin: detect_default_skin(),
         ..App::default()
     };
+    load_persisted_settings(&mut app, &mut backend);
     app.render(&mut pixmap, &fonts, &backend);
     display.present(&pixmap);
 
     let splash_start = Instant::now();
     let mut last_tick = Instant::now();
+    let mut last_activity = Instant::now();
     let mut boost = InteractiveBoost::new();
     let mut was_asleep = false;
     let mut last_power_toggle = Instant::now() - Duration::from_secs(5);
@@ -1312,6 +1420,7 @@ fn run() -> Result<()> {
         let events = input.poll();
         if !events.is_empty() {
             boost.pulse();
+            last_activity = Instant::now();
         }
         for ev in events {
             match ev {
@@ -1339,12 +1448,12 @@ fn run() -> Result<()> {
                 }
                 InputAction::Key(key) => match key {
                     HardwareKey::VolumeUp => {
-                        if !app.screen_asleep {
+                        if !app.screen_asleep && !app.screen_locked {
                             scroll_accum += 160.0;
                         }
                     }
                     HardwareKey::VolumeDown => {
-                        if !app.screen_asleep {
+                        if !app.screen_asleep && !app.screen_locked {
                             scroll_accum -= 160.0;
                         }
                     }
@@ -1372,6 +1481,15 @@ fn run() -> Result<()> {
         if app.tick_animation(dt_secs) {
             dirty = true;
         }
+        // Auto-sleep after configured idle timeout (disabled during Splash or when set to 0)
+        if !app.screen_asleep
+            && app.page != Page::Splash
+            && app.screen_timeout_secs > 0
+            && last_activity.elapsed() >= Duration::from_secs(app.screen_timeout_secs)
+        {
+            app.screen_asleep = true;
+            log_line(&format!("auto-sleep triggered after {}s idle", app.screen_timeout_secs));
+        }
         // Handle KMS plane detach on screen blank and clean pipeline restore on wake
         if app.screen_asleep && !was_asleep {
             was_asleep = true;
@@ -1380,8 +1498,12 @@ fn run() -> Result<()> {
             log_line(&format!("display blanked (kms_detach={blanked})"));
         } else if !app.screen_asleep && was_asleep {
             was_asleep = false;
+            last_activity = Instant::now();
             boost.pulse();
             display.set_blank(false);
+            if app.lockscreen_enabled {
+                app.enter_lockscreen(&pixmap);
+            }
             app.render(&mut pixmap, &fonts, &backend);
             // Frame 1: modeset commit (CRTC ACTIVE=1, dsi_display_enable)
             display.present(&pixmap);
@@ -1397,7 +1519,10 @@ fn run() -> Result<()> {
             if app.haptic_enabled {
                 backend.vibrate(app.haptic_pct.min(70), 22);
             }
-            log_line("display woken (kms pipeline restored + 2-frame DISPLAY_ON)");
+            log_line(&format!(
+                "display woken (kms pipeline restored + 2-frame DISPLAY_ON, locked={})",
+                app.screen_locked
+            ));
             dirty = false;
         }
         if dirty && !app.screen_asleep {
@@ -1506,6 +1631,11 @@ fn run() -> Result<()> {
             }
             app.render(&mut pixmap, &fonts, &backend);
             display.present(&pixmap);
+            last_activity = Instant::now();
+        }
+        if app.settings_dirty && !app.qp_dragging {
+            app.settings_dirty = false;
+            save_persisted_settings(&app);
         }
         if app.screenshot_requested || Path::new("/tmp/meridian_shot").exists() {
             app.screenshot_requested = false;
