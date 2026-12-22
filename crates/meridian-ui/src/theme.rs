@@ -56,20 +56,20 @@ impl Palette {
                 is_dark: true,
             },
             (SkinStyle::OneUi, ColorMode::Light) => Self {
-                bg: rgba(242, 242, 242, 255),           // #F2F2F2 One UI Settings canvas
+                bg: rgba(246, 246, 248, 255),           // #F6F6F8 One UI 9 Settings canvas
                 card: rgba(255, 255, 255, 255),         // #FFFFFF grouped card
-                card_alt: rgba(228, 228, 231, 255),     // #E4E4E7 sesl tonal button/track
-                divider: rgba(228, 228, 231, 255),      // #E4E4E7 sesl_list_divider_light
-                accent: rgba(56, 122, 255, 255),        // #387AFF authentic One UI blue
-                accent_soft: rgba(56, 122, 255, 26),
-                text_primary: rgba(1, 1, 2, 255),       // #010102 sesl_text1_light
-                text_secondary: rgba(99, 99, 104, 255), // #636368 sesl_text4_light
-                text_muted: rgba(132, 132, 135, 255),   // #848487 sesl_list_subheader_light
-                success: rgba(29, 114, 51, 255),
+                card_alt: rgba(229, 231, 235, 255),     // #E5E7EB One UI 9 master bar / tonal surface
+                divider: rgba(230, 230, 234, 255),      // #E6E6EA hairline divider
+                accent: rgba(47, 120, 240, 255),        // #2F78F0 authentic Samsung One UI 9 blue
+                accent_soft: rgba(47, 120, 240, 26),
+                text_primary: rgba(17, 17, 17, 255),    // #111111 One UI 9 primary text
+                text_secondary: rgba(118, 118, 122, 255), // #76767A One UI 9 secondary text
+                text_muted: rgba(118, 118, 122, 255),   // #76767A One UI 9 section subheader
+                success: rgba(40, 184, 106, 255),       // #28B86A Samsung green (+)
                 warning: rgba(137, 89, 0, 255),
                 danger: rgba(187, 51, 34, 255),
-                switch_off: rgba(153, 153, 158, 255),   // #99999E sesl_switch_track_off
-                card_radius_dp: 26.0,                   // sesl_rounded_corner_radius (SecSettings.apk)
+                switch_off: rgba(153, 153, 157, 255),   // #99999D sesl_switch_track_off
+                card_radius_dp: 26.0,                   // 26dp One UI 9 card radius
                 is_dark: false,
             },
             (SkinStyle::OxygenOs, ColorMode::Dark) => Self {
