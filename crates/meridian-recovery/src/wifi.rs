@@ -355,41 +355,155 @@ fn collect_ko_files(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn insmod_if_match(all_kos: &[PathBuf], patterns: &[&str]) -> Vec<String> {
-    let mut loaded = Vec::new();
-    for pat in patterns {
-        for ko in all_kos {
-            let fname = ko
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let matched = if let Some(prefix) = pat.strip_suffix('*') {
-                fname.starts_with(prefix)
+fn parse_modules_dep(mod_dir: &Path) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map = std::collections::HashMap::new();
+    let dep_path = mod_dir.join("modules.dep");
+    let Ok(txt) = std::fs::read_to_string(&dep_path) else {
+        return map;
+    };
+    for line in txt.lines() {
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let target = Path::new(lhs.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if target.is_empty() {
+            continue;
+        }
+        let deps: Vec<String> = rhs
+            .split_whitespace()
+            .filter_map(|p| Path::new(p).file_name().and_then(|s| s.to_str()))
+            .map(|s| s.to_lowercase())
+            .collect();
+        map.insert(target, deps);
+    }
+    map
+}
+
+fn insmod_one_recursive(
+    fname: &str,
+    ko_map: &std::collections::HashMap<String, PathBuf>,
+    dep_map: &std::collections::HashMap<String, Vec<String>>,
+    visited: &mut std::collections::HashSet<String>,
+    loaded: &mut Vec<String>,
+    depth: u8,
+) {
+    if depth == 0 || !visited.insert(fname.to_string()) {
+        return;
+    }
+    if let Some(deps) = dep_map.get(fname) {
+        for dep in deps {
+            insmod_one_recursive(dep, ko_map, dep_map, visited, loaded, depth - 1);
+        }
+    }
+    let Some(ko_path) = ko_map.get(fname) else {
+        return;
+    };
+    let out = Command::new("insmod").arg(ko_path).output();
+    match out {
+        Ok(o) if o.status.success() => {
+            wifi_log(&format!("insmod OK: {fname}"));
+            loaded.push(fname.to_string());
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if err.contains("File exists") {
+                loaded.push(fname.to_string());
             } else {
-                fname == *pat
-            };
-            if matched {
-                let out = Command::new("insmod").arg(ko).output();
-                match out {
-                    Ok(o) if o.status.success() => {
-                        wifi_log(&format!("insmod OK: {fname}"));
-                        loaded.push(fname);
-                    }
-                    Ok(o) => {
-                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                        if err.contains("File exists") {
-                            loaded.push(fname);
-                        } else {
-                            wifi_log(&format!("insmod {fname} failed: {err}"));
-                        }
-                    }
-                    Err(e) => wifi_log(&format!("insmod {fname} err: {e}")),
-                }
+                wifi_log(&format!("insmod {fname} failed: {err}"));
             }
+        }
+        Err(e) => wifi_log(&format!("insmod {fname} err: {e}")),
+    }
+}
+
+fn insmod_if_match(all_kos: &[PathBuf], patterns: &[&str]) -> Vec<String> {
+    let mut ko_map: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    // Prefer /vendor_dlkm over /vendor over /lib (insert in reverse or skip if already present)
+    for ko in all_kos {
+        if let Some(fname) = ko.file_name().and_then(|n| n.to_str()) {
+            ko_map.entry(fname.to_lowercase()).or_insert_with(|| ko.clone());
+        }
+    }
+    let mut dep_map = parse_modules_dep(Path::new("/vendor_dlkm/lib/modules"));
+    if dep_map.is_empty() {
+        dep_map = parse_modules_dep(Path::new("/vendor/lib/modules"));
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut loaded = Vec::new();
+
+    for pat in patterns {
+        let mut targets: Vec<String> = ko_map
+            .keys()
+            .filter(|fname| {
+                if let Some(prefix) = pat.strip_suffix('*') {
+                    fname.starts_with(prefix)
+                } else {
+                    fname.as_str() == *pat
+                }
+            })
+            .cloned()
+            .collect();
+        targets.sort();
+        for fname in targets {
+            insmod_one_recursive(&fname, &ko_map, &dep_map, &mut visited, &mut loaded, 8);
         }
     }
     loaded
+}
+
+/// Self-heal USB ConfigFS + FunctionFS ADB on GKI 6.6+ devices (e.g. S25 Ultra / SM8750)
+/// where `usb_f_fs.ko` / `libcomposite.ko` live in `/vendor_dlkm` and `init` failed to mount functionfs.
+fn ensure_adb_usb_gadget(all_kos: &[PathBuf]) {
+    if Path::new("/dev/usb-ffs/adb/ep0").exists() {
+        return;
+    }
+    wifi_log("ADB FunctionFS /dev/usb-ffs/adb/ep0 missing; self-healing USB ConfigFS gadget from vendor_dlkm...");
+    let _ = insmod_if_match(all_kos, &["configfs.ko", "libcomposite.ko", "usb_f_fs.ko", "usb_f_mtp.ko"]);
+
+    let _ = std::fs::create_dir_all("/config");
+    if !is_mounted("/config") {
+        let _ = Command::new("mount").args(["-t", "configfs", "none", "/config"]).status();
+    }
+    let _ = std::fs::create_dir_all("/dev/usb-ffs/adb");
+    if !is_mounted("/dev/usb-ffs/adb") {
+        let st = Command::new("mount")
+            .args(["-t", "functionfs", "-o", "uid=2000,gid=2000", "adb", "/dev/usb-ffs/adb"])
+            .status();
+        wifi_log(&format!("mount functionfs adb: ok={}", st.map(|s| s.success()).unwrap_or(false)));
+    }
+
+    let g1 = Path::new("/config/usb_gadget/g1");
+    let _ = std::fs::create_dir_all(g1.join("strings/0x409"));
+    let _ = std::fs::create_dir_all(g1.join("configs/b.1/strings/0x409"));
+    let _ = std::fs::create_dir_all(g1.join("functions/ffs.adb"));
+    let _ = std::fs::write(g1.join("idVendor"), "0x04e8");
+    let _ = std::fs::write(g1.join("idProduct"), "0x6860");
+    let _ = std::fs::write(g1.join("strings/0x409/manufacturer"), "Samsung");
+    let _ = std::fs::write(g1.join("strings/0x409/product"), "Meridian Recovery");
+    let _ = std::fs::write(g1.join("configs/b.1/MaxPower"), "500");
+    let link = g1.join("configs/b.1/f1");
+    if !link.exists() {
+        let _ = std::os::unix::fs::symlink(g1.join("functions/ffs.adb"), &link);
+    }
+
+    let _ = Command::new("setprop").args(["sys.usb.configfs", "1"]).status();
+    let _ = Command::new("setprop").args(["ctl.restart", "adbd"]).status();
+    std::thread::sleep(Duration::from_millis(600));
+
+    // Bind UDC (e.g. a600000.dwc3) so host PC enumerates ADB immediately
+    if let Ok(entries) = std::fs::read_dir("/sys/class/udc") {
+        if let Some(udc) = entries.flatten().next() {
+            let udc_name = udc.file_name().to_string_lossy().to_string();
+            let _ = std::fs::write(g1.join("UDC"), "");
+            std::thread::sleep(Duration::from_millis(80));
+            let ok = std::fs::write(g1.join("UDC"), &udc_name).is_ok();
+            wifi_log(&format!("bound ConfigFS ADB gadget to UDC={udc_name} (ok={ok})"));
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -759,8 +873,13 @@ pub fn bootstrap_wifi_driver() -> String {
         kos.len()
     ));
 
-    // 4. Load Wi-Fi dependency stack in order (Qualcomm CNSS/WCN, Broadcom, MediaTek)
+    // 3.5. Self-heal USB ConfigFS/FunctionFS ADB on GKI 6.6+ devices (S25 Ultra / SM8750)
+    ensure_adb_usb_gadget(&kos);
+
+    // 4. Load Wi-Fi dependency stack in order (with automatic modules.dep recursive resolution!)
     let order = [
+        "smem_mailbox*",
+        "qcom_smem*",
         "cnss_utils.ko",
         "cnss_prealloc.ko",
         "cnss_nl.ko",
