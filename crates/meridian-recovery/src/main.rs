@@ -1383,16 +1383,21 @@ fn run() -> Result<()> {
             boost.pulse();
             display.set_blank(false);
             app.render(&mut pixmap, &fonts, &backend);
+            // Frame 1: modeset commit (CRTC ACTIVE=1, dsi_display_enable)
+            display.present(&pixmap);
+            // Frame 2: active-pipeline flip to the alternating buffer so Qualcomm SDE /
+            // Samsung Command-Mode DSI deterministically fires `ss_event_frame_update_post : DISPLAY_ON`
+            // (0x29) on every single wake instead of staying at display_on=0 (~50% black screen).
             display.present(&pixmap);
             let target_bl = app.brightness_pct.max(15);
             backend.set_brightness(target_bl);
-            // Re-assert backlight after 35ms in case Samsung panel power-on sequence resets it
-            std::thread::sleep(Duration::from_millis(35));
+            // Re-assert backlight after 25ms in case panel post-enable resets it
+            std::thread::sleep(Duration::from_millis(25));
             backend.set_brightness(target_bl);
             if app.haptic_enabled {
                 backend.vibrate(app.haptic_pct.min(70), 22);
             }
-            log_line("display woken (kms pipeline restored)");
+            log_line("display woken (kms pipeline restored + 2-frame DISPLAY_ON)");
             dirty = false;
         }
         if dirty && !app.screen_asleep {
