@@ -3016,7 +3016,6 @@ impl App {
         let total_lines = filtered.len().max(1);
         let card_h = c.dp(28.0) + total_lines as f32 * line_h;
         c.fill_round_rect(pad, y, cw, card_h, r, pal.card);
-        self.finish_scroll_bounds(c, y + card_h);
         if filtered.is_empty() {
             c.draw_text("(无匹配内容)", pad + c.dp(16.0), y + c.dp(16.0), c.dp(13.0), pal.text_secondary, false);
         } else {
@@ -3025,6 +3024,7 @@ impl App {
                 c.draw_text(&s, pad + c.dp(14.0), y + c.dp(14.0) + i as f32 * line_h, c.dp(11.8), pal.text_primary, false);
             }
         }
+        self.finish_scroll_bounds(c, y + card_h);
         let title = if self.text_viewer_title.is_empty() {
             "文本查看器".to_string()
         } else {
