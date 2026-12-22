@@ -29,6 +29,7 @@ pub enum Page {
     Fastbootd,
     Settings,
     ScreenTimeout,
+    Timezone,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +43,7 @@ pub enum Action {
     ToggleColorMode,
     ToggleSkinStyle,
     CycleTimezone,
+    SetTimezone(i32),
     CycleScreenTimeout,
     SetScreenTimeout(u64),
     ToggleLockscreen,
@@ -586,16 +588,7 @@ impl App {
                 self.toast = None;
             }
             Action::Back => {
-                if self.page == Page::Fastbootd {
-                    let _ = backend.stop_fastbootd();
-                }
-                self.page = match self.page {
-                    Page::ScreenTimeout => Page::Settings,
-                    Page::TextViewer => Page::Files,
-                    _ => Page::Home,
-                };
-                self.scroll_y = 0.0;
-                self.toast = None;
+                self.navigate_back(backend);
             }
             Action::OpenQuickPanel => {
                 self.quick_panel_open = true;
@@ -946,6 +939,10 @@ impl App {
                 self.toast = Some(format!("时区已切换为 UTC{:+}", self.tz_hours));
                 self.settings_dirty = true;
             }
+            Action::SetTimezone(tz) => {
+                self.tz_hours = tz.clamp(-12, 14);
+                self.settings_dirty = true;
+            }
             Action::CycleScreenTimeout => {
                 self.screen_timeout_secs = match self.screen_timeout_secs {
                     30 => 60,
@@ -1241,10 +1238,7 @@ impl App {
                 self.edge_back_side = 0;
                 self.edge_back_progress = 0.0;
                 self.edge_back_retracting = false;
-                self.page = Page::Home;
-                self.scroll_y = 0.0;
-                self.scroll_vel = 0.0;
-                self.toast = None;
+                self.navigate_back(backend);
                 if self.haptic_enabled {
                     backend.vibrate(self.haptic_pct.min(50), 12);
                 }
@@ -1362,6 +1356,37 @@ impl App {
             self.scroll_vel = 0.0;
         }
         changed
+    }
+
+    fn navigate_back(&mut self, backend: &mut dyn PlatformBackend) {
+        if self.page == Page::Fastbootd {
+            let _ = backend.stop_fastbootd();
+        }
+        self.page = match self.page {
+            Page::ScreenTimeout | Page::Timezone => Page::Settings,
+            Page::TextViewer => Page::Files,
+            Page::Fastbootd => Page::Reboot,
+            _ => Page::Home,
+        };
+        self.scroll_y = 0.0;
+        self.scroll_vel = 0.0;
+        self.toast = None;
+    }
+
+    pub fn timezone_short_label(tz: i32) -> String {
+        match tz {
+            -8 => "UTC-8 · 洛杉矶 / 温哥华".into(),
+            -5 => "UTC-5 · 纽约 / 多伦多".into(),
+            0 => "UTC+0 · 伦敦 (GMT)".into(),
+            1 => "UTC+1 · 巴黎 / 柏林".into(),
+            3 => "UTC+3 · 莫斯科 / 伊斯坦布尔".into(),
+            4 => "UTC+4 · 迪拜".into(),
+            7 => "UTC+7 · 曼谷 / 河内".into(),
+            8 => "UTC+8 · 北京 / 香港 / 新加坡".into(),
+            9 => "UTC+9 · 东京 / 首尔".into(),
+            10 => "UTC+10 · 悉尼".into(),
+            other => format!("UTC{other:+}"),
+        }
     }
 
     pub fn timeout_label(secs: u64) -> &'static str {
@@ -1747,6 +1772,7 @@ impl App {
                 Page::Fastbootd => self.render_fastbootd(&mut c, &pal, &info, backend),
                 Page::Settings => self.render_settings(&mut c, &pal, &info),
                 Page::ScreenTimeout => self.render_screen_timeout(&mut c, &pal),
+                Page::Timezone => self.render_timezone(&mut c, &pal),
             }
             // Layer 2: Status Bar ALWAYS painted on top of page content & header
             self.render_status_bar(&mut c, &pal, &clock, info.battery_pct, info.charging);
@@ -3704,12 +3730,13 @@ impl App {
         draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), r2 + row_h * 0.5, c.dp(13.0), pal.text_muted);
         self.hitboxes.push(HitBox { x: pad, y: r2, w: cw, h: row_h, action: Action::Navigate(Page::ScreenTimeout) });
 
-        // Row 3: 时区
+        // Row 3: 时区 (opens authentic Samsung radio-button sub-page)
         let r3 = y + row_h * 2.0;
         c.fill_round_rect(pad + c.dp(20.0), r3, cw - c.dp(40.0), 1.0, 0.0, pal.divider);
         c.draw_text("时区", pad + c.dp(20.0), r3 + c.dp(13.0), c.dp(15.5), pal.text_primary, false);
-        c.draw_text(&format!("UTC{:+}", self.tz_hours), pad + c.dp(20.0), r3 + c.dp(37.0), c.dp(12.5), pal.accent, false);
-        self.hitboxes.push(HitBox { x: pad, y: r3, w: cw, h: row_h, action: Action::CycleTimezone });
+        c.draw_text(&Self::timezone_short_label(self.tz_hours), pad + c.dp(20.0), r3 + c.dp(37.0), c.dp(12.5), pal.accent, false);
+        draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), r3 + row_h * 0.5, c.dp(13.0), pal.text_muted);
+        self.hitboxes.push(HitBox { x: pad, y: r3, w: cw, h: row_h, action: Action::Navigate(Page::Timezone) });
         y += row_h * 3.0 + c.dp(18.0);
 
         // Authentic Samsung One UI 9 Settings Card 2: 锁定屏幕
@@ -3764,6 +3791,54 @@ impl App {
         }
         self.finish_scroll_bounds(c, y + row_h * opts.len() as f32);
         self.render_sub_header_overlay(c, pal, "屏幕自动熄灭");
+    }
+
+    fn render_timezone(&mut self, c: &mut Canvas, pal: &Palette) {
+        let y = self.sub_content_y(c);
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+        let opts: &[(i32, &str, &str)] = &[
+            (-8, "UTC-8 · 太平洋时间", "洛杉矶 / 温哥华"),
+            (-5, "UTC-5 · 美国东部时间", "纽约 / 多伦多"),
+            (0, "UTC+0 · 格林尼治标准时间", "伦敦 / 世界协调时"),
+            (1, "UTC+1 · 中欧时间", "巴黎 / 柏林 / 罗马"),
+            (3, "UTC+3 · 莫斯科时间", "莫斯科 / 伊斯坦布尔"),
+            (4, "UTC+4 · 海湾标准时间", "迪拜 / 阿布扎比"),
+            (7, "UTC+7 · 印度支那时间", "曼谷 / 河内 / 雅加达"),
+            (8, "UTC+8 · 中国标准时间", "北京 / 香港 / 台北 / 新加坡"),
+            (9, "UTC+9 · 日本/韩国标准时间", "东京 / 首尔"),
+            (10, "UTC+10 · 澳大利亚东部时间", "悉尼 / 墨尔本"),
+        ];
+        let row_h = c.dp(66.0);
+        c.fill_round_rect(pad, y, cw, row_h * opts.len() as f32, r, pal.card);
+        for (i, &(tz, title, cities)) in opts.iter().enumerate() {
+            let ry = y + i as f32 * row_h;
+            if i > 0 {
+                c.fill_round_rect(pad + c.dp(56.0), ry, cw - c.dp(74.0), 1.0, 0.0, pal.divider);
+            }
+            let selected = self.tz_hours == tz;
+            let cx = pad + c.dp(30.0);
+            let cy = ry + row_h * 0.5;
+            if selected {
+                c.fill_circle(cx, cy, c.dp(10.5), pal.accent);
+                c.fill_circle(cx, cy, c.dp(4.2), Color::WHITE);
+            } else {
+                c.fill_circle(cx, cy, c.dp(10.5), pal.text_muted);
+                c.fill_circle(cx, cy, c.dp(8.5), pal.card);
+            }
+            c.draw_text(title, pad + c.dp(56.0), ry + c.dp(13.0), c.dp(15.0), pal.text_primary, selected);
+            c.draw_text(cities, pad + c.dp(56.0), ry + c.dp(37.0), c.dp(12.0), pal.text_secondary, false);
+            self.hitboxes.push(HitBox {
+                x: pad,
+                y: ry,
+                w: cw,
+                h: row_h,
+                action: Action::SetTimezone(tz),
+            });
+        }
+        self.finish_scroll_bounds(c, y + row_h * opts.len() as f32);
+        self.render_sub_header_overlay(c, pal, "时区");
     }
 
     fn render_modules(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
