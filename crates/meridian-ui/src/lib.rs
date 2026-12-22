@@ -522,12 +522,50 @@ impl App {
                 });
                 return true;
             }
-            Action::Reboot(RebootTarget::Edl) => {
+            Action::Reboot(target) => {
+                let (title, message, confirm_label, destructive) = match target {
+                    RebootTarget::System => (
+                        "重启到系统？",
+                        "设备将正常重启进入 Android / Meridian OS。",
+                        "立即重启",
+                        false,
+                    ),
+                    RebootTarget::Recovery => (
+                        "重启到 Recovery？",
+                        "设备将重新启动并再次进入 Meridian Recovery。",
+                        "立即重启",
+                        false,
+                    ),
+                    RebootTarget::Download => (
+                        "重启到 Download 模式？",
+                        "设备将重启进入 Odin / Brokkr 线刷模式。",
+                        "确认进入",
+                        false,
+                    ),
+                    RebootTarget::Fastbootd => (
+                        "重启到 Fastbootd？",
+                        "设备将重启进入用户态 Fastboot 模式。",
+                        "确认进入",
+                        false,
+                    ),
+                    RebootTarget::Edl => (
+                        "进入高通 EDL 9008 模式？",
+                        "设备将黑屏进入底层 9008 深度刷机模式，仅在救砖时使用。",
+                        "确认进入",
+                        true,
+                    ),
+                    RebootTarget::PowerOff => (
+                        "确认关机？",
+                        "设备将安全关闭电源。",
+                        "立即关机",
+                        true,
+                    ),
+                };
                 self.confirm_dialog = Some(ConfirmDialog {
-                    title: "进入高通 EDL 9008 模式？".into(),
-                    message: "设备将黑屏进入底层 9008 深度刷机模式，仅在救砖时使用。".into(),
-                    confirm_label: "确认进入".into(),
-                    destructive: true,
+                    title: title.into(),
+                    message: message.into(),
+                    confirm_label: confirm_label.into(),
+                    destructive,
                     action,
                 });
                 return true;
