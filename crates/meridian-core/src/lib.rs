@@ -272,10 +272,10 @@ pub trait PlatformBackend {
     }
     fn backup_partitions_info(&self) -> Vec<BackupPartition> {
         vec![
-            BackupPartition { name: "boot".into(), label: "内核 Boot".into(), block_path: PathBuf::from("/dev/block/by-name/boot"), size_mb: 64 },
-            BackupPartition { name: "init_boot".into(), label: "Init Boot (Root)".into(), block_path: PathBuf::from("/dev/block/by-name/init_boot"), size_mb: 8 },
+            BackupPartition { name: "boot".into(), label: "Boot".into(), block_path: PathBuf::from("/dev/block/by-name/boot"), size_mb: 64 },
+            BackupPartition { name: "init_boot".into(), label: "Init Boot".into(), block_path: PathBuf::from("/dev/block/by-name/init_boot"), size_mb: 8 },
             BackupPartition { name: "recovery".into(), label: "Recovery".into(), block_path: PathBuf::from("/dev/block/by-name/recovery"), size_mb: 104 },
-            BackupPartition { name: "efs".into(), label: "EFS 基带校准".into(), block_path: PathBuf::from("/dev/block/by-name/efs"), size_mb: 20 },
+            BackupPartition { name: "efs".into(), label: "EFS".into(), block_path: PathBuf::from("/dev/block/by-name/efs"), size_mb: 20 },
         ]
     }
     fn create_backup(&mut self, names: &[String]) -> anyhow::Result<String> {

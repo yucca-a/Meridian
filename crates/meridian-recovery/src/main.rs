@@ -1068,26 +1068,19 @@ impl PlatformBackend for AndroidBackend {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
         let candidates = [
-            ("boot", "内核 Boot"),
-            ("init_boot", "Init Boot (Root)"),
+            ("boot", "Boot"),
+            ("init_boot", "Init Boot"),
             ("recovery", "Recovery"),
             ("vendor_boot", "Vendor Boot"),
-            ("dtbo", "DTBO 设备树"),
-            ("super", "Super 动态系统分区 (大)"),
-            ("efs", "EFS 基带校准"),
-            ("sec_efs", "Sec EFS 安全校准"),
-            ("modem", "Modem 基带固件"),
-            ("modemst1", "Modemst1 射频校准"),
-            ("modemst2", "Modemst2 射频校准"),
-            ("fsg", "FSG 基带黄金备份"),
-            ("dsp", "DSP 音频/传感器固件"),
-            ("persist", "Persist 传感器校准"),
-            ("optics", "Optics 运营商配置"),
-            ("prism", "Prism 区域预置"),
-            ("param", "Param 启动参数"),
-            ("metadata", "Metadata 加密元数据"),
-            ("vbmeta", "VBMeta 校验分区"),
-            ("vbmeta_system", "VBMeta System 校验"),
+            ("dtbo", "DTBO"),
+            ("super", "Super"),
+            ("efs", "EFS"),
+            ("sec_efs", "Sec EFS"),
+            ("optics", "Optics"),
+            ("prism", "Prism"),
+            ("modem", "Modem"),
+            ("vbmeta", "VBMeta"),
+            ("vbmeta_system", "VBMeta System"),
         ];
         let mut out = Vec::new();
         for (name, label) in candidates {

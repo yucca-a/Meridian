@@ -1471,7 +1471,7 @@ impl App {
         self.haptic_slider = None;
         self.last_screen_w = pixmap.width() as f32;
         self.last_screen_h = pixmap.height() as f32;
-        self.max_scroll_y = (self.last_screen_w / 360.0).max(1.0) * 600.0;
+        self.max_scroll_y = 0.0;
         let pal = Palette::resolve(self.skin, self.mode);
         let info = backend.device_info();
         let (real_advice, clock) = NoonAdvice::now_with_tz(self.tz_hours);
@@ -2130,6 +2130,15 @@ impl App {
     /// Native One UI 9 Settings Home Screen:
     /// Scrolling cards rendered FIRST, then opaque collapsible top app bar painted cleanly on top
     /// so cards never bleed through the title or overlap the status bar.
+    fn finish_scroll_bounds(&mut self, c: &Canvas, content_end_y: f32) {
+        let unscrolled_end = content_end_y + self.scroll_y;
+        let view_h = c.pixmap.height() as f32;
+        self.max_scroll_y = (unscrolled_end - view_h + c.dp(36.0)).max(0.0);
+        if self.scroll_y > self.max_scroll_y {
+            self.scroll_y = self.max_scroll_y;
+        }
+    }
+
     fn render_home(&mut self, c: &mut Canvas, pal: &Palette, info: &DeviceInfo) {
         let w = c.pixmap.width() as f32;
         let pad = c.dp(16.0);
@@ -2254,7 +2263,7 @@ impl App {
             "OxygenOS"
         };
         let settings_sub = format!("{mode_str} · {skin_str} · UTC{:+}", self.tz_hours);
-        let _ = self.render_settings_group(
+        let end_y = self.render_settings_group(
             c,
             pal,
             pad,
@@ -2277,6 +2286,7 @@ impl App {
                 ),
             ],
         );
+        self.finish_scroll_bounds(c, end_y);
 
         // Paint opaque collapsible top header mask OVER scrolled cards (zero bleed-through!)
         c.fill_round_rect(0.0, 0.0, w, header_h, 0.0, pal.bg);
@@ -2535,7 +2545,7 @@ impl App {
 
         let selinux_sub = format!("当前状态：{}（点击实时切换）", info.selinux_mode);
         let avb_sub = format!("当前状态：{}（点击查看详情）", info.avb_status);
-        let _ = self.render_settings_group(
+        let end_y = self.render_settings_group(
             c,
             pal,
             pad,
@@ -2572,6 +2582,7 @@ impl App {
                 ),
             ],
         );
+        self.finish_scroll_bounds(c, end_y);
         self.render_sub_header_overlay(c, pal, "高级工具");
     }
 
@@ -2776,7 +2787,7 @@ impl App {
         let total_lines = self.text_viewer_lines.len().max(1);
         let card_h = c.dp(28.0) + total_lines as f32 * line_h;
         c.fill_round_rect(pad, y, cw, card_h, r, pal.card);
-        self.max_scroll_y = (card_h + c.dp(200.0) - c.pixmap.height() as f32).max(c.dp(200.0));
+        self.finish_scroll_bounds(c, y + card_h);
         if self.text_viewer_lines.is_empty() {
             c.draw_text("(空文件)", pad + c.dp(16.0), y + c.dp(16.0), c.dp(13.0), pal.text_secondary, false);
         } else {
@@ -2861,7 +2872,7 @@ impl App {
 
         let row_h = c.dp(62.0);
         c.fill_round_rect(pad, y, cw, row_h * total_rows as f32, r, pal.card);
-        self.max_scroll_y = ((y + self.scroll_y + row_h * total_rows as f32) - c.pixmap.height() as f32 + c.dp(80.0)).max(c.dp(200.0));
+        self.finish_scroll_bounds(c, y + row_h * total_rows as f32);
         let mut row_idx = 0usize;
 
         if has_parent {
@@ -3054,7 +3065,7 @@ impl App {
             }
             y += lh + c.dp(24.0);
         }
-        self.max_scroll_y = ((y + self.scroll_y) - c.pixmap.height() as f32 + c.dp(60.0)).max(c.dp(200.0));
+        self.finish_scroll_bounds(c, y);
         self.render_sub_header_overlay(c, pal, "安装刷机包");
     }
 
@@ -3129,7 +3140,7 @@ impl App {
         }
         let fy = y + row_h * parts.len() as f32 + c.dp(16.0);
         c.draw_text("文件系统检查与修复（需先卸载对应分区）", pad + c.dp(12.0), fy, c.dp(12.2), pal.text_muted, true);
-        let _ = self.render_settings_group(
+        let end_y = self.render_settings_group(
             c,
             pal,
             pad,
@@ -3152,6 +3163,7 @@ impl App {
                 ),
             ],
         );
+        self.finish_scroll_bounds(c, end_y);
         self.render_sub_header_overlay(c, pal, "分区挂载");
     }
 
@@ -3390,7 +3402,7 @@ impl App {
                 self.hitboxes.push(HitBox { x: rx, y: py, w: c.dp(40.0), h: pill_h, action: Action::RemoveModule(m.id.clone()) });
             }
             y += row_h * mods.len() as f32 + c.dp(14.0);
-            let _ = y;
+            self.finish_scroll_bounds(c, y);
         }
         self.render_sub_header_overlay(c, pal, "模块管理");
     }
@@ -3480,7 +3492,7 @@ impl App {
             }
             y += sh * snaps.len() as f32 + c.dp(32.0);
         }
-        self.max_scroll_y = ((y + self.scroll_y) - c.pixmap.height() as f32 + c.dp(60.0)).max(c.dp(200.0));
+        self.finish_scroll_bounds(c, y);
         self.render_sub_header_overlay(c, pal, "备份与恢复");
     }
 }
