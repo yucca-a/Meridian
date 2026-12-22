@@ -126,6 +126,7 @@ pub struct App {
     pub tz_hours: i32,
     pub scroll_y: f32,
     pub scroll_vel: f32,
+    pub max_scroll_y: f32,
     pub current_dir: PathBuf,
     pub toast: Option<String>,
     pub logs: Vec<String>,
@@ -195,6 +196,7 @@ impl Default for App {
             tz_hours: 8,
             scroll_y: 0.0,
             scroll_vel: 0.0,
+            max_scroll_y: 1200.0,
             current_dir: PathBuf::from("/sdcard"),
             toast: None,
             logs: Vec::new(),
@@ -1063,7 +1065,7 @@ impl App {
     }
 
     pub fn on_scroll(&mut self, dy: f32) {
-        self.scroll_y = (self.scroll_y - dy).clamp(0.0, 900.0);
+        self.scroll_y = (self.scroll_y - dy).clamp(0.0, self.max_scroll_y);
         self.scroll_vel = self.scroll_vel * 0.45 + dy * 0.55;
     }
 
@@ -1133,7 +1135,7 @@ impl App {
         // Time-based scroll inertia glide
         if self.scroll_vel.abs() >= 0.8 {
             let prev = self.scroll_y;
-            self.scroll_y = (self.scroll_y - self.scroll_vel).clamp(0.0, 900.0);
+            self.scroll_y = (self.scroll_y - self.scroll_vel).clamp(0.0, self.max_scroll_y);
             self.scroll_vel *= (-10.0 * dt).exp();
             if (self.scroll_y - prev).abs() > 0.3 {
                 changed = true;
@@ -1469,6 +1471,7 @@ impl App {
         self.haptic_slider = None;
         self.last_screen_w = pixmap.width() as f32;
         self.last_screen_h = pixmap.height() as f32;
+        self.max_scroll_y = (self.last_screen_w / 360.0).max(1.0) * 600.0;
         let pal = Palette::resolve(self.skin, self.mode);
         let info = backend.device_info();
         let (real_advice, clock) = NoonAdvice::now_with_tz(self.tz_hours);
@@ -2773,6 +2776,7 @@ impl App {
         let total_lines = self.text_viewer_lines.len().max(1);
         let card_h = c.dp(28.0) + total_lines as f32 * line_h;
         c.fill_round_rect(pad, y, cw, card_h, r, pal.card);
+        self.max_scroll_y = (card_h + c.dp(200.0) - c.pixmap.height() as f32).max(c.dp(200.0));
         if self.text_viewer_lines.is_empty() {
             c.draw_text("(空文件)", pad + c.dp(16.0), y + c.dp(16.0), c.dp(13.0), pal.text_secondary, false);
         } else {
@@ -2857,6 +2861,7 @@ impl App {
 
         let row_h = c.dp(62.0);
         c.fill_round_rect(pad, y, cw, row_h * total_rows as f32, r, pal.card);
+        self.max_scroll_y = ((y + self.scroll_y + row_h * total_rows as f32) - c.pixmap.height() as f32 + c.dp(80.0)).max(c.dp(200.0));
         let mut row_idx = 0usize;
 
         if has_parent {
@@ -3047,7 +3052,9 @@ impl App {
                 let s: String = line.chars().take(44).collect();
                 c.draw_text(&s, pad + c.dp(16.0), y + c.dp(12.0 + i as f32 * 19.0), c.dp(11.8), pal.text_secondary, false);
             }
+            y += lh + c.dp(24.0);
         }
+        self.max_scroll_y = ((y + self.scroll_y) - c.pixmap.height() as f32 + c.dp(60.0)).max(c.dp(200.0));
         self.render_sub_header_overlay(c, pal, "安装刷机包");
     }
 
@@ -3417,6 +3424,20 @@ impl App {
         self.hitboxes.push(HitBox { x: pad, y: oy2, w: cw, h: opt_h, action: Action::ToggleBackupToOtg });
         y += opt_h * 2.0 + c.dp(14.0);
 
+        // Primary Create Backup button right under options (no scrolling past 20 partitions needed!)
+        let btn_h = c.dp(50.0);
+        c.fill_round_rect(pad, y, cw, btn_h, c.dp(25.0), pal.accent);
+        c.draw_text_centered(
+            &format!("立即备份已选分区 ({})", self.backup_selected.len()),
+            pad + cw * 0.5,
+            y + c.dp(15.0),
+            c.dp(15.0),
+            Color::WHITE,
+            true,
+        );
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: btn_h, action: Action::CreateBackup });
+        y += btn_h + c.dp(14.0);
+
         // Section 1: Selectable Partitions to Backup
         let parts = backend.backup_partitions_info();
         let row_h = c.dp(62.0);
@@ -3433,22 +3454,8 @@ impl App {
                 self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), ry + row_h * 0.5, selected);
                 self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::ToggleBackupPart(p.name.clone()) });
             }
-            y += row_h * parts.len() as f32 + c.dp(14.0);
+            y += row_h * parts.len() as f32 + c.dp(18.0);
         }
-
-        // Primary Create Backup button
-        let btn_h = c.dp(50.0);
-        c.fill_round_rect(pad, y, cw, btn_h, c.dp(25.0), pal.accent);
-        c.draw_text_centered(
-            &format!("立即备份已选分区 ({})", self.backup_selected.len()),
-            pad + cw * 0.5,
-            y + c.dp(15.0),
-            c.dp(15.0),
-            Color::WHITE,
-            true,
-        );
-        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: btn_h, action: Action::CreateBackup });
-        y += btn_h + c.dp(18.0);
 
         // Section 2: Existing Backup Snapshots
         let snaps = backend.list_backups();
@@ -3457,6 +3464,7 @@ impl App {
         if snaps.is_empty() {
             c.fill_round_rect(pad, y, cw, c.dp(62.0), r, pal.card);
             c.draw_text("暂无本地备份快照（将保存在 /sdcard/Meridian/Backups）", pad + c.dp(18.0), y + c.dp(21.0), c.dp(12.2), pal.text_secondary, false);
+            y += c.dp(80.0);
         } else {
             let sh = c.dp(64.0);
             c.fill_round_rect(pad, y, cw, sh * snaps.len() as f32, r, pal.card);
@@ -3470,7 +3478,9 @@ impl App {
                 draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), ry + sh * 0.5, c.dp(13.0), pal.text_muted);
                 self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: sh, action: Action::RestoreBackup(s.path.clone()) });
             }
+            y += sh * snaps.len() as f32 + c.dp(32.0);
         }
+        self.max_scroll_y = ((y + self.scroll_y) - c.pixmap.height() as f32 + c.dp(60.0)).max(c.dp(200.0));
         self.render_sub_header_overlay(c, pal, "备份与恢复");
     }
 }
