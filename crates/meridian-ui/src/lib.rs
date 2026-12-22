@@ -1123,12 +1123,8 @@ impl App {
 
         // Top lock indicator + battery %
         let top_fg = Color::from_rgba8(255, 255, 255, alpha_u8(215));
-        let bat_str = if info.charging {
-            format!("{}% ⚡", info.battery_pct)
-        } else {
-            format!("{}%", info.battery_pct)
-        };
-        c.draw_text(&bat_str, w - c.dp(66.0), c.dp(20.0), c.dp(13.0), top_fg, true);
+        let bat_str = format!("{}%", info.battery_pct);
+        c.draw_text(&bat_str, w - c.dp(54.0), c.dp(20.0), c.dp(13.0), top_fg, true);
 
         // Centered One UI 9 Big Lock Clock
         let clock_y = h * 0.21 - lift;
