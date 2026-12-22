@@ -1461,6 +1461,14 @@ impl PlatformBackend for AndroidBackend {
         wifi::wifi_status()
     }
 
+    fn wifi_cached_networks(&self) -> Vec<WifiNetwork> {
+        wifi::cached_networks()
+    }
+
+    fn wifi_busy_label(&self) -> Option<String> {
+        wifi::busy_label()
+    }
+
     fn wifi_scan(&mut self) -> Result<Vec<WifiNetwork>> {
         wifi::scan_networks()
     }
@@ -1853,6 +1861,7 @@ fn run() -> Result<()> {
 
     let haptics = Haptics::open();
     log_line(&format!("haptics opened: {}", haptics.device_name()));
+    wifi::start_background_worker();
     let mut backend = AndroidBackend::new(haptics);
     let mod_cnt = backend.list_modules().len();
     let part_cnt = backend.backup_partitions_info().len();
@@ -1967,6 +1976,9 @@ fn run() -> Result<()> {
             dirty = true;
         }
         if app.tick_animation(dt_secs) {
+            dirty = true;
+        }
+        if app.page == Page::Wifi && wifi::take_ui_dirty() {
             dirty = true;
         }
         // Adaptive Auto-Brightness (iOS-style logarithmic + hysteresis + smooth asymmetric easing)

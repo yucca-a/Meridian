@@ -12,10 +12,148 @@ use std::io::Write;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WPA_CTRL_DIR: &str = "/tmp/wpa_ctrl";
 const WPA_CONF_PATH: &str = "/tmp/meridian_wpa.conf";
+
+struct WifiCache {
+    status: WifiStatus,
+    networks: Vec<WifiNetwork>,
+    busy_label: Option<String>,
+}
+
+enum WifiCmd {
+    Scan,
+    Connect { ssid: String, password: String },
+}
+
+struct WifiWorker {
+    cache: Arc<Mutex<WifiCache>>,
+    tx: mpsc::Sender<WifiCmd>,
+    ui_dirty: Arc<AtomicBool>,
+}
+
+static WORKER: OnceLock<WifiWorker> = OnceLock::new();
+
+pub fn start_background_worker() {
+    let _ = WORKER.get_or_init(|| {
+        let initial = WifiCache {
+            status: WifiStatus {
+                available: find_wlan_iface().is_some(),
+                connected: false,
+                ssid: String::new(),
+                ip: String::new(),
+                detail: "正在后台准备 Wi-Fi...".into(),
+            },
+            networks: Vec::new(),
+            busy_label: Some("正在初始化 Wi-Fi...".into()),
+        };
+        let cache = Arc::new(Mutex::new(initial));
+        let ui_dirty = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<WifiCmd>();
+
+        let cache_bg = Arc::clone(&cache);
+        let dirty_bg = Arc::clone(&ui_dirty);
+        std::thread::spawn(move || {
+            // 1. Fast path if wlan0 already pre-loaded by ramdisk/device init; otherwise silent background bootstrap
+            if find_wlan_iface().is_none() {
+                let _ = bootstrap_wifi_driver();
+            }
+            if let Some(iface) = find_wlan_iface() {
+                let _ = iface_up(&iface);
+                let _ = ensure_wpa_supplicant(&iface);
+            }
+            // 2. Initial background scan so SSIDs are ready immediately when user opens Wi-Fi page
+            let nets = scan_networks_sync().unwrap_or_default();
+            let st = query_wifi_status_sync();
+            if let Ok(mut g) = cache_bg.lock() {
+                g.status = st;
+                g.networks = nets;
+                g.busy_label = None;
+            }
+            dirty_bg.store(true, Ordering::Relaxed);
+
+            // 3. Command loop + periodic passive status refresh every 3s
+            loop {
+                match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(WifiCmd::Scan) => {
+                        if let Ok(mut g) = cache_bg.lock() {
+                            g.busy_label = Some("正在扫描...".into());
+                        }
+                        dirty_bg.store(true, Ordering::Relaxed);
+                        let res = scan_networks_sync();
+                        let st = query_wifi_status_sync();
+                        if let Ok(mut g) = cache_bg.lock() {
+                            g.status = st;
+                            if let Ok(list) = res {
+                                g.networks = list;
+                            }
+                            g.busy_label = None;
+                        }
+                        dirty_bg.store(true, Ordering::Relaxed);
+                    }
+                    Ok(WifiCmd::Connect { ssid, password }) => {
+                        if let Ok(mut g) = cache_bg.lock() {
+                            g.busy_label = Some(format!("正在连接 {ssid}..."));
+                        }
+                        dirty_bg.store(true, Ordering::Relaxed);
+                        let res = connect_network_sync(&ssid, &password);
+                        let mut st = query_wifi_status_sync();
+                        if let Err(e) = res {
+                            st.detail = format!("连接失败: {e}");
+                        }
+                        if let Ok(mut g) = cache_bg.lock() {
+                            g.status = st;
+                            g.busy_label = None;
+                        }
+                        dirty_bg.store(true, Ordering::Relaxed);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let st = query_wifi_status_sync();
+                        if let Ok(mut g) = cache_bg.lock() {
+                            if g.status.connected != st.connected
+                                || g.status.ip != st.ip
+                                || g.status.ssid != st.ssid
+                                || g.status.available != st.available
+                            {
+                                g.status = st;
+                                dirty_bg.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
+        WifiWorker { cache, tx, ui_dirty }
+    });
+}
+
+pub fn take_ui_dirty() -> bool {
+    WORKER
+        .get()
+        .map(|w| w.ui_dirty.swap(false, Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+pub fn cached_networks() -> Vec<WifiNetwork> {
+    start_background_worker();
+    WORKER
+        .get()
+        .and_then(|w| w.cache.lock().ok().map(|g| g.networks.clone()))
+        .unwrap_or_default()
+}
+
+pub fn busy_label() -> Option<String> {
+    start_background_worker();
+    WORKER
+        .get()
+        .and_then(|w| w.cache.lock().ok().and_then(|g| g.busy_label.clone()))
+}
 
 fn wifi_log(msg: &str) {
     let line = format!("[meridian] wifi: {msg}\n");
@@ -626,6 +764,20 @@ fn unescape_wpa_ssid(raw: &str) -> String {
 }
 
 pub fn wifi_status() -> WifiStatus {
+    start_background_worker();
+    WORKER
+        .get()
+        .and_then(|w| w.cache.lock().ok().map(|g| g.status.clone()))
+        .unwrap_or_else(|| WifiStatus {
+            available: false,
+            connected: false,
+            ssid: String::new(),
+            ip: String::new(),
+            detail: "Wi-Fi 初始化中...".into(),
+        })
+}
+
+fn query_wifi_status_sync() -> WifiStatus {
     let Some(iface) = find_wlan_iface() else {
         return WifiStatus {
             available: false,
@@ -679,6 +831,17 @@ pub fn wifi_status() -> WifiStatus {
 }
 
 pub fn scan_networks() -> Result<Vec<WifiNetwork>> {
+    start_background_worker();
+    if let Some(w) = WORKER.get() {
+        let _ = w.tx.send(WifiCmd::Scan);
+        if let Ok(g) = w.cache.lock() {
+            return Ok(g.networks.clone());
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn scan_networks_sync() -> Result<Vec<WifiNetwork>> {
     if find_wlan_iface().is_none() {
         let boot_msg = bootstrap_wifi_driver();
         if find_wlan_iface().is_none() {
@@ -698,25 +861,32 @@ pub fn scan_networks() -> Result<Vec<WifiNetwork>> {
     let _ = Command::new(&wpa_cli)
         .args(["-p", WPA_CTRL_DIR, "-i", &iface, "scan"])
         .status();
-    std::thread::sleep(Duration::from_millis(1600));
-    if let Ok(out) = Command::new(&wpa_cli)
-        .args(["-p", WPA_CTRL_DIR, "-i", &iface, "scan_results"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() >= 5 {
-                let rssi = cols[2].trim().parse::<i32>().unwrap_or(-70);
-                let flags = cols[3];
-                let ssid = unescape_wpa_ssid(cols[4].trim());
-                if !ssid.is_empty() && !nets.iter().any(|n| n.ssid == ssid) {
-                    nets.push(WifiNetwork {
-                        ssid,
-                        rssi,
-                        secured: flags.contains("WPA") || flags.contains("WEP") || flags.contains("SAE"),
-                    });
+    // Poll scan_results up to 3.6s so 2.4GHz+5GHz SSIDs populate reliably on first scan
+    for attempt in 0..3 {
+        std::thread::sleep(Duration::from_millis(1200));
+        nets.clear();
+        if let Ok(out) = Command::new(&wpa_cli)
+            .args(["-p", WPA_CTRL_DIR, "-i", &iface, "scan_results"])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 5 {
+                    let rssi = cols[2].trim().parse::<i32>().unwrap_or(-70);
+                    let flags = cols[3];
+                    let ssid = unescape_wpa_ssid(cols[4].trim());
+                    if !ssid.is_empty() && !nets.iter().any(|n| n.ssid == ssid) {
+                        nets.push(WifiNetwork {
+                            ssid,
+                            rssi,
+                            secured: flags.contains("WPA") || flags.contains("WEP") || flags.contains("SAE"),
+                        });
+                    }
                 }
             }
+        }
+        if !nets.is_empty() || attempt == 2 {
+            break;
         }
     }
 
@@ -726,6 +896,17 @@ pub fn scan_networks() -> Result<Vec<WifiNetwork>> {
 }
 
 pub fn connect_network(ssid: &str, password: &str) -> Result<String> {
+    start_background_worker();
+    if let Some(w) = WORKER.get() {
+        let _ = w.tx.send(WifiCmd::Connect {
+            ssid: ssid.to_string(),
+            password: password.to_string(),
+        });
+    }
+    Ok(format!("正在连接 {ssid}..."))
+}
+
+fn connect_network_sync(ssid: &str, password: &str) -> Result<String> {
     let Some(iface) = find_wlan_iface() else {
         bail!("未检测到 wlan0 网卡");
     };

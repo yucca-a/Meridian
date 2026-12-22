@@ -334,6 +334,12 @@ pub trait PlatformBackend {
             detail: "预览模式：未接入真实无线网卡".into(),
         }
     }
+    fn wifi_cached_networks(&self) -> Vec<WifiNetwork> {
+        Vec::new()
+    }
+    fn wifi_busy_label(&self) -> Option<String> {
+        None
+    }
     fn wifi_scan(&mut self) -> anyhow::Result<Vec<WifiNetwork>> {
         Ok(Vec::new())
     }

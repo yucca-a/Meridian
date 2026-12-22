@@ -101,6 +101,8 @@ pub enum Action {
     WifiKey(&'static str),
     WifiBackspace,
     WifiToggleShift,
+    WifiToggleSymbols,
+    Noop,
     TermKey(&'static str),
     TermBackspace,
     TermExec,
@@ -212,7 +214,13 @@ pub struct App {
     pub wifi_networks: Vec<meridian_core::WifiNetwork>,
     pub wifi_selected_ssid: Option<String>,
     pub wifi_password: String,
-    pub wifi_kb_shift: bool,
+    pub wifi_shift_mode: u8, // 0 = lower, 1 = shift once, 2 = caps lock
+    pub wifi_shift_tap_at: Option<std::time::Instant>,
+    pub wifi_kb_symbols: bool,
+    pub prev_frame_buf: Vec<u8>,
+    pub page_trans_snap: Option<Vec<u8>>,
+    pub page_trans_dir: i8, // +1 push, -1 pop, 0 idle
+    pub page_trans_prog: f32,
     pub last_asleep_tap: Option<std::time::Instant>,
     pub hitboxes: Vec<HitBox>,
 }
@@ -303,7 +311,13 @@ impl Default for App {
             wifi_networks: Vec::new(),
             wifi_selected_ssid: None,
             wifi_password: String::new(),
-            wifi_kb_shift: false,
+            wifi_shift_mode: 0,
+            wifi_shift_tap_at: None,
+            wifi_kb_symbols: false,
+            prev_frame_buf: Vec::new(),
+            page_trans_snap: None,
+            page_trans_dir: 0,
+            page_trans_prog: 1.0,
             last_asleep_tap: None,
             hitboxes: Vec::new(),
         }
@@ -592,16 +606,26 @@ impl App {
     fn execute_action(&mut self, action: Action, backend: &mut dyn PlatformBackend) {
         match action {
             Action::Navigate(p) => {
+                if self.page != p && self.page != Page::Splash {
+                    self.start_page_transition(if p == Page::Home { -1 } else { 1 });
+                }
                 if p == Page::Home {
                     self.page_stack.clear();
                 } else if self.page != p && self.page != Page::Splash {
                     self.page_stack.push(self.page.clone());
                 }
-                self.page = p;
+                self.page = p.clone();
                 self.quick_panel_open = false;
                 self.scroll_y = 0.0;
                 self.scroll_vel = 0.0;
                 self.toast = None;
+                if p == Page::Wifi {
+                    self.wifi_selected_ssid = None;
+                    self.wifi_password.clear();
+                    self.wifi_shift_mode = 0;
+                    self.wifi_kb_symbols = false;
+                    let _ = backend.wifi_scan();
+                }
             }
             Action::Back => {
                 self.navigate_back(backend);
@@ -849,20 +873,17 @@ impl App {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("槽位切换失败: {e}")),
             },
-            Action::WifiScan => match backend.wifi_scan() {
-                Ok(list) => {
-                    let cnt = list.len();
-                    self.wifi_networks = list;
-                    self.toast = Some(format!("扫描完成，发现 {cnt} 个网络"));
-                }
-                Err(e) => self.toast = Some(format!("{e}")),
-            },
+            Action::WifiScan => {
+                let _ = backend.wifi_scan();
+            }
             Action::WifiSelect(ssid) => {
                 self.wifi_selected_ssid = Some(ssid.clone());
                 self.wifi_password.clear();
-                self.wifi_kb_shift = false;
-                let secured = self
-                    .wifi_networks
+                self.wifi_shift_mode = 0;
+                self.wifi_shift_tap_at = None;
+                self.wifi_kb_symbols = false;
+                let nets = backend.wifi_cached_networks();
+                let secured = nets
                     .iter()
                     .find(|n| n.ssid == ssid)
                     .map(|n| n.secured)
@@ -875,25 +896,54 @@ impl App {
                         }
                         Err(e) => self.toast = Some(format!("连接失败: {e}")),
                     }
-                } else {
-                    self.toast = Some(format!("请输入 {ssid} 的密码"));
                 }
             }
             Action::WifiCancelSelect => {
                 self.wifi_selected_ssid = None;
                 self.wifi_password.clear();
+                self.wifi_shift_mode = 0;
+                self.wifi_kb_symbols = false;
             }
             Action::WifiKey(s) => {
                 if self.wifi_password.len() < 64 {
                     self.wifi_password.push_str(s);
+                    if self.wifi_shift_mode == 1 && !self.wifi_kb_symbols {
+                        self.wifi_shift_mode = 0;
+                    }
                 }
             }
             Action::WifiBackspace => {
                 self.wifi_password.pop();
             }
             Action::WifiToggleShift => {
-                self.wifi_kb_shift = !self.wifi_kb_shift;
+                let now = std::time::Instant::now();
+                match self.wifi_shift_mode {
+                    0 => {
+                        self.wifi_shift_mode = 1;
+                        self.wifi_shift_tap_at = Some(now);
+                    }
+                    1 => {
+                        if self
+                            .wifi_shift_tap_at
+                            .map(|t| t.elapsed() <= std::time::Duration::from_millis(400))
+                            .unwrap_or(false)
+                        {
+                            self.wifi_shift_mode = 2; // Double-tap -> Caps Lock (iOS style)
+                        } else {
+                            self.wifi_shift_mode = 0;
+                        }
+                        self.wifi_shift_tap_at = None;
+                    }
+                    _ => {
+                        self.wifi_shift_mode = 0;
+                        self.wifi_shift_tap_at = None;
+                    }
+                }
             }
+            Action::WifiToggleSymbols => {
+                self.wifi_kb_symbols = !self.wifi_kb_symbols;
+            }
+            Action::Noop => {}
             Action::WifiConnect => {
                 if let Some(ssid) = self.wifi_selected_ssid.clone() {
                     let pw = self.wifi_password.clone();
@@ -901,12 +951,12 @@ impl App {
                         Ok(msg) => {
                             self.wifi_selected_ssid = None;
                             self.wifi_password.clear();
+                            self.wifi_shift_mode = 0;
+                            self.wifi_kb_symbols = false;
                             self.toast = Some(msg);
                         }
                         Err(e) => self.toast = Some(format!("连接失败: {e}")),
                     }
-                } else {
-                    self.toast = Some("请先扫描并选择一个 Wi-Fi 网络".into());
                 }
             }
             Action::RestoreBackup(dir) => match backend.restore_backup(&dir) {
@@ -1336,7 +1386,8 @@ impl App {
         let lock_moving = self.screen_locked && !self.lock_dragging && (self.lock_unlocking || self.lock_drag > 0.005);
         let edge_moving = self.edge_back_retracting && self.edge_back_side != 0;
         let scroll_moving = self.scroll_vel.abs() >= 0.8;
-        qp_moving || lock_moving || edge_moving || scroll_moving || self.page == Page::Splash
+        let page_moving = self.page_trans_dir != 0;
+        qp_moving || lock_moving || edge_moving || scroll_moving || page_moving || self.page == Page::Splash
     }
 
     pub fn tick_animation(&mut self, dt_secs: f32) -> bool {
@@ -1407,6 +1458,17 @@ impl App {
             changed = true;
         }
 
+        // Smooth 120Hz One UI 9 Page Push/Pop transition (~210ms)
+        if self.page_trans_dir != 0 {
+            self.page_trans_prog += dt / 0.21;
+            if self.page_trans_prog >= 1.0 {
+                self.page_trans_prog = 1.0;
+                self.page_trans_dir = 0;
+                self.page_trans_snap = None;
+            }
+            changed = true;
+        }
+
         // Time-based scroll inertia glide
         if self.scroll_vel.abs() >= 0.8 {
             let prev = self.scroll_y;
@@ -1421,10 +1483,104 @@ impl App {
         changed
     }
 
+    fn start_page_transition(&mut self, dir: i8) {
+        if !self.prev_frame_buf.is_empty() && self.page != Page::Splash {
+            self.page_trans_snap = Some(self.prev_frame_buf.clone());
+            self.page_trans_dir = dir;
+            self.page_trans_prog = 0.0;
+        }
+    }
+
+    fn composite_page_transition(&self, pixmap: &mut Pixmap) {
+        let Some(snap) = &self.page_trans_snap else {
+            return;
+        };
+        let w = pixmap.width() as usize;
+        let h = pixmap.height() as usize;
+        let dst = pixmap.data_mut();
+        if snap.len() != dst.len() || w == 0 || h == 0 {
+            return;
+        }
+        let p = self.page_trans_prog.clamp(0.0, 1.0);
+        // One UI 9 cubic ease-out curve
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let row_bytes = w * 4;
+
+        if self.page_trans_dir > 0 {
+            // Push: new page (currently in dst) slides in from right; old page (snap) parallax-shifts left + dims
+            let split = (((1.0 - ease) * w as f32) as usize).min(w);
+            let parallax = ((0.22 * ease * w as f32) as usize).min(w.saturating_sub(split));
+            let dim_num = ((1.0 - 0.22 * ease) * 256.0) as u32;
+            for y in 0..h {
+                let row_off = y * row_bytes;
+                let row = &mut dst[row_off..row_off + row_bytes];
+                // Shift new page right into [split..w]
+                if split < w {
+                    row.copy_within(0..(w - split) * 4, split * 4);
+                }
+                // Fill left [0..split] with dimmed parallax old page
+                let srow = &snap[row_off..row_off + row_bytes];
+                for x in 0..split {
+                    let sx = (x + parallax).min(w - 1) * 4;
+                    let dx = x * 4;
+                    // Subtle 12px soft drop shadow right next to the sliding edge
+                    let sh = if split - x <= 12 {
+                        let k = 12 - (split - x);
+                        dim_num.saturating_sub((k as u32) * 5)
+                    } else {
+                        dim_num
+                    };
+                    row[dx] = ((srow[sx] as u32 * sh) >> 8) as u8;
+                    row[dx + 1] = ((srow[sx + 1] as u32 * sh) >> 8) as u8;
+                    row[dx + 2] = ((srow[sx + 2] as u32 * sh) >> 8) as u8;
+                    row[dx + 3] = 255;
+                }
+            }
+        } else {
+            // Pop: old sub-page (snap) slides out to right; parent page (currently in dst) returns from -22% parallax
+            let split = ((ease * w as f32) as usize).min(w);
+            let inv = 1.0 - ease;
+            let parallax = ((0.22 * inv * w as f32) as usize).min(w.saturating_sub(split));
+            let dim_num = ((1.0 - 0.22 * inv) * 256.0) as u32;
+            for y in 0..h {
+                let row_off = y * row_bytes;
+                let row = &mut dst[row_off..row_off + row_bytes];
+                // Dim & parallax-shift parent page in [0..split]
+                for x in 0..split {
+                    let sx = (x + parallax).min(w - 1) * 4;
+                    let dx = x * 4;
+                    let sh = if split - x <= 12 {
+                        let k = 12 - (split - x);
+                        dim_num.saturating_sub((k as u32) * 5)
+                    } else {
+                        dim_num
+                    };
+                    row[dx] = ((row[sx] as u32 * sh) >> 8) as u8;
+                    row[dx + 1] = ((row[sx + 1] as u32 * sh) >> 8) as u8;
+                    row[dx + 2] = ((row[sx + 2] as u32 * sh) >> 8) as u8;
+                    row[dx + 3] = 255;
+                }
+                // Overlay exiting sub-page in [split..w]
+                if split < w {
+                    let srow = &snap[row_off..row_off + row_bytes];
+                    row[split * 4..w * 4].copy_from_slice(&srow[0..(w - split) * 4]);
+                }
+            }
+        }
+    }
+
     fn navigate_back(&mut self, backend: &mut dyn PlatformBackend) {
+        if self.page == Page::Wifi && self.wifi_selected_ssid.is_some() {
+            self.wifi_selected_ssid = None;
+            self.wifi_password.clear();
+            self.wifi_shift_mode = 0;
+            self.wifi_kb_symbols = false;
+            return;
+        }
         if self.page == Page::Fastbootd {
             let _ = backend.stop_fastbootd();
         }
+        self.start_page_transition(-1);
         self.file_selected = None;
         self.file_multi_select = false;
         self.file_checked.clear();
@@ -1843,6 +1999,19 @@ impl App {
             }
         }
 
+        // Composite 120Hz One UI 9 Page Push/Pop transition (or save clean frame for next transition)
+        if !locked_opaque && !qp_active {
+            if self.page_trans_dir != 0 {
+                self.composite_page_transition(pixmap);
+            } else {
+                let src = pixmap.data();
+                if self.prev_frame_buf.len() != src.len() {
+                    self.prev_frame_buf.resize(src.len(), 0);
+                }
+                self.prev_frame_buf.copy_from_slice(src);
+            }
+        }
+
         // Layer 5 (topmost when locked): One UI 9 Frosted-Glass Lock Screen
         if self.screen_locked {
             self.hitboxes.clear();
@@ -1866,89 +2035,54 @@ impl App {
             c.fill_round_rect((w - pw) * 0.5, h - c.dp(12.0), pw, ph, ph * 0.5, pal.text_muted);
         }
 
-        // Layer 4: Subtle One UI 9 / Android Bezier Jelly-Tab Edge-Back indicator
+        // Layer 4: Authentic Samsung One UI 9 Floating Circular Edge-Back Pill
         if self.edge_back_side != 0 && self.edge_back_progress > 0.02 {
             let w = c.pixmap.width() as f32;
             let p = self.edge_back_progress.clamp(0.0, 1.0);
-            // Compact, refined rubber-band protrusion (0..24dp)
             let rubber = 1.0 - (1.0 - p).powi(2);
-            let depth = c.dp(24.0 * rubber);
-            let half_h = c.dp(52.0 + 8.0 * rubber);
-            let cy = self.edge_back_y;
             let is_left = self.edge_back_side < 0;
-            let edge_x = if is_left { 0.0 } else { w };
             let dir = if is_left { 1.0f32 } else { -1.0f32 };
-
-            let build_wave = |d: f32, hh: f32| {
-                let mut pb = PathBuilder::new();
-                pb.move_to(edge_x, cy - hh);
-                pb.cubic_to(
-                    edge_x,
-                    cy - hh * 0.52,
-                    edge_x + dir * d,
-                    cy - hh * 0.34,
-                    edge_x + dir * d,
-                    cy,
-                );
-                pb.cubic_to(
-                    edge_x + dir * d,
-                    cy + hh * 0.34,
-                    edge_x,
-                    cy + hh * 0.52,
-                    edge_x,
-                    cy + hh,
-                );
-                pb.close();
-                pb.finish()
-            };
-
-            // Whisper-soft outer shadow
-            if let Some(sh_path) = build_wave(depth + c.dp(1.8), half_h + c.dp(2.0)) {
-                let mut sh_paint = Paint::default();
-                sh_paint.set_color(Color::from_rgba8(0, 0, 0, (28.0 * rubber) as u8));
-                sh_paint.anti_alias = true;
-                c.pixmap.fill_path(&sh_path, &sh_paint, FillRule::Winding, Transform::identity(), None);
-            }
-
-            // Soft muted frosted pill; gently tints to soft One UI Blue when past trigger
+            let edge_x = if is_left { 0.0 } else { w };
+            let cy = self.edge_back_y;
             let ready = p >= 0.72;
-            let tab_bg = if ready {
-                Color::from_rgba8(56, 122, 255, 192)
-            } else if pal.is_dark {
-                Color::from_rgba8(232, 232, 240, (172.0 * rubber.max(0.3)) as u8)
-            } else {
-                Color::from_rgba8(38, 38, 46, (164.0 * rubber.max(0.3)) as u8)
-            };
-            if let Some(tab_path) = build_wave(depth, half_h) {
-                let mut paint = Paint::default();
-                paint.set_color(tab_bg);
-                paint.anti_alias = true;
-                c.pixmap.fill_path(&tab_path, &paint, FillRule::Winding, Transform::identity(), None);
-            }
 
-            // Crisp centered Back chevron (<) scaling smoothly with pull progress
-            if depth > c.dp(8.0) {
-                let icon_alpha = ((p - 0.14) / 0.45).clamp(0.0, 1.0);
-                let fg_base = if ready {
-                    Color::WHITE
-                } else if pal.is_dark {
-                    Color::from_rgba8(24, 24, 30, 255)
-                } else {
-                    Color::WHITE
-                };
-                let fg = Color::from_rgba(
-                    fg_base.red(),
-                    fg_base.green(),
-                    fg_base.blue(),
-                    icon_alpha,
-                )
+            // Floating circular pill detaching smoothly from edge (0 -> 30dp center offset)
+            let radius = c.dp(15.0 + 7.5 * rubber);
+            let cx = edge_x + dir * (c.dp(6.0) + c.dp(24.0) * rubber);
+
+            // Soft elevation shadow
+            c.fill_circle(
+                cx,
+                cy + c.dp(2.0),
+                radius + c.dp(2.0),
+                Color::from_rgba8(0, 0, 0, (42.0 * rubber) as u8),
+            );
+
+            // One UI 9 circular pill surface (frosted neutral -> One UI Blue on commit)
+            let pill_bg = if ready {
+                pal.accent
+            } else if pal.is_dark {
+                Color::from_rgba8(48, 48, 56, (238.0 * rubber.max(0.4)) as u8)
+            } else {
+                Color::from_rgba8(255, 255, 255, (242.0 * rubber.max(0.4)) as u8)
+            };
+            c.fill_circle(cx, cy, radius, pill_bg);
+
+            // Crisp centered Back chevron (<)
+            let icon_alpha = ((p - 0.10) / 0.35).clamp(0.0, 1.0);
+            let fg_base = if ready {
+                Color::WHITE
+            } else if pal.is_dark {
+                Color::WHITE
+            } else {
+                Color::from_rgba8(28, 28, 34, 255)
+            };
+            let fg = Color::from_rgba(fg_base.red(), fg_base.green(), fg_base.blue(), icon_alpha)
                 .unwrap_or(fg_base);
-                let icx = edge_x + dir * (depth * 0.46);
-                let arm = c.dp(4.0 + 1.6 * rubber);
-                let stroke = c.dp(1.9);
-                c.stroke_line(icx + arm * 0.55, cy - arm, icx - arm * 0.55, cy, stroke, fg);
-                c.stroke_line(icx - arm * 0.55, cy, icx + arm * 0.55, cy + arm, stroke, fg);
-            }
+            let arm = c.dp(4.8 + 1.4 * rubber);
+            let stroke = c.dp(2.1);
+            c.stroke_line(cx + arm * 0.45, cy - arm, cx - arm * 0.45, cy, stroke, fg);
+            c.stroke_line(cx - arm * 0.45, cy, cx + arm * 0.45, cy + arm, stroke, fg);
         }
 
         if let Some(sel_path) = self.file_selected.clone() {
@@ -3728,137 +3862,358 @@ impl App {
     fn render_wifi(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
         let mut y = self.sub_content_y(c);
         let pad = c.dp(16.0);
-        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let screen_w = c.pixmap.width() as f32;
+        let screen_h = c.pixmap.height() as f32;
+        let cw = screen_w - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
+
+        // Non-blocking cached snapshots (<0.01ms -> locked 120Hz!)
         let st = backend.wifi_status();
+        let nets = backend.wifi_cached_networks();
+        let busy = backend.wifi_busy_label();
 
-        // Status Card
-        let sh = c.dp(82.0);
+        // One UI 9 Section 1: 当前网络
+        c.draw_text("当前网络", pad + c.dp(14.0), y, c.dp(12.5), pal.text_muted, true);
+        y += c.dp(22.0);
+        let sh = c.dp(74.0);
         c.fill_round_rect(pad, y, cw, sh, r, pal.card);
-        c.draw_text(
-            if st.connected { "Wi-Fi 已连接" } else if st.available { "Wi-Fi 就绪" } else { "Wi-Fi 不可用" },
-            pad + c.dp(18.0),
-            y + c.dp(16.0),
-            c.dp(16.0),
-            pal.text_primary,
-            true,
-        );
-        c.draw_text(&st.detail, pad + c.dp(18.0), y + c.dp(44.0), c.dp(12.0), pal.text_secondary, false);
-        y += sh + c.dp(12.0);
+        let dot_col = if st.connected {
+            pal.accent
+        } else if st.available {
+            pal.success
+        } else {
+            pal.text_muted
+        };
+        c.fill_circle(pad + c.dp(26.0), y + sh * 0.5, c.dp(5.5), dot_col);
+        let title_str = if st.connected {
+            st.ssid.as_str()
+        } else if st.available {
+            "WLAN 已开启"
+        } else {
+            "WLAN 准备中"
+        };
+        c.draw_text(title_str, pad + c.dp(44.0), y + c.dp(15.0), c.dp(15.5), if st.connected { pal.accent } else { pal.text_primary }, true);
+        let sub_str = if let Some(b) = &busy {
+            b.as_str()
+        } else if st.connected && !st.ip.is_empty() {
+            &st.detail
+        } else {
+            &st.detail
+        };
+        c.draw_text(sub_str, pad + c.dp(44.0), y + c.dp(42.0), c.dp(12.2), pal.text_secondary, false);
+        y += sh + c.dp(18.0);
 
-        // Scan button
-        let bh = c.dp(46.0);
-        c.fill_round_rect(pad, y, cw, bh, bh * 0.5, pal.accent);
-        c.draw_text_centered("扫描附近 Wi-Fi 网络", pad + cw * 0.5, y + c.dp(13.0), c.dp(14.5), Color::WHITE, true);
-        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: bh, action: Action::WifiScan });
-        y += bh + c.dp(14.0);
-
-        if let Some(sel_ssid) = self.wifi_selected_ssid.clone() {
-            // One UI 9 Password Input Card + Soft Keyboard
-            let pw_h = c.dp(132.0);
-            c.fill_round_rect(pad, y, cw, pw_h, r, pal.card);
-            c.draw_text(
-                &format!("连接到 {sel_ssid}"),
-                pad + c.dp(18.0),
-                y + c.dp(14.0),
-                c.dp(15.0),
-                pal.text_primary,
-                true,
-            );
-            let box_y = y + c.dp(42.0);
-            let box_h = c.dp(38.0);
-            c.fill_round_rect(pad + c.dp(16.0), box_y, cw - c.dp(32.0), box_h, c.dp(10.0), pal.card_alt);
-            let shown = if self.wifi_password.is_empty() {
-                "输入 Wi-Fi 密码...".to_string()
-            } else {
-                format!("{}_", self.wifi_password)
-            };
-            c.draw_text(
-                &shown,
-                pad + c.dp(26.0),
-                box_y + c.dp(10.0),
-                c.dp(13.5),
-                if self.wifi_password.is_empty() { pal.text_muted } else { pal.text_primary },
-                false,
-            );
-            let btn_y = box_y + box_h + c.dp(10.0);
-            let btn_h = c.dp(34.0);
-            let half = (cw - c.dp(42.0)) * 0.5;
-            c.fill_round_rect(pad + c.dp(16.0), btn_y, half, btn_h, btn_h * 0.5, pal.card_alt);
-            c.draw_text_centered("取消", pad + c.dp(16.0) + half * 0.5, btn_y + c.dp(8.0), c.dp(13.0), pal.text_primary, false);
-            self.hitboxes.push(HitBox { x: pad + c.dp(16.0), y: btn_y, w: half, h: btn_h, action: Action::WifiCancelSelect });
-
-            let cx = pad + c.dp(26.0) + half;
-            c.fill_round_rect(cx, btn_y, half, btn_h, btn_h * 0.5, pal.accent);
-            c.draw_text_centered("连接", cx + half * 0.5, btn_y + c.dp(8.0), c.dp(13.0), Color::WHITE, true);
-            self.hitboxes.push(HitBox { x: cx, y: btn_y, w: half, h: btn_h, action: Action::WifiConnect });
-            y += pw_h + c.dp(10.0);
-
-            // Soft Keyboard (supports lowercase/digits and Shift -> uppercase/symbols)
-            let rows: [&[&str]; 4] = if self.wifi_kb_shift {
-                [
-                    &["!", "@", "#", "$", "%", "^", "&", "*", "_", "-"],
-                    &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
-                    &["A", "S", "D", "F", "G", "H", "J", "K", "L", "."],
-                    &["SHF", "Z", "X", "C", "V", "B", "N", "M", "DEL"],
-                ]
-            } else {
-                [
-                    &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-                    &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-                    &["a", "s", "d", "f", "g", "h", "j", "k", "l", "."],
-                    &["SHF", "z", "x", "c", "v", "b", "n", "m", "DEL"],
-                ]
-            };
-            let key_h = c.dp(38.0);
-            let gap = c.dp(4.0);
-            for (r_idx, row) in rows.iter().enumerate() {
-                let ky = y + r_idx as f32 * (key_h + gap);
-                let kw = (cw - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
-                for (c_idx, &key) in row.iter().enumerate() {
-                    let kx = pad + c_idx as f32 * (kw + gap);
-                    let (bg, fg, lbl, act) = if key == "DEL" {
-                        (pal.card_alt, pal.text_primary, "退格", Action::WifiBackspace)
-                    } else if key == "SHF" {
-                        let bg = if self.wifi_kb_shift { pal.accent } else { pal.card_alt };
-                        let fg = if self.wifi_kb_shift { Color::WHITE } else { pal.text_primary };
-                        (bg, fg, "Aa", Action::WifiToggleShift)
-                    } else {
-                        (pal.card, pal.text_primary, key, Action::WifiKey(key))
-                    };
-                    c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), bg);
-                    c.draw_text_centered(lbl, kx + kw * 0.5, ky + c.dp(10.5), c.dp(13.0), fg, key == "SHF");
-                    self.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: act });
-                }
-            }
-            y += 4.0 * (key_h + gap) + c.dp(10.0);
+        // One UI 9 Section 2: 可用网络 + top-right subtle 重新扫描 button
+        c.draw_text("可用网络", pad + c.dp(14.0), y, c.dp(12.5), pal.text_muted, true);
+        let scan_lbl = if busy.is_some() { "扫描中..." } else { "重新扫描" };
+        let scan_w = c.dp(78.0);
+        let scan_x = pad + cw - scan_w;
+        c.draw_text(scan_lbl, scan_x + c.dp(8.0), y, c.dp(12.5), pal.accent, true);
+        if self.wifi_selected_ssid.is_none() {
+            self.hitboxes.push(HitBox {
+                x: scan_x - c.dp(8.0),
+                y: y - c.dp(8.0),
+                w: scan_w + c.dp(12.0),
+                h: c.dp(32.0),
+                action: Action::WifiScan,
+            });
         }
+        y += c.dp(24.0);
 
-        if !self.wifi_networks.is_empty() {
-            let row_h = c.dp(58.0);
-            let nets = self.wifi_networks.clone();
+        if nets.is_empty() {
+            let eh = c.dp(68.0);
+            c.fill_round_rect(pad, y, cw, eh, r, pal.card);
+            let empty_msg = if busy.is_some() {
+                "正在自动扫描附近网络..."
+            } else {
+                "暂未发现附近网络，点击右上角重新扫描"
+            };
+            c.draw_text(empty_msg, pad + c.dp(20.0), y + c.dp(24.0), c.dp(13.5), pal.text_secondary, false);
+            y += eh + c.dp(16.0);
+        } else {
+            let row_h = c.dp(62.0);
             c.fill_round_rect(pad, y, cw, row_h * nets.len() as f32, r, pal.card);
             for (i, n) in nets.iter().enumerate() {
                 let ry = y + i as f32 * row_h;
                 if i > 0 {
-                    c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+                    c.fill_round_rect(pad + c.dp(20.0), ry, cw - c.dp(40.0), 1.0, 0.0, pal.divider);
                 }
-                let sel = self.wifi_selected_ssid.as_deref() == Some(n.ssid.as_str());
-                c.draw_text(&n.ssid, pad + c.dp(18.0), ry + c.dp(11.0), c.dp(14.5), if sel { pal.accent } else { pal.text_primary }, sel);
+                let is_cur = st.connected && st.ssid == n.ssid;
                 c.draw_text(
-                    &format!("{} dBm · {}", n.rssi, if n.secured { "WPA 加密" } else { "开放" }),
-                    pad + c.dp(18.0),
-                    ry + c.dp(33.0),
+                    &n.ssid,
+                    pad + c.dp(20.0),
+                    ry + c.dp(12.0),
+                    c.dp(15.0),
+                    if is_cur { pal.accent } else { pal.text_primary },
+                    is_cur,
+                );
+                let sig_label = if n.rssi >= -55 {
+                    "信号极佳"
+                } else if n.rssi >= -72 {
+                    "信号良好"
+                } else {
+                    "信号一般"
+                };
+                let sec_label = if n.secured { "WPA 加密" } else { "开放网络" };
+                c.draw_text(
+                    &format!("{sig_label} · {sec_label}"),
+                    pad + c.dp(20.0),
+                    ry + c.dp(36.0),
                     c.dp(11.8),
                     pal.text_secondary,
                     false,
                 );
-                self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::WifiSelect(n.ssid.clone()) });
+                // Signal bars indicator on right
+                let bars = if n.rssi >= -55 { 4 } else if n.rssi >= -68 { 3 } else if n.rssi >= -80 { 2 } else { 1 };
+                let bx0 = pad + cw - c.dp(36.0);
+                let by_base = ry + row_h * 0.5 + c.dp(7.0);
+                for b in 0..4 {
+                    let bh = c.dp(4.0 + b as f32 * 3.2);
+                    let col = if b < bars {
+                        if is_cur { pal.accent } else { pal.text_primary }
+                    } else {
+                        pal.divider
+                    };
+                    c.fill_round_rect(bx0 + b as f32 * c.dp(5.0), by_base - bh, c.dp(3.0), bh, c.dp(1.2), col);
+                }
+                if self.wifi_selected_ssid.is_none() {
+                    self.hitboxes.push(HitBox {
+                        x: pad,
+                        y: ry,
+                        w: cw,
+                        h: row_h,
+                        action: Action::WifiSelect(n.ssid.clone()),
+                    });
+                }
             }
-            y += row_h * nets.len() as f32 + c.dp(14.0);
+            y += row_h * nets.len() as f32 + c.dp(16.0);
         }
+
         self.finish_scroll_bounds(c, y);
-        self.render_sub_header_overlay(c, pal, "Wi-Fi 无线网络");
+        self.render_sub_header_overlay(c, pal, "Wi-Fi");
+
+        // Bottom-Docked One UI 9 Password Sheet + iOS-Shift Soft Keyboard Overlay
+        if let Some(sel_ssid) = self.wifi_selected_ssid.clone() {
+            // Dim background & prevent clicks from passing through to network list
+            self.hitboxes.clear();
+            c.fill_round_rect(0.0, 0.0, screen_w, screen_h, 0.0, Color::from_rgba8(0, 0, 0, 120));
+            self.hitboxes.push(HitBox {
+                x: 0.0,
+                y: 0.0,
+                w: screen_w,
+                h: screen_h,
+                action: Action::WifiCancelSelect,
+            });
+
+            // Keyboard docked FLUSH to the bottom of the screen
+            let key_h = c.dp(42.0);
+            let gap = c.dp(5.0);
+            let kb_pad_x = c.dp(6.0);
+            let kb_pad_top = c.dp(10.0);
+            let kb_pad_bot = c.dp(22.0);
+            let kb_h = kb_pad_top + 4.0 * key_h + 3.0 * gap + kb_pad_bot;
+            let kb_top = screen_h - kb_h;
+            let kb_bg = if pal.is_dark {
+                Color::from_rgba8(24, 24, 28, 255)
+            } else {
+                Color::from_rgba8(226, 228, 234, 255)
+            };
+            let key_bg = if pal.is_dark {
+                Color::from_rgba8(54, 54, 62, 255)
+            } else {
+                Color::WHITE
+            };
+            let key_fn_bg = if pal.is_dark {
+                Color::from_rgba8(38, 38, 44, 255)
+            } else {
+                Color::from_rgba8(198, 202, 212, 255)
+            };
+
+            // One UI 9 Password Sheet floating cleanly right above the bottom keyboard
+            let sheet_h = c.dp(154.0);
+            let sheet_y = kb_top - sheet_h - c.dp(10.0);
+            c.fill_round_rect(pad, sheet_y, cw, sheet_h, c.dp(24.0), pal.card);
+            // Eat clicks inside sheet so backdrop cancel doesn't fire
+            self.hitboxes.push(HitBox {
+                x: pad,
+                y: sheet_y,
+                w: cw,
+                h: sheet_h,
+                action: Action::Noop,
+            });
+            c.draw_text(
+                &sel_ssid,
+                pad + c.dp(20.0),
+                sheet_y + c.dp(16.0),
+                c.dp(16.5),
+                pal.text_primary,
+                true,
+            );
+            let box_y = sheet_y + c.dp(48.0);
+            let box_h = c.dp(42.0);
+            c.fill_round_rect(pad + c.dp(18.0), box_y, cw - c.dp(36.0), box_h, c.dp(12.0), pal.card_alt);
+            let shown = if self.wifi_password.is_empty() {
+                "输入密码".to_string()
+            } else {
+                format!("{}|", self.wifi_password)
+            };
+            c.draw_text(
+                &shown,
+                pad + c.dp(30.0),
+                box_y + c.dp(11.5),
+                c.dp(14.5),
+                if self.wifi_password.is_empty() { pal.text_muted } else { pal.text_primary },
+                false,
+            );
+            let btn_y = box_y + box_h + c.dp(12.0);
+            let btn_h = c.dp(38.0);
+            let half = (cw - c.dp(48.0)) * 0.5;
+            c.fill_round_rect(pad + c.dp(18.0), btn_y, half, btn_h, btn_h * 0.5, pal.card_alt);
+            c.draw_text_centered("取消", pad + c.dp(18.0) + half * 0.5, btn_y + c.dp(9.5), c.dp(14.0), pal.text_primary, false);
+            self.hitboxes.push(HitBox {
+                x: pad + c.dp(18.0),
+                y: btn_y,
+                w: half,
+                h: btn_h,
+                action: Action::WifiCancelSelect,
+            });
+            let cx = pad + c.dp(30.0) + half;
+            c.fill_round_rect(cx, btn_y, half, btn_h, btn_h * 0.5, pal.accent);
+            c.draw_text_centered("连接", cx + half * 0.5, btn_y + c.dp(9.5), c.dp(14.0), Color::WHITE, true);
+            self.hitboxes.push(HitBox {
+                x: cx,
+                y: btn_y,
+                w: half,
+                h: btn_h,
+                action: Action::WifiConnect,
+            });
+
+            // Keyboard panel background (flush to bottom)
+            c.fill_round_rect(0.0, kb_top, screen_w, kb_h + c.dp(16.0), c.dp(18.0), kb_bg);
+            self.hitboxes.push(HitBox {
+                x: 0.0,
+                y: kb_top,
+                w: screen_w,
+                h: kb_h,
+                action: Action::Noop,
+            });
+
+            let upper = self.wifi_shift_mode > 0;
+            let row0: &[&str] = if self.wifi_kb_symbols {
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+            } else if upper {
+                &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"]
+            } else {
+                &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"]
+            };
+            let row1: &[&str] = if self.wifi_kb_symbols {
+                &["-", "/", ":", ";", "(", ")", "$", "&", "@", "_"]
+            } else if upper {
+                &["A", "S", "D", "F", "G", "H", "J", "K", "L"]
+            } else {
+                &["a", "s", "d", "f", "g", "h", "j", "k", "l"]
+            };
+            let row2: &[&str] = if self.wifi_kb_symbols {
+                &["SYM", ".", ",", "?", "!", "'", "#", "*", "+", "DEL"]
+            } else if upper {
+                &["SHF", "Z", "X", "C", "V", "B", "N", "M", "DEL"]
+            } else {
+                &["SHF", "z", "x", "c", "v", "b", "n", "m", "DEL"]
+            };
+
+            let kb_w = screen_w - kb_pad_x * 2.0;
+            let draw_row = |ui: &mut App, c: &mut Canvas, r_idx: usize, row: &[&str], inset: f32| {
+                let ky = kb_top + kb_pad_top + r_idx as f32 * (key_h + gap);
+                let rw = kb_w - inset * 2.0;
+                let kw = (rw - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
+                for (c_idx, &key) in row.iter().enumerate() {
+                    let kx = kb_pad_x + inset + c_idx as f32 * (kw + gap);
+                    if key == "DEL" {
+                        c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), key_fn_bg);
+                        let cx = kx + kw * 0.5;
+                        let cy = ky + key_h * 0.5;
+                        let hw = c.dp(7.5);
+                        let hh = c.dp(5.2);
+                        let st = c.dp(1.6);
+                        let col = pal.text_primary;
+                        c.stroke_line(cx - hw, cy, cx - hw * 0.35, cy - hh, st, col);
+                        c.stroke_line(cx - hw * 0.35, cy - hh, cx + hw, cy - hh, st, col);
+                        c.stroke_line(cx + hw, cy - hh, cx + hw, cy + hh, st, col);
+                        c.stroke_line(cx + hw, cy + hh, cx - hw * 0.35, cy + hh, st, col);
+                        c.stroke_line(cx - hw * 0.35, cy + hh, cx - hw, cy, st, col);
+                        let xoff = c.dp(2.3);
+                        let xcx = cx + c.dp(1.8);
+                        c.stroke_line(xcx - xoff, cy - xoff, xcx + xoff, cy + xoff, st, col);
+                        c.stroke_line(xcx + xoff, cy - xoff, xcx - xoff, cy + xoff, st, col);
+                        ui.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: Action::WifiBackspace });
+                    } else if key == "SHF" {
+                        // iOS-style 3-state Shift: Off (neutral), Once (accent), CapsLock (accent + underline)
+                        let active = ui.wifi_shift_mode > 0;
+                        let bg = if active { pal.accent } else { key_fn_bg };
+                        let fg = if active { Color::WHITE } else { pal.text_primary };
+                        c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), bg);
+                        let cx = kx + kw * 0.5;
+                        let cy = ky + key_h * 0.5 - c.dp(1.0);
+                        let st = c.dp(1.8);
+                        // Crisp upward shift arrow
+                        c.stroke_line(cx, cy - c.dp(6.5), cx - c.dp(6.0), cy + c.dp(0.5), st, fg);
+                        c.stroke_line(cx, cy - c.dp(6.5), cx + c.dp(6.0), cy + c.dp(0.5), st, fg);
+                        c.stroke_line(cx, cy - c.dp(5.5), cx, cy + c.dp(5.5), st, fg);
+                        if ui.wifi_shift_mode == 2 {
+                            // Caps Lock underline indicator
+                            c.stroke_line(cx - c.dp(5.5), cy + c.dp(8.5), cx + c.dp(5.5), cy + c.dp(8.5), st, fg);
+                        }
+                        ui.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: Action::WifiToggleShift });
+                    } else if key == "SYM" {
+                        c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), key_fn_bg);
+                        c.draw_text_centered("%", kx + kw * 0.5, ky + c.dp(12.0), c.dp(14.0), pal.text_primary, false);
+                        ui.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: Action::WifiKey("%") });
+                    } else {
+                        c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), key_bg);
+                        c.draw_text_centered(key, kx + kw * 0.5, ky + c.dp(11.5), c.dp(15.5), pal.text_primary, false);
+                        ui.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: Action::WifiKey(key) });
+                    }
+                }
+            };
+
+            draw_row(self, c, 0, row0, 0.0);
+            draw_row(self, c, 1, row1, if self.wifi_kb_symbols { 0.0 } else { c.dp(16.0) });
+            draw_row(self, c, 2, row2, 0.0);
+
+            // Row 3: [123/ABC]  [   空格   ]  [.]  [ 连接 ]
+            let r3_y = kb_top + kb_pad_top + 3.0 * (key_h + gap);
+            let sym_w = kb_w * 0.19;
+            let dot_w = kb_w * 0.11;
+            let go_w = kb_w * 0.22;
+            let sp_w = kb_w - sym_w - dot_w - go_w - gap * 3.0;
+
+            let x0 = kb_pad_x;
+            c.fill_round_rect(x0, r3_y, sym_w, key_h, c.dp(8.0), key_fn_bg);
+            c.draw_text_centered(
+                if self.wifi_kb_symbols { "ABC" } else { "123" },
+                x0 + sym_w * 0.5,
+                r3_y + c.dp(12.0),
+                c.dp(13.5),
+                pal.text_primary,
+                true,
+            );
+            self.hitboxes.push(HitBox { x: x0, y: r3_y, w: sym_w, h: key_h, action: Action::WifiToggleSymbols });
+
+            let x1 = x0 + sym_w + gap;
+            c.fill_round_rect(x1, r3_y, sp_w, key_h, c.dp(8.0), key_bg);
+            c.draw_text_centered("空格", x1 + sp_w * 0.5, r3_y + c.dp(12.0), c.dp(13.0), pal.text_secondary, false);
+            self.hitboxes.push(HitBox { x: x1, y: r3_y, w: sp_w, h: key_h, action: Action::WifiKey(" ") });
+
+            let x2 = x1 + sp_w + gap;
+            c.fill_round_rect(x2, r3_y, dot_w, key_h, c.dp(8.0), key_bg);
+            c.draw_text_centered(".", x2 + dot_w * 0.5, r3_y + c.dp(11.0), c.dp(16.0), pal.text_primary, true);
+            self.hitboxes.push(HitBox { x: x2, y: r3_y, w: dot_w, h: key_h, action: Action::WifiKey(".") });
+
+            let x3 = x2 + dot_w + gap;
+            c.fill_round_rect(x3, r3_y, go_w, key_h, c.dp(8.0), pal.accent);
+            c.draw_text_centered("连接", x3 + go_w * 0.5, r3_y + c.dp(12.0), c.dp(13.5), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: x3, y: r3_y, w: go_w, h: key_h, action: Action::WifiConnect });
+        }
     }
 
     fn render_settings(&mut self, c: &mut Canvas, pal: &Palette, _info: &DeviceInfo) {
