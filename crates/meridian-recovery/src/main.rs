@@ -765,6 +765,19 @@ impl PlatformBackend for AndroidBackend {
         if matches!(target, RebootTarget::System | RebootTarget::PowerOff) {
             clear_bcb_misc();
         }
+        // Cleanly reset Samsung USB overrides & soft-disconnect DWC3 PHY before warm reboot
+        // so max77705/CCIC never latches stale USB state into Download/Odin Mode or Android OS.
+        let usb_conf = Path::new("/sys/class/power_supply/battery/usb_conf_test");
+        if usb_conf.exists() {
+            let _ = std::fs::write(usb_conf, "0");
+        }
+        let usb_sl = Path::new("/sys/class/usb_notify/usb_control/usb_sl");
+        if usb_sl.exists() {
+            let _ = std::fs::write(usb_sl, "SKY_DEFAULT");
+        }
+        let _ = Command::new("setprop").args(["sys.usb.config", "none"]).status();
+        std::thread::sleep(Duration::from_millis(180));
+
         let prop = match target {
             RebootTarget::System => "reboot",
             RebootTarget::Recovery => "reboot,recovery",
