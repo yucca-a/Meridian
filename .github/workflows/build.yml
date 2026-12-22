@@ -83,7 +83,8 @@ jobs:
         if: steps.cache-wpa.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
-          sudo apt-get install -y --no-install-recommends bison flex pkg-config make autoconf automake libtool
+          sudo apt-get install -y --no-install-recommends \
+            libc6-dev-arm64-cross bison flex pkg-config make autoconf automake libtool
           mkdir -p /tmp/wpa-build /tmp/wpa-static-arm64
           cd /tmp/wpa-build
           # 1. Build static libnl-3 + libnl-genl-3 for aarch64
@@ -95,7 +96,7 @@ jobs:
           make -j"$(nproc)"
           make install
           cd /tmp/wpa-build
-          # 2. Build static wpa_supplicant + wpa_cli (internal TLS/crypto + WPA2/WPA3-SAE + nl80211)
+          # 2. Build static wpa_supplicant + wpa_cli (internal TLS/crypto + WPA2 + nl80211)
           curl -fsSL https://w1.fi/releases/wpa_supplicant-2.11.tar.gz -o wpa.tar.gz
           tar xf wpa.tar.gz
           cd wpa_supplicant-2.11/wpa_supplicant
@@ -107,7 +108,6 @@ jobs:
           CONFIG_TLS=internal
           CONFIG_INTERNAL_LIBTOMMATH=y
           CONFIG_INTERNAL_LIBTOMMATH_FAST=y
-          CONFIG_SAE=y
           CONFIG_IEEE80211W=y
           CONFIG_NO_STDOUT_DEBUG=y
           CFLAGS += -Os -I/tmp/libnl-arm64/include/libnl3
