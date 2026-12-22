@@ -428,7 +428,7 @@ impl App {
                     message: format!("将把「{name}」直接写入底层 {part} 分区，请确认镜像匹配当前机型。"),
                     confirm_label: "确认写入".into(),
                     destructive: true,
-                    action: Action::SelectImgTarget(p, part),
+                    action,
                 });
                 return true;
             }
@@ -2712,7 +2712,7 @@ impl App {
     fn render_file_action_sheet(&mut self, c: &mut Canvas, pal: &Palette, path: &PathBuf) {
         let w = c.pixmap.width() as f32;
         let h = c.pixmap.height() as f32;
-        c.fill_rect(0.0, 0.0, w, h, Color::from_rgba8(0, 0, 0, 145));
+        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 145));
         self.hitboxes.clear();
         self.hitboxes.push(HitBox { x: 0.0, y: 0.0, w, h, action: Action::CloseFileSheet });
 
