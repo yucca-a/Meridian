@@ -15,6 +15,7 @@ pub enum Page {
     Home,
     Install,
     Files,
+    TextViewer,
     Wipe,
     Mount,
     Tools,
@@ -51,7 +52,24 @@ pub enum Action {
     SetHaptic(u8),
     OpenDir(PathBuf),
     DirUp,
+    SelectFile(PathBuf),
+    CloseFileSheet,
+    CopyFile(PathBuf),
+    MoveFile(PathBuf),
+    PasteFile,
+    ClearClipboard,
+    ChmodFile(PathBuf, u32),
+    ViewTextFile(PathBuf),
+    CreateNewFolder,
     DeleteFile(PathBuf),
+    QueueAdd(PathBuf),
+    QueueClear,
+    QueueFlashAll,
+    SelectImgTarget(PathBuf, String),
+    FsckPartition(String),
+    ToggleBackupCompress,
+    ToggleBackupToOtg,
+    ClearLockCredentials,
     ExportLogs,
     ToggleSelinux,
     ToggleMtp,
@@ -151,8 +169,17 @@ pub struct App {
     pub gesture_fired: bool,
     pub confirm_dialog: Option<ConfirmDialog>,
     pub pending_flash: Option<PathBuf>,
+    pub pending_flash_queue: Vec<PathBuf>,
+    pub pending_flash_img: Option<(PathBuf, String)>,
     pub pending_backup: Option<Vec<String>>,
     pub pending_sideload: bool,
+    pub flash_queue: Vec<PathBuf>,
+    pub file_selected: Option<PathBuf>,
+    pub file_clipboard: Option<(PathBuf, bool)>,
+    pub text_viewer_title: String,
+    pub text_viewer_lines: Vec<String>,
+    pub backup_compress: bool,
+    pub backup_to_otg: bool,
     pub wifi_networks: Vec<meridian_core::WifiNetwork>,
     pub wifi_selected_ssid: Option<String>,
     pub last_asleep_tap: Option<std::time::Instant>,
@@ -220,8 +247,17 @@ impl Default for App {
             gesture_fired: false,
             confirm_dialog: None,
             pending_flash: None,
+            pending_flash_queue: Vec::new(),
+            pending_flash_img: None,
             pending_backup: None,
             pending_sideload: false,
+            flash_queue: Vec::new(),
+            file_selected: None,
+            file_clipboard: None,
+            text_viewer_title: String::new(),
+            text_viewer_lines: Vec::new(),
+            backup_compress: true,
+            backup_to_otg: false,
             wifi_networks: Vec::new(),
             wifi_selected_ssid: None,
             last_asleep_tap: None,
@@ -385,6 +421,42 @@ impl App {
                 });
                 return true;
             }
+            Action::SelectImgTarget(p, part) => {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("刷入镜像到 {part}？"),
+                    message: format!("将把「{name}」直接写入底层 {part} 分区，请确认镜像匹配当前机型。"),
+                    confirm_label: "确认写入".into(),
+                    destructive: true,
+                    action: Action::SelectImgTarget(p, part),
+                });
+                return true;
+            }
+            Action::QueueFlashAll => {
+                let cnt = self.flash_queue.len();
+                if cnt == 0 {
+                    self.toast = Some("刷机队列为空".into());
+                    return true;
+                }
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("连续刷入队列中的 {cnt} 个包？"),
+                    message: "将按添加顺序依次执行流式刷入，过程中请勿断电。".into(),
+                    confirm_label: "开始连刷".into(),
+                    destructive: false,
+                    action,
+                });
+                return true;
+            }
+            Action::ClearLockCredentials => {
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: "清除系统锁屏密码？".into(),
+                    message: "将移除 /data/system/locksettings.db 及 gatekeeper 密钥，用于忘记密码救砖。".into(),
+                    confirm_label: "立即清除".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
             _ => {}
         }
 
@@ -448,6 +520,7 @@ impl App {
                 self.current_dir = dir;
                 self.scroll_y = 0.0;
                 self.scroll_vel = 0.0;
+                self.file_selected = None;
             }
             Action::DirUp => {
                 if let Some(parent) = self.current_dir.parent() {
@@ -459,8 +532,129 @@ impl App {
                     self.current_dir = p;
                     self.scroll_y = 0.0;
                     self.scroll_vel = 0.0;
+                    self.file_selected = None;
                 }
             }
+            Action::SelectFile(p) => {
+                self.file_selected = Some(p);
+            }
+            Action::CloseFileSheet => {
+                self.file_selected = None;
+            }
+            Action::CopyFile(p) => {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                self.file_clipboard = Some((p, false));
+                self.file_selected = None;
+                self.toast = Some(format!("已复制「{name}」，进入目标目录点击粘贴"));
+            }
+            Action::MoveFile(p) => {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                self.file_clipboard = Some((p, true));
+                self.file_selected = None;
+                self.toast = Some(format!("已剪切「{name}」，进入目标目录点击粘贴"));
+            }
+            Action::PasteFile => {
+                if let Some((src, is_move)) = self.file_clipboard.clone() {
+                    match backend.copy_path(&src, &self.current_dir, is_move) {
+                        Ok(msg) => {
+                            if is_move {
+                                self.file_clipboard = None;
+                            }
+                            self.toast = Some(msg);
+                        }
+                        Err(e) => self.toast = Some(format!("操作失败: {e}")),
+                    }
+                }
+            }
+            Action::ClearClipboard => {
+                self.file_clipboard = None;
+                self.toast = Some("已清空剪贴板".into());
+            }
+            Action::ChmodFile(p, mode) => {
+                self.file_selected = None;
+                match backend.chmod_path(&p, mode) {
+                    Ok(msg) => self.toast = Some(msg),
+                    Err(e) => self.toast = Some(format!("修改权限失败: {e}")),
+                }
+            }
+            Action::ViewTextFile(p) => {
+                self.file_selected = None;
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                match backend.read_text_preview(&p, 128 * 1024) {
+                    Ok(lines) => {
+                        self.text_viewer_title = name;
+                        self.text_viewer_lines = lines;
+                        self.page = Page::TextViewer;
+                        self.scroll_y = 0.0;
+                    }
+                    Err(e) => self.toast = Some(format!("无法读取文本: {e}")),
+                }
+            }
+            Action::CreateNewFolder => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() % 10000)
+                    .unwrap_or(0);
+                let name = format!("NewFolder_{ts}");
+                match backend.create_dir(&self.current_dir, &name) {
+                    Ok(msg) => self.toast = Some(msg),
+                    Err(e) => self.toast = Some(format!("新建失败: {e}")),
+                }
+            }
+            Action::QueueAdd(p) => {
+                self.file_selected = None;
+                if self.flash_queue.iter().any(|x| x == &p) {
+                    self.toast = Some("该包已在刷机队列中".into());
+                } else {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    self.flash_queue.push(p);
+                    self.toast = Some(format!("已加入队列 ({})：{name}", self.flash_queue.len()));
+                }
+            }
+            Action::QueueClear => {
+                self.flash_queue.clear();
+                self.toast = Some("已清空刷机队列".into());
+            }
+            Action::QueueFlashAll => {
+                if !self.flash_queue.is_empty() {
+                    let cnt = self.flash_queue.len();
+                    self.logs = vec![format!("[Meridian] 准备连续刷入 {cnt} 个队列包...")];
+                    self.pending_flash_queue = std::mem::take(&mut self.flash_queue);
+                    self.toast = Some(format!("正在连续刷入 {cnt} 个包..."));
+                }
+            }
+            Action::SelectImgTarget(p, part) => {
+                self.file_selected = None;
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                self.logs = vec![format!("[Meridian] 准备刷入镜像 {name} -> {part}...")];
+                self.pending_flash_img = Some((p, part.clone()));
+                self.page = Page::Install;
+                self.toast = Some(format!("正在刷入 {part}..."));
+            }
+            Action::FsckPartition(mp) => match backend.fsck_partition(&mp) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("检查失败: {e}")),
+            },
+            Action::ToggleBackupCompress => {
+                self.backup_compress = !self.backup_compress;
+                self.toast = Some(if self.backup_compress {
+                    "已开启 gzip 压缩备份 + SHA256 校验".into()
+                } else {
+                    "已切换为原始镜像备份 + SHA256 校验".into()
+                });
+            }
+            Action::ToggleBackupToOtg => {
+                self.backup_to_otg = !self.backup_to_otg;
+                self.toast = Some(if self.backup_to_otg {
+                    "备份目标：USB-OTG (/usb_otg/Meridian/Backups)".into()
+                } else {
+                    "备份目标：内置存储 (/sdcard/Meridian/Backups)".into()
+                });
+            }
+            Action::ClearLockCredentials => match backend.clear_lockscreen_credentials() {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("清除失败: {e}")),
+            },
             Action::DeleteFile(p) => match backend.delete_path(&p) {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("删除失败: {e}")),
@@ -1318,6 +1512,7 @@ impl App {
                 Page::Home => self.render_home(&mut c, &pal, &info),
                 Page::Install => self.render_install(&mut c, &pal, backend),
                 Page::Files => self.render_files(&mut c, &pal, backend),
+                Page::TextViewer => self.render_text_viewer(&mut c, &pal),
                 Page::Wipe => self.render_wipe(&mut c, &pal),
                 Page::Mount => self.render_mount(&mut c, &pal, backend),
                 Page::Tools => self.render_tools(&mut c, &pal, &info, backend),
@@ -1444,6 +1639,10 @@ impl App {
                 c.stroke_line(icx + arm * 0.55, cy - arm, icx - arm * 0.55, cy, stroke, fg);
                 c.stroke_line(icx - arm * 0.55, cy, icx + arm * 0.55, cy + arm, stroke, fg);
             }
+        }
+
+        if let Some(sel_path) = self.file_selected.clone() {
+            self.render_file_action_sheet(&mut c, &pal, &sel_path);
         }
 
         if let Some(dlg) = self.confirm_dialog.clone() {
@@ -2294,6 +2493,13 @@ impl App {
                     Action::Navigate(Page::Modules),
                 ),
                 (
+                    IconKind::Wipe,
+                    Color::from_rgba8(239, 68, 68, 255),
+                    "清除系统锁屏密码（救砖）",
+                    "移除 locksettings.db 与 gatekeeper 密钥",
+                    Action::ClearLockCredentials,
+                ),
+                (
                     IconKind::Mount,
                     Color::from_rgba8(14, 165, 233, 255),
                     "MTP 文件传输开关",
@@ -2503,21 +2709,102 @@ impl App {
         self.render_sub_header_overlay(c, pal, "终端");
     }
 
+    fn render_file_action_sheet(&mut self, c: &mut Canvas, pal: &Palette, path: &PathBuf) {
+        let w = c.pixmap.width() as f32;
+        let h = c.pixmap.height() as f32;
+        c.fill_rect(0.0, 0.0, w, h, Color::from_rgba8(0, 0, 0, 145));
+        self.hitboxes.clear();
+        self.hitboxes.push(HitBox { x: 0.0, y: 0.0, w, h, action: Action::CloseFileSheet });
+
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+        let mut btns: Vec<(&str, Color, Action)> = Vec::new();
+        if ext == "zip" {
+            btns.push(("立即刷入", pal.accent, Action::FlashFile(path.clone())));
+            btns.push(("加入队列", Color::from_rgba8(14, 165, 233, 255), Action::QueueAdd(path.clone())));
+        } else if ext == "img" {
+            btns.push(("刷入 boot", pal.accent, Action::SelectImgTarget(path.clone(), "boot".into())));
+            btns.push(("刷入 init_boot", pal.accent, Action::SelectImgTarget(path.clone(), "init_boot".into())));
+            btns.push(("刷入 recovery", pal.accent, Action::SelectImgTarget(path.clone(), "recovery".into())));
+            btns.push(("刷入 vendor_boot", pal.accent, Action::SelectImgTarget(path.clone(), "vendor_boot".into())));
+        }
+        btns.push(("查看文本", Color::from_rgba8(16, 185, 129, 255), Action::ViewTextFile(path.clone())));
+        btns.push(("复制", pal.card_alt, Action::CopyFile(path.clone())));
+        btns.push(("移动", pal.card_alt, Action::MoveFile(path.clone())));
+        btns.push(("权限 0644", pal.card_alt, Action::ChmodFile(path.clone(), 0o644)));
+        btns.push(("权限 0755", pal.card_alt, Action::ChmodFile(path.clone(), 0o755)));
+        btns.push(("删除文件", pal.danger, Action::DeleteFile(path.clone())));
+
+        let cols = 2usize;
+        let rows = (btns.len() + 1) / cols;
+        let pad = c.dp(16.0);
+        let cw = w - pad * 2.0;
+        let btn_h = c.dp(44.0);
+        let gap = c.dp(10.0);
+        let sheet_h = c.dp(96.0) + rows as f32 * (btn_h + gap);
+        let sy = h - sheet_h - c.dp(22.0);
+        let r = c.dp(pal.card_radius_dp);
+
+        c.fill_round_rect(pad, sy, cw, sheet_h, r, pal.card);
+        self.hitboxes.push(HitBox { x: pad, y: sy, w: cw, h: sheet_h, action: Action::DismissToast });
+        let short_name: String = name.chars().take(28).collect();
+        c.draw_text(&short_name, pad + c.dp(20.0), sy + c.dp(20.0), c.dp(16.0), pal.text_primary, true);
+        c.draw_text(&path.display().to_string(), pad + c.dp(20.0), sy + c.dp(44.0), c.dp(11.0), pal.text_secondary, false);
+
+        let bw = (cw - c.dp(40.0) - gap) * 0.5;
+        for (i, (label, bg, act)) in btns.into_iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let bx = pad + c.dp(20.0) + col as f32 * (bw + gap);
+            let by = sy + c.dp(72.0) + row as f32 * (btn_h + gap);
+            let fg = if bg == pal.card_alt { pal.text_primary } else { Color::WHITE };
+            c.fill_round_rect(bx, by, bw, btn_h, btn_h * 0.5, bg);
+            c.draw_text_centered(label, bx + bw * 0.5, by + c.dp(13.0), c.dp(13.5), fg, true);
+            self.hitboxes.push(HitBox { x: bx, y: by, w: bw, h: btn_h, action: act });
+        }
+    }
+
+    fn render_text_viewer(&mut self, c: &mut Canvas, pal: &Palette) {
+        let mut y = self.sub_content_y(c);
+        let pad = c.dp(14.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+        let line_h = c.dp(19.0);
+        let total_lines = self.text_viewer_lines.len().max(1);
+        let card_h = c.dp(28.0) + total_lines as f32 * line_h;
+        c.fill_round_rect(pad, y, cw, card_h, r, pal.card);
+        if self.text_viewer_lines.is_empty() {
+            c.draw_text("(空文件)", pad + c.dp(16.0), y + c.dp(16.0), c.dp(13.0), pal.text_secondary, false);
+        } else {
+            for (i, line) in self.text_viewer_lines.iter().enumerate() {
+                let s: String = line.chars().take(48).collect();
+                c.draw_text(&s, pad + c.dp(14.0), y + c.dp(14.0) + i as f32 * line_h, c.dp(11.8), pal.text_primary, false);
+            }
+        }
+        let _ = &mut y;
+        let title = if self.text_viewer_title.is_empty() {
+            "文本查看器".to_string()
+        } else {
+            self.text_viewer_title.clone()
+        };
+        self.render_sub_header_overlay(c, pal, &title);
+    }
+
     fn render_files(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
         let mut y = self.render_sub_header(c, pal, "文件管理器");
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
-        // Quick root path pills (/sdcard, /data, /tmp, /)
-        let roots = [("/sdcard", "/sdcard"), ("/data", "/data"), ("/tmp", "/tmp"), ("/", "/")];
+        // Quick root path pills (/sdcard, /usb_otg, /data, /)
+        let roots = [("内置存储", "/sdcard"), ("USB-OTG", "/usb_otg"), ("/data", "/data"), ("根目录", "/")];
         let pill_w = (cw - c.dp(18.0)) / 4.0;
         let pill_h = c.dp(32.0);
         for (i, (label, path)) in roots.iter().enumerate() {
             let px = pad + i as f32 * (pill_w + c.dp(6.0));
             let active = self.current_dir.to_string_lossy() == *path;
             c.fill_round_rect(px, y, pill_w, pill_h, pill_h * 0.5, if active { pal.accent } else { pal.card });
-            c.draw_text_centered(label, px + pill_w * 0.5, y + c.dp(8.0), c.dp(12.0), if active { Color::WHITE } else { pal.text_primary }, active);
+            c.draw_text_centered(label, px + pill_w * 0.5, y + c.dp(8.0), c.dp(11.5), if active { Color::WHITE } else { pal.text_primary }, active);
             self.hitboxes.push(HitBox {
                 x: px,
                 y,
@@ -2526,18 +2813,45 @@ impl App {
                 action: Action::OpenDir(PathBuf::from(path)),
             });
         }
-        y += pill_h + c.dp(12.0);
+        y += pill_h + c.dp(10.0);
 
-        // Current path + Parent button
-        c.draw_text(&format!("路径：{}", self.current_dir.display()), pad + c.dp(6.0), y, c.dp(12.0), pal.text_secondary, false);
-        y += c.dp(22.0);
+        // Clipboard bar if a file is copied/cut
+        if let Some((ref clip_path, is_move)) = self.file_clipboard {
+            let cname = clip_path.file_name().unwrap_or_default().to_string_lossy();
+            let bar_h = c.dp(44.0);
+            c.fill_round_rect(pad, y, cw, bar_h, c.dp(18.0), pal.card);
+            let mode_s = if is_move { "移动" } else { "复制" };
+            let short_c: String = cname.chars().take(14).collect();
+            c.draw_text(&format!("剪贴板({mode_s}): {short_c}"), pad + c.dp(14.0), y + c.dp(14.0), c.dp(12.2), pal.text_primary, true);
+            let paste_w = c.dp(76.0);
+            let cancel_w = c.dp(48.0);
+            let px = pad + cw - paste_w - cancel_w - c.dp(14.0);
+            c.fill_round_rect(px, y + c.dp(7.0), paste_w, c.dp(30.0), c.dp(15.0), pal.accent);
+            c.draw_text_centered("粘贴至此", px + paste_w * 0.5, y + c.dp(14.0), c.dp(11.5), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: px, y, w: paste_w, h: bar_h, action: Action::PasteFile });
+            let cx = px + paste_w + c.dp(6.0);
+            c.fill_round_rect(cx, y + c.dp(7.0), cancel_w, c.dp(30.0), c.dp(15.0), pal.card_alt);
+            c.draw_text_centered("取消", cx + cancel_w * 0.5, y + c.dp(14.0), c.dp(11.5), pal.text_secondary, false);
+            self.hitboxes.push(HitBox { x: cx, y, w: cancel_w, h: bar_h, action: Action::ClearClipboard });
+            y += bar_h + c.dp(10.0);
+        }
+
+        // Current path + New Folder button
+        c.draw_text(&format!("路径：{}", self.current_dir.display()), pad + c.dp(6.0), y + c.dp(4.0), c.dp(12.0), pal.text_secondary, false);
+        let nf_w = c.dp(76.0);
+        let nf_x = pad + cw - nf_w;
+        c.fill_round_rect(nf_x, y - c.dp(2.0), nf_w, c.dp(26.0), c.dp(13.0), pal.card);
+        c.draw_text_centered("+ 新建目录", nf_x + nf_w * 0.5, y + c.dp(4.0), c.dp(11.0), pal.accent, true);
+        self.hitboxes.push(HitBox { x: nf_x, y: y - c.dp(4.0), w: nf_w, h: c.dp(32.0), action: Action::CreateNewFolder });
+        y += c.dp(30.0);
 
         let entries = backend.list_dir(&self.current_dir).unwrap_or_default();
         let has_parent = self.current_dir != PathBuf::from("/");
         let total_rows = entries.len().min(40) + usize::from(has_parent);
         if total_rows == 0 {
             c.fill_round_rect(pad, y, cw, c.dp(72.0), r, pal.card);
-            c.draw_text("目录为空或无读取权限", pad + c.dp(18.0), y + c.dp(26.0), c.dp(13.5), pal.text_secondary, false);
+            c.draw_text("目录为空或未挂载（USB-OTG 请先在「分区挂载」开启）", pad + c.dp(18.0), y + c.dp(26.0), c.dp(12.8), pal.text_secondary, false);
+            self.render_sub_header_overlay(c, pal, "文件管理器");
             return;
         }
 
@@ -2566,37 +2880,36 @@ impl App {
             };
             c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), ic_col);
             draw_icon(c, if f.is_dir { IconKind::Files } else { IconKind::Install }, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), Color::WHITE);
-            c.draw_text(&f.name, pad + c.dp(56.0), ry + c.dp(12.0), c.dp(14.0), pal.text_primary, false);
+            let dname: String = f.name.chars().take(24).collect();
+            c.draw_text(&dname, pad + c.dp(56.0), ry + c.dp(12.0), c.dp(14.0), pal.text_primary, false);
             let meta = if f.is_dir {
-                "文件夹".into()
+                "文件夹 · 点击进入".into()
             } else if f.size_bytes >= 1_048_576 {
-                format!("{:.1} MB", f.size_bytes as f64 / 1_048_576.0)
+                format!("{:.1} MB · 点击更多操作", f.size_bytes as f64 / 1_048_576.0)
             } else {
-                format!("{} KB", (f.size_bytes + 1023) / 1024)
+                format!("{} KB · 点击更多操作", (f.size_bytes + 1023) / 1024)
             };
             c.draw_text(&meta, pad + c.dp(56.0), ry + c.dp(34.0), c.dp(11.5), pal.text_secondary, false);
 
             let action = if f.is_dir {
                 Action::OpenDir(f.path.clone())
             } else {
-                Action::FlashFile(f.path.clone())
+                Action::SelectFile(f.path.clone())
             };
             self.hitboxes.push(HitBox { x: pad, y: ry, w: cw - c.dp(54.0), h: row_h, action });
 
-            // Delete pill on right for files
-            if !f.is_dir {
-                let dx = pad + cw - c.dp(44.0);
-                let dy = ry + (row_h - c.dp(28.0)) * 0.5;
-                c.fill_round_rect(dx, dy, c.dp(30.0), c.dp(28.0), c.dp(14.0), pal.card_alt);
-                draw_icon(c, IconKind::Wipe, dx + c.dp(15.0), dy + c.dp(14.0), c.dp(13.0), pal.danger);
-                self.hitboxes.push(HitBox {
-                    x: dx - c.dp(4.0),
-                    y: ry,
-                    w: c.dp(44.0),
-                    h: row_h,
-                    action: Action::DeleteFile(f.path.clone()),
-                });
-            }
+            // Quick delete pill on right
+            let dx = pad + cw - c.dp(44.0);
+            let dy = ry + (row_h - c.dp(28.0)) * 0.5;
+            c.fill_round_rect(dx, dy, c.dp(30.0), c.dp(28.0), c.dp(14.0), pal.card_alt);
+            draw_icon(c, IconKind::Wipe, dx + c.dp(15.0), dy + c.dp(14.0), c.dp(13.0), pal.danger);
+            self.hitboxes.push(HitBox {
+                x: dx - c.dp(4.0),
+                y: ry,
+                w: c.dp(44.0),
+                h: row_h,
+                action: Action::DeleteFile(f.path.clone()),
+            });
             row_idx += 1;
         }
         self.render_sub_header_overlay(c, pal, "文件管理器");
@@ -2618,6 +2931,43 @@ impl App {
         draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), y + sl_h * 0.5, c.dp(13.0), pal.text_muted);
         self.hitboxes.push(HitBox { x: pad, y, w: cw, h: sl_h, action: Action::StartAdbSideload });
         y += sl_h + c.dp(12.0);
+
+        // Multi-ZIP Flash Queue card (shown when queue is non-empty)
+        if !self.flash_queue.is_empty() {
+            let qh = c.dp(88.0 + (self.flash_queue.len().min(4) as f32) * 18.0);
+            c.fill_round_rect(pad, y, cw, qh, r, pal.card);
+            c.draw_text(
+                &format!("多包刷机队列（{} 个包）", self.flash_queue.len()),
+                pad + c.dp(18.0),
+                y + c.dp(14.0),
+                c.dp(14.5),
+                pal.text_primary,
+                true,
+            );
+            for (qi, qp) in self.flash_queue.iter().take(4).enumerate() {
+                let qn = qp.file_name().unwrap_or_default().to_string_lossy();
+                let short_q: String = qn.chars().take(34).collect();
+                c.draw_text(
+                    &format!("{}. {}", qi + 1, short_q),
+                    pad + c.dp(18.0),
+                    y + c.dp(38.0 + qi as f32 * 18.0),
+                    c.dp(11.8),
+                    pal.text_secondary,
+                    false,
+                );
+            }
+            let by = y + qh - c.dp(44.0);
+            let bw1 = (cw - c.dp(44.0)) * 0.65;
+            let bw2 = (cw - c.dp(44.0)) * 0.35;
+            c.fill_round_rect(pad + c.dp(16.0), by, bw1, c.dp(34.0), c.dp(17.0), pal.accent);
+            c.draw_text_centered("一键连续刷入", pad + c.dp(16.0) + bw1 * 0.5, by + c.dp(9.0), c.dp(12.5), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: pad + c.dp(16.0), y: by, w: bw1, h: c.dp(36.0), action: Action::QueueFlashAll });
+            let bx2 = pad + c.dp(24.0) + bw1;
+            c.fill_round_rect(bx2, by, bw2, c.dp(34.0), c.dp(17.0), pal.card_alt);
+            c.draw_text_centered("清空队列", bx2 + bw2 * 0.5, by + c.dp(9.0), c.dp(12.2), pal.text_primary, false);
+            self.hitboxes.push(HitBox { x: bx2, y: by, w: bw2, h: c.dp(36.0), action: Action::QueueClear });
+            y += qh + c.dp(12.0);
+        }
 
         // Current path bar + Up button
         let path_str = self.current_dir.to_string_lossy().to_string();
@@ -2666,7 +3016,22 @@ impl App {
                 } else {
                     Action::FlashFile(f.path.clone())
                 };
-                self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: act });
+                let is_zip = !f.is_dir && f.name.to_lowercase().ends_with(".zip");
+                let hit_w = if is_zip { cw - c.dp(72.0) } else { cw };
+                self.hitboxes.push(HitBox { x: pad, y: ry, w: hit_w, h: row_h, action: act });
+                if is_zip {
+                    let qx = pad + cw - c.dp(66.0);
+                    let qy = ry + (row_h - c.dp(28.0)) * 0.5;
+                    c.fill_round_rect(qx, qy, c.dp(54.0), c.dp(28.0), c.dp(14.0), pal.card_alt);
+                    c.draw_text_centered("+队列", qx + c.dp(27.0), qy + c.dp(7.0), c.dp(11.2), pal.accent, true);
+                    self.hitboxes.push(HitBox {
+                        x: qx - c.dp(4.0),
+                        y: ry,
+                        w: c.dp(66.0),
+                        h: row_h,
+                        action: Action::QueueAdd(f.path.clone()),
+                    });
+                }
             }
             y += row_h * files.len() as f32 + c.dp(14.0);
         }
@@ -2755,6 +3120,31 @@ impl App {
                 action: Action::ToggleMount(p.mount_point.clone()),
             });
         }
+        let fy = y + row_h * parts.len() as f32 + c.dp(16.0);
+        c.draw_text("文件系统检查与修复（需先卸载对应分区）", pad + c.dp(12.0), fy, c.dp(12.2), pal.text_muted, true);
+        let _ = self.render_settings_group(
+            c,
+            pal,
+            pad,
+            fy + c.dp(22.0),
+            cw,
+            &[
+                (
+                    IconKind::Tools,
+                    Color::from_rgba8(14, 165, 233, 255),
+                    "检查修复 /data 文件系统",
+                    "运行 fsck.f2fs / e2fsck 排查坏块与目录错误",
+                    Action::FsckPartition("/data".into()),
+                ),
+                (
+                    IconKind::Tools,
+                    Color::from_rgba8(245, 158, 11, 255),
+                    "检查修复 /cache 文件系统",
+                    "运行 e2fsck 校验并自动修复缓存分区",
+                    Action::FsckPartition("/cache".into()),
+                ),
+            ],
+        );
         self.render_sub_header_overlay(c, pal, "分区挂载");
     }
 
@@ -3003,6 +3393,29 @@ impl App {
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
+
+        // Section 0: Backup Options (gzip compression + USB-OTG destination)
+        let opt_h = c.dp(60.0);
+        c.fill_round_rect(pad, y, cw, opt_h * 2.0, r, pal.card);
+        c.draw_text("启用 gzip 压缩与 SHA256 校验", pad + c.dp(18.0), y + c.dp(11.0), c.dp(14.5), pal.text_primary, false);
+        c.draw_text("大幅减小备份体积并自动校验完整性", pad + c.dp(18.0), y + c.dp(33.0), c.dp(11.5), pal.text_secondary, false);
+        self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), y + opt_h * 0.5, self.backup_compress);
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: opt_h, action: Action::ToggleBackupCompress });
+
+        let oy2 = y + opt_h;
+        c.fill_round_rect(pad + c.dp(18.0), oy2, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+        c.draw_text("备份到 USB-OTG 外接存储", pad + c.dp(18.0), oy2 + c.dp(11.0), c.dp(14.5), pal.text_primary, false);
+        c.draw_text(
+            if self.backup_to_otg { "当前目标：/usb_otg/Meridian/Backups" } else { "当前目标：/sdcard/Meridian/Backups" },
+            pad + c.dp(18.0),
+            oy2 + c.dp(33.0),
+            c.dp(11.5),
+            pal.text_secondary,
+            false,
+        );
+        self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), oy2 + opt_h * 0.5, self.backup_to_otg);
+        self.hitboxes.push(HitBox { x: pad, y: oy2, w: cw, h: opt_h, action: Action::ToggleBackupToOtg });
+        y += opt_h * 2.0 + c.dp(14.0);
 
         // Section 1: Selectable Partitions to Backup
         let parts = backend.backup_partitions_info();

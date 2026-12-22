@@ -199,6 +199,44 @@ pub trait PlatformBackend {
     fn delete_path(&mut self, path: &Path) -> anyhow::Result<String> {
         Ok(format!("已删除 {}", path.display()))
     }
+    fn copy_path(&mut self, src: &Path, dst_dir: &Path, move_file: bool) -> anyhow::Result<String> {
+        let verb = if move_file { "移动" } else { "复制" };
+        Ok(format!("已{verb} {} -> {}", src.display(), dst_dir.display()))
+    }
+    fn create_dir(&mut self, parent: &Path, name: &str) -> anyhow::Result<String> {
+        Ok(format!("已新建文件夹 {}", parent.join(name).display()))
+    }
+    fn chmod_path(&mut self, path: &Path, mode: u32) -> anyhow::Result<String> {
+        Ok(format!("已修改权限 {:04o}: {}", mode, path.display()))
+    }
+    fn read_text_preview(&self, path: &Path, _max_bytes: usize) -> anyhow::Result<Vec<String>> {
+        Ok(vec![format!("[预览模式] {}", path.display())])
+    }
+    fn fsck_partition(&mut self, mount_point: &str) -> anyhow::Result<String> {
+        Ok(format!("已检查 {mount_point}（模拟模式）"))
+    }
+    fn clear_lockscreen_credentials(&mut self) -> anyhow::Result<String> {
+        Ok("已清除系统锁屏凭据（模拟模式）".into())
+    }
+    fn flash_image_to_partition(
+        &self,
+        path: &Path,
+        part: &str,
+        on_line: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<Vec<String>> {
+        let msg = format!("[Meridian] 刷入镜像 {} -> {part}", path.display());
+        on_line(&msg);
+        Ok(vec![msg])
+    }
+    fn create_backup_stream_opts(
+        &self,
+        names: &[String],
+        _compress: bool,
+        _to_otg: bool,
+        on_line: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<String> {
+        self.create_backup_stream(names, on_line)
+    }
     fn run_shell(&mut self, cmd: &str) -> anyhow::Result<Vec<String>> {
         Ok(vec![format!("$ {cmd}"), "[预览模式] 模拟输出：OK".into()])
     }
