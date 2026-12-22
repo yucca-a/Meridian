@@ -26,7 +26,9 @@ pub enum Page {
     Wifi,
     About,
     Reboot,
+    Fastbootd,
     Settings,
+    ScreenTimeout,
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +43,17 @@ pub enum Action {
     ToggleSkinStyle,
     CycleTimezone,
     CycleScreenTimeout,
+    SetScreenTimeout(u64),
     ToggleLockscreen,
+    EnterFastbootd,
+    ExitFastbootd,
+    ToggleMountRoMode,
+    ToggleFileMultiSelect,
+    ToggleFileChecked(PathBuf),
+    DeleteCheckedFiles,
+    RenameFileBak(PathBuf),
+    SetLogFilter(&'static str),
+    ExportCurrentRecovery,
     TapVersionEgg,
     OpenQuickPanel,
     CloseQuickPanel,
@@ -186,6 +198,10 @@ pub struct App {
     pub text_viewer_lines: Vec<String>,
     pub backup_compress: bool,
     pub backup_to_otg: bool,
+    pub mount_read_only: bool,
+    pub file_multi_select: bool,
+    pub file_checked: Vec<PathBuf>,
+    pub log_filter: &'static str,
     pub wifi_networks: Vec<meridian_core::WifiNetwork>,
     pub wifi_selected_ssid: Option<String>,
     pub last_asleep_tap: Option<std::time::Instant>,
@@ -270,6 +286,10 @@ impl Default for App {
             text_viewer_lines: Vec::new(),
             backup_compress: true,
             backup_to_otg: false,
+            mount_read_only: false,
+            file_multi_select: false,
+            file_checked: Vec::new(),
+            log_filter: "",
             wifi_networks: Vec::new(),
             wifi_selected_ssid: None,
             last_asleep_tap: None,
@@ -487,6 +507,31 @@ impl App {
                 });
                 return true;
             }
+            Action::DeleteCheckedFiles => {
+                let n = self.file_checked.len();
+                if n == 0 {
+                    self.toast = Some("请先勾选文件".into());
+                    return true;
+                }
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("删除已选的 {n} 项？"),
+                    message: "所选文件或文件夹将永久删除，无法恢复。".into(),
+                    confirm_label: "确认删除".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
+            Action::Reboot(RebootTarget::Edl) => {
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: "进入高通 EDL 9008 模式？".into(),
+                    message: "设备将黑屏进入底层 9008 深度刷机模式，仅在救砖时使用。".into(),
+                    confirm_label: "确认进入".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
             _ => {}
         }
 
@@ -503,7 +548,14 @@ impl App {
                 self.toast = None;
             }
             Action::Back => {
-                self.page = Page::Home;
+                if self.page == Page::Fastbootd {
+                    let _ = backend.stop_fastbootd();
+                }
+                self.page = match self.page {
+                    Page::ScreenTimeout => Page::Settings,
+                    Page::TextViewer => Page::Files,
+                    _ => Page::Home,
+                };
                 self.scroll_y = 0.0;
                 self.toast = None;
             }
@@ -865,18 +917,91 @@ impl App {
                     _ => 30,
                 };
                 let label = Self::timeout_label(self.screen_timeout_secs);
-                self.toast = Some(format!("自动息屏已设为：{label}"));
+                self.toast = Some(format!("屏幕自动熄灭：{label}"));
+                self.settings_dirty = true;
+            }
+            Action::SetScreenTimeout(secs) => {
+                self.screen_timeout_secs = secs;
                 self.settings_dirty = true;
             }
             Action::ToggleLockscreen => {
                 self.lockscreen_enabled = !self.lockscreen_enabled;
-                self.toast = Some(if self.lockscreen_enabled {
-                    "唤醒毛玻璃锁屏已开启".into()
-                } else {
-                    "唤醒毛玻璃锁屏已关闭".into()
-                });
                 self.settings_dirty = true;
             }
+            Action::EnterFastbootd => {
+                match backend.start_fastbootd() {
+                    Ok(msg) => {
+                        self.page = Page::Fastbootd;
+                        self.scroll_y = 0.0;
+                        self.toast = Some(msg);
+                    }
+                    Err(e) => self.toast = Some(format!("启动 Fastbootd 失败: {e}")),
+                }
+            }
+            Action::ExitFastbootd => {
+                match backend.stop_fastbootd() {
+                    Ok(msg) => {
+                        self.page = Page::Home;
+                        self.scroll_y = 0.0;
+                        self.toast = Some(msg);
+                    }
+                    Err(e) => {
+                        self.page = Page::Home;
+                        self.toast = Some(format!("退出 Fastbootd: {e}"));
+                    }
+                }
+            }
+            Action::ToggleMountRoMode => {
+                self.mount_read_only = !self.mount_read_only;
+                match backend.remount_partition("/data", self.mount_read_only) {
+                    Ok(msg) => self.toast = Some(msg),
+                    Err(e) => self.toast = Some(format!("切换失败: {e}")),
+                }
+            }
+            Action::ToggleFileMultiSelect => {
+                self.file_multi_select = !self.file_multi_select;
+                self.file_checked.clear();
+                self.file_selected = None;
+            }
+            Action::ToggleFileChecked(p) => {
+                if let Some(pos) = self.file_checked.iter().position(|x| x == &p) {
+                    self.file_checked.remove(pos);
+                } else {
+                    self.file_checked.push(p);
+                }
+            }
+            Action::DeleteCheckedFiles => {
+                let items = std::mem::take(&mut self.file_checked);
+                let mut ok = 0usize;
+                for p in items {
+                    if backend.delete_path(&p).is_ok() {
+                        ok += 1;
+                    }
+                }
+                self.file_multi_select = false;
+                self.toast = Some(format!("已批量删除 {ok} 项"));
+            }
+            Action::RenameFileBak(p) => {
+                self.file_selected = None;
+                let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let new_name = if let Some(stripped) = fname.strip_suffix(".bak") {
+                    stripped.to_string()
+                } else {
+                    format!("{fname}.bak")
+                };
+                match backend.rename_path(&p, &new_name) {
+                    Ok(msg) => self.toast = Some(msg),
+                    Err(e) => self.toast = Some(format!("重命名失败: {e}")),
+                }
+            }
+            Action::SetLogFilter(flt) => {
+                self.log_filter = flt;
+                self.scroll_y = 0.0;
+            }
+            Action::ExportCurrentRecovery => match backend.export_current_recovery() {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("导出失败: {e}")),
+            },
             Action::TapVersionEgg => {
                 self.egg_taps = self.egg_taps.saturating_add(1);
                 if self.egg_taps >= 5 {
@@ -1203,7 +1328,7 @@ impl App {
 
     pub fn timeout_label(secs: u64) -> &'static str {
         match secs {
-            0 => "常亮（永不息屏）",
+            0 => "常亮",
             30 => "30 秒",
             60 => "1 分钟",
             120 => "2 分钟",
@@ -1581,7 +1706,9 @@ impl App {
                 Page::Wifi => self.render_wifi(&mut c, &pal, backend),
                 Page::About => self.render_about(&mut c, &pal, &info, advice),
                 Page::Reboot => self.render_reboot(&mut c, &pal, backend),
+                Page::Fastbootd => self.render_fastbootd(&mut c, &pal, &info, backend),
                 Page::Settings => self.render_settings(&mut c, &pal, &info),
+                Page::ScreenTimeout => self.render_screen_timeout(&mut c, &pal),
             }
             // Layer 2: Status Bar ALWAYS painted on top of page content & header
             self.render_status_bar(&mut c, &pal, &clock, info.battery_pct, info.charging);
@@ -2650,6 +2777,13 @@ impl App {
                     "一键打包 dmesg 与 meridian.log 到内置存储",
                     Action::ExportLogs,
                 ),
+                (
+                    IconKind::Shield,
+                    Color::from_rgba8(14, 165, 233, 255),
+                    "导出当前 Recovery 镜像",
+                    "备份当前 Recovery 到 /sdcard/Meridian",
+                    Action::ExportCurrentRecovery,
+                ),
             ],
         );
         self.finish_scroll_bounds(c, end_y);
@@ -2813,6 +2947,8 @@ impl App {
             btns.push(("刷入 vendor_boot", pal.accent, Action::SelectImgTarget(path.clone(), "vendor_boot".into())));
         }
         btns.push(("查看文本", Color::from_rgba8(16, 185, 129, 255), Action::ViewTextFile(path.clone())));
+        let ren_lbl = if name.ends_with(".bak") { "恢复原名" } else { "重命名 (.bak)" };
+        btns.push((ren_lbl, pal.card_alt, Action::RenameFileBak(path.clone())));
         btns.push(("复制", pal.card_alt, Action::CopyFile(path.clone())));
         btns.push(("移动", pal.card_alt, Action::MoveFile(path.clone())));
         btns.push(("权限 0644", pal.card_alt, Action::ChmodFile(path.clone(), 0o644)));
@@ -2853,20 +2989,42 @@ impl App {
         let pad = c.dp(14.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
+
+        // Log keyword filter pills (全部 / ERROR / WARN / meridian)
+        let filters = [("全部", ""), ("ERROR", "error"), ("WARN", "warn"), ("meridian", "meridian")];
+        let pw = (cw - c.dp(18.0)) / 4.0;
+        let ph = c.dp(30.0);
+        for (i, (lbl, flt)) in filters.iter().enumerate() {
+            let px = pad + i as f32 * (pw + c.dp(6.0));
+            let active = self.log_filter == *flt;
+            c.fill_round_rect(px, y, pw, ph, ph * 0.5, if active { pal.accent } else { pal.card });
+            c.draw_text_centered(lbl, px + pw * 0.5, y + c.dp(7.0), c.dp(11.5), if active { Color::WHITE } else { pal.text_primary }, active);
+            self.hitboxes.push(HitBox { x: px, y, w: pw, h: ph, action: Action::SetLogFilter(flt) });
+        }
+        y += ph + c.dp(10.0);
+
+        let filtered: Vec<&String> = if self.log_filter.is_empty() {
+            self.text_viewer_lines.iter().collect()
+        } else {
+            let needle = self.log_filter.to_lowercase();
+            self.text_viewer_lines
+                .iter()
+                .filter(|l| l.to_lowercase().contains(&needle))
+                .collect()
+        };
         let line_h = c.dp(19.0);
-        let total_lines = self.text_viewer_lines.len().max(1);
+        let total_lines = filtered.len().max(1);
         let card_h = c.dp(28.0) + total_lines as f32 * line_h;
         c.fill_round_rect(pad, y, cw, card_h, r, pal.card);
         self.finish_scroll_bounds(c, y + card_h);
-        if self.text_viewer_lines.is_empty() {
-            c.draw_text("(空文件)", pad + c.dp(16.0), y + c.dp(16.0), c.dp(13.0), pal.text_secondary, false);
+        if filtered.is_empty() {
+            c.draw_text("(无匹配内容)", pad + c.dp(16.0), y + c.dp(16.0), c.dp(13.0), pal.text_secondary, false);
         } else {
-            for (i, line) in self.text_viewer_lines.iter().enumerate() {
+            for (i, line) in filtered.iter().enumerate() {
                 let s: String = line.chars().take(48).collect();
                 c.draw_text(&s, pad + c.dp(14.0), y + c.dp(14.0) + i as f32 * line_h, c.dp(11.8), pal.text_primary, false);
             }
         }
-        let _ = &mut y;
         let title = if self.text_viewer_title.is_empty() {
             "文本查看器".to_string()
         } else {
@@ -2921,14 +3079,38 @@ impl App {
             y += bar_h + c.dp(10.0);
         }
 
-        // Current path + New Folder button
+        // Current path + Multi-Select & New Folder buttons
         c.draw_text(&format!("路径：{}", self.current_dir.display()), pad + c.dp(6.0), y + c.dp(4.0), c.dp(12.0), pal.text_secondary, false);
-        let nf_w = c.dp(76.0);
+        let nf_w = c.dp(68.0);
+        let ms_w = c.dp(50.0);
         let nf_x = pad + cw - nf_w;
+        let ms_x = nf_x - ms_w - c.dp(6.0);
+        c.fill_round_rect(ms_x, y - c.dp(2.0), ms_w, c.dp(26.0), c.dp(13.0), if self.file_multi_select { pal.accent } else { pal.card });
+        c.draw_text_centered(
+            if self.file_multi_select { "完成" } else { "多选" },
+            ms_x + ms_w * 0.5,
+            y + c.dp(4.0),
+            c.dp(11.0),
+            if self.file_multi_select { Color::WHITE } else { pal.text_primary },
+            true,
+        );
+        self.hitboxes.push(HitBox { x: ms_x, y: y - c.dp(4.0), w: ms_w, h: c.dp(32.0), action: Action::ToggleFileMultiSelect });
         c.fill_round_rect(nf_x, y - c.dp(2.0), nf_w, c.dp(26.0), c.dp(13.0), pal.card);
-        c.draw_text_centered("+ 新建目录", nf_x + nf_w * 0.5, y + c.dp(4.0), c.dp(11.0), pal.accent, true);
+        c.draw_text_centered("+ 新建", nf_x + nf_w * 0.5, y + c.dp(4.0), c.dp(11.0), pal.accent, true);
         self.hitboxes.push(HitBox { x: nf_x, y: y - c.dp(4.0), w: nf_w, h: c.dp(32.0), action: Action::CreateNewFolder });
         y += c.dp(30.0);
+
+        if self.file_multi_select {
+            let bh = c.dp(42.0);
+            c.fill_round_rect(pad, y, cw, bh, c.dp(18.0), pal.card);
+            c.draw_text(&format!("已勾选 {} 项", self.file_checked.len()), pad + c.dp(16.0), y + c.dp(13.0), c.dp(12.5), pal.text_primary, true);
+            let del_w = c.dp(82.0);
+            let dx = pad + cw - del_w - c.dp(8.0);
+            c.fill_round_rect(dx, y + c.dp(6.0), del_w, c.dp(30.0), c.dp(15.0), pal.danger);
+            c.draw_text_centered("批量删除", dx + del_w * 0.5, y + c.dp(13.0), c.dp(11.5), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: dx, y, w: del_w, h: bh, action: Action::DeleteCheckedFiles });
+            y += bh + c.dp(10.0);
+        }
 
         let entries = backend.list_dir(&self.current_dir).unwrap_or_default();
         let has_parent = self.current_dir != PathBuf::from("/");
@@ -2964,11 +3146,23 @@ impl App {
             } else {
                 pal.accent
             };
-            c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), ic_col);
-            draw_icon(c, if f.is_dir { IconKind::Files } else { IconKind::Install }, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), Color::WHITE);
+            let checked = self.file_checked.iter().any(|x| x == &f.path);
+            if self.file_multi_select {
+                let cx = pad + c.dp(30.0);
+                let cy = ry + row_h * 0.5;
+                c.fill_circle(cx, cy, c.dp(11.0), if checked { pal.accent } else { pal.card_alt });
+                if checked {
+                    c.fill_circle(cx, cy, c.dp(4.5), Color::WHITE);
+                }
+            } else {
+                c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), ic_col);
+                draw_icon(c, if f.is_dir { IconKind::Files } else { IconKind::Install }, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), Color::WHITE);
+            }
             let dname: String = f.name.chars().take(24).collect();
             c.draw_text(&dname, pad + c.dp(56.0), ry + c.dp(12.0), c.dp(14.0), pal.text_primary, false);
-            let meta = if f.is_dir {
+            let meta = if self.file_multi_select {
+                if checked { "已勾选".into() } else { "点击勾选".into() }
+            } else if f.is_dir {
                 "文件夹 · 点击进入".into()
             } else if f.size_bytes >= 1_048_576 {
                 format!("{:.1} MB · 点击更多操作", f.size_bytes as f64 / 1_048_576.0)
@@ -2977,7 +3171,9 @@ impl App {
             };
             c.draw_text(&meta, pad + c.dp(56.0), ry + c.dp(34.0), c.dp(11.5), pal.text_secondary, false);
 
-            let action = if f.is_dir {
+            let action = if self.file_multi_select {
+                Action::ToggleFileChecked(f.path.clone())
+            } else if f.is_dir {
                 Action::OpenDir(f.path.clone())
             } else {
                 Action::SelectFile(f.path.clone())
@@ -3177,10 +3373,27 @@ impl App {
     }
 
     fn render_mount(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
-        let y = self.sub_content_y(c);
+        let mut y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
+
+        // Read-Only / Read-Write remount switch (TWRP / OrangeFox standard)
+        let ro_h = c.dp(60.0);
+        c.fill_round_rect(pad, y, cw, ro_h, r, pal.card);
+        c.draw_text("以只读模式挂载 /data (Read-Only)", pad + c.dp(18.0), y + c.dp(11.0), c.dp(14.5), pal.text_primary, false);
+        c.draw_text(
+            if self.mount_read_only { "当前：只读保护 (RO)" } else { "当前：可读写 (RW)" },
+            pad + c.dp(18.0),
+            y + c.dp(33.0),
+            c.dp(11.8),
+            pal.text_secondary,
+            false,
+        );
+        self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), y + ro_h * 0.5, self.mount_read_only);
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: ro_h, action: Action::ToggleMountRoMode });
+        y += ro_h + c.dp(14.0);
+
         let parts = backend.partitions();
         let row_h = c.dp(68.0);
         c.fill_round_rect(pad, y, cw, row_h * parts.len() as f32, r, pal.card);
@@ -3276,7 +3489,7 @@ impl App {
             y += card_h + c.dp(14.0);
         }
 
-        let _ = self.render_settings_group(
+        let end_y = self.render_settings_group(
             c,
             pal,
             pad,
@@ -3286,11 +3499,86 @@ impl App {
                 (IconKind::Reboot, Color::from_rgba8(52, 184, 101, 255), "重启系统", "正常启动至 Android / Meridian OS", Action::Reboot(RebootTarget::System)),
                 (IconKind::Reboot, Color::from_rgba8(59, 130, 246, 255), "重启至 Recovery", "重新进入 Meridian Recovery", Action::Reboot(RebootTarget::Recovery)),
                 (IconKind::Reboot, Color::from_rgba8(24, 184, 153, 255), "重启至 Download 模式", "进入 Odin / Brokkr 线刷模式", Action::Reboot(RebootTarget::Download)),
-                (IconKind::Reboot, Color::from_rgba8(123, 97, 255, 255), "重启至 Fastbootd", "进入用户态 Fastboot 模式", Action::Reboot(RebootTarget::Fastbootd)),
+                (IconKind::Tools, Color::from_rgba8(123, 97, 255, 255), "进入 Fastbootd 模式", "在 Recovery 内启动用户态 Fastbootd 界面", Action::EnterFastbootd),
+                (IconKind::Shield, Color::from_rgba8(245, 158, 11, 255), "进入 EDL 9008 模式", "高通底层深度救砖模式", Action::Reboot(RebootTarget::Edl)),
                 (IconKind::Reboot, Color::from_rgba8(239, 83, 80, 255), "关机", "安全关闭设备电源", Action::Reboot(RebootTarget::PowerOff)),
             ],
         );
+        self.finish_scroll_bounds(c, end_y);
         self.render_sub_header_overlay(c, pal, "电源与重启");
+    }
+
+    fn render_fastbootd(&mut self, c: &mut Canvas, pal: &Palette, info: &DeviceInfo, backend: &dyn PlatformBackend) {
+        let mut y = self.sub_content_y(c);
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+        let running = backend.fastbootd_running();
+
+        // Hero One UI 9 Fastbootd Status Card
+        let hero_h = c.dp(186.0);
+        c.fill_round_rect(pad, y, cw, hero_h, r, pal.card);
+        let cx = pad + cw * 0.5;
+        let cy = y + c.dp(52.0);
+        c.fill_circle(cx, cy, c.dp(32.0), Color::from_rgba8(99, 102, 241, 34));
+        c.fill_circle(cx, cy, c.dp(24.0), Color::from_rgba8(99, 102, 241, 255));
+        draw_icon(c, IconKind::Tools, cx, cy, c.dp(22.0), Color::WHITE);
+        c.draw_text_centered("Fastbootd", cx, y + c.dp(96.0), c.dp(22.0), pal.text_primary, true);
+        let pill_w = c.dp(166.0);
+        let pill_h = c.dp(28.0);
+        let pill_y = y + c.dp(134.0);
+        let pill_bg = if running {
+            Color::from_rgba8(16, 185, 129, 32)
+        } else {
+            Color::from_rgba8(245, 158, 11, 32)
+        };
+        let pill_fg = if running {
+            Color::from_rgba8(16, 185, 129, 255)
+        } else {
+            Color::from_rgba8(245, 158, 11, 255)
+        };
+        c.fill_round_rect(cx - pill_w * 0.5, pill_y, pill_w, pill_h, pill_h * 0.5, pill_bg);
+        c.draw_text_centered(
+            if running { "USB Fastbootd 已就绪" } else { "等待 Fastbootd 服务" },
+            cx,
+            pill_y + c.dp(7.0),
+            c.dp(12.0),
+            pill_fg,
+            true,
+        );
+        y += hero_h + c.dp(14.0);
+
+        // Device & Dynamic Partitions Detail Card
+        let rows = [
+            ("设备型号", format!("{} ({})", info.model, info.codename)),
+            ("分区架构", info.slot_info.clone()),
+            ("校验状态", info.avb_status.clone()),
+            ("连接命令", "fastboot devices / fastboot flash ...".into()),
+        ];
+        let rh = c.dp(54.0);
+        c.fill_round_rect(pad, y, cw, rh * rows.len() as f32, r, pal.card);
+        for (i, (k, v)) in rows.iter().enumerate() {
+            let ry = y + i as f32 * rh;
+            if i > 0 {
+                c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+            }
+            c.draw_text(k, pad + c.dp(18.0), ry + c.dp(10.0), c.dp(12.0), pal.text_secondary, false);
+            c.draw_text(v, pad + c.dp(18.0), ry + c.dp(28.0), c.dp(14.0), pal.text_primary, true);
+        }
+        y += rh * rows.len() as f32 + c.dp(18.0);
+
+        // Primary Exit Fastbootd button + Reboot System button
+        let bh = c.dp(50.0);
+        c.fill_round_rect(pad, y, cw, bh, bh * 0.5, pal.accent);
+        c.draw_text_centered("退出 Fastbootd 返回 Recovery", pad + cw * 0.5, y + c.dp(15.0), c.dp(15.0), Color::WHITE, true);
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: bh, action: Action::ExitFastbootd });
+        y += bh + c.dp(10.0);
+
+        c.fill_round_rect(pad, y, cw, bh, bh * 0.5, pal.card);
+        c.draw_text_centered("重启系统", pad + cw * 0.5, y + c.dp(15.0), c.dp(15.0), pal.text_primary, true);
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: bh, action: Action::Reboot(RebootTarget::System) });
+        self.finish_scroll_bounds(c, y + bh);
+        self.render_sub_header_overlay(c, pal, "Fastbootd");
     }
 
     fn render_wifi(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
@@ -3354,76 +3642,90 @@ impl App {
     }
 
     fn render_settings(&mut self, c: &mut Canvas, pal: &Palette, _info: &DeviceInfo) {
+        let mut y = self.sub_content_y(c);
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+
+        // Authentic Samsung One UI 9 Settings Card 1: 显示
+        c.draw_text("显示", pad + c.dp(14.0), y, c.dp(12.5), pal.text_muted, true);
+        y += c.dp(22.0);
+        let row_h = c.dp(66.0);
+        c.fill_round_rect(pad, y, cw, row_h * 3.0, r, pal.card);
+
+        // Row 1: 深色模式 (native One UI 9 toggle switch)
+        c.draw_text("深色模式", pad + c.dp(20.0), y + c.dp(23.0), c.dp(15.5), pal.text_primary, false);
+        self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), y + row_h * 0.5, pal.is_dark);
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: row_h, action: Action::ToggleColorMode });
+
+        // Row 2: 屏幕自动熄灭 (opens authentic Samsung radio-button sub-page)
+        let r2 = y + row_h;
+        c.fill_round_rect(pad + c.dp(20.0), r2, cw - c.dp(40.0), 1.0, 0.0, pal.divider);
+        c.draw_text("屏幕自动熄灭", pad + c.dp(20.0), r2 + c.dp(13.0), c.dp(15.5), pal.text_primary, false);
+        c.draw_text(Self::timeout_label(self.screen_timeout_secs), pad + c.dp(20.0), r2 + c.dp(37.0), c.dp(12.5), pal.accent, false);
+        draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), r2 + row_h * 0.5, c.dp(13.0), pal.text_muted);
+        self.hitboxes.push(HitBox { x: pad, y: r2, w: cw, h: row_h, action: Action::Navigate(Page::ScreenTimeout) });
+
+        // Row 3: 时区
+        let r3 = y + row_h * 2.0;
+        c.fill_round_rect(pad + c.dp(20.0), r3, cw - c.dp(40.0), 1.0, 0.0, pal.divider);
+        c.draw_text("时区", pad + c.dp(20.0), r3 + c.dp(13.0), c.dp(15.5), pal.text_primary, false);
+        c.draw_text(&format!("UTC{:+}", self.tz_hours), pad + c.dp(20.0), r3 + c.dp(37.0), c.dp(12.5), pal.accent, false);
+        self.hitboxes.push(HitBox { x: pad, y: r3, w: cw, h: row_h, action: Action::CycleTimezone });
+        y += row_h * 3.0 + c.dp(18.0);
+
+        // Authentic Samsung One UI 9 Settings Card 2: 锁定屏幕
+        c.draw_text("锁定屏幕", pad + c.dp(14.0), y, c.dp(12.5), pal.text_muted, true);
+        y += c.dp(22.0);
+        c.fill_round_rect(pad, y, cw, row_h, r, pal.card);
+        c.draw_text("唤醒后锁定屏幕", pad + c.dp(20.0), y + c.dp(23.0), c.dp(15.5), pal.text_primary, false);
+        self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), y + row_h * 0.5, self.lockscreen_enabled);
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: row_h, action: Action::ToggleLockscreen });
+
+        self.finish_scroll_bounds(c, y + row_h);
+        self.render_sub_header_overlay(c, pal, "设置");
+    }
+
+    fn render_screen_timeout(&mut self, c: &mut Canvas, pal: &Palette) {
         let y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
-        let mode_sub = if pal.is_dark { "当前：深色模式 (AMOLED)" } else { "当前：浅色模式 (One UI 9 默认)" };
-        let skin_sub = if self.skin == SkinStyle::OneUi {
-            "已按品牌自动锁定：One UI 9"
-        } else {
-            "已按品牌自动锁定：OxygenOS"
-        };
-        let tz_sub = format!("当前：UTC{:+}", self.tz_hours);
-        let timeout_sub = format!("当前：{}（点击切换）", Self::timeout_label(self.screen_timeout_secs));
-        let lock_sub = if self.lockscreen_enabled {
-            "当前：已开启（唤醒后上滑解锁防误触）"
-        } else {
-            "当前：已关闭（唤醒后直接进入主界面）"
-        };
-        let y = self.render_settings_group(
-            c,
-            pal,
-            pad,
-            y,
-            cw,
-            &[
-                (
-                    if pal.is_dark { IconKind::Moon } else { IconKind::Sun },
-                    Color::from_rgba8(59, 130, 246, 255),
-                    "浅色 / 深色模式",
-                    mode_sub,
-                    Action::ToggleColorMode,
-                ),
-                (
-                    IconKind::Settings,
-                    Color::from_rgba8(123, 97, 255, 255),
-                    "系统界面规范",
-                    skin_sub,
-                    Action::ToggleSkinStyle,
-                ),
-                (
-                    IconKind::Info,
-                    Color::from_rgba8(24, 184, 153, 255),
-                    "状态栏时区",
-                    &tz_sub,
-                    Action::CycleTimezone,
-                ),
-            ],
-        );
-        let _ = self.render_settings_group(
-            c,
-            pal,
-            pad,
-            y + c.dp(14.0),
-            cw,
-            &[
-                (
-                    IconKind::Moon,
-                    Color::from_rgba8(99, 102, 241, 255),
-                    "自动息屏时间",
-                    &timeout_sub,
-                    Action::CycleScreenTimeout,
-                ),
-                (
-                    IconKind::Shield,
-                    Color::from_rgba8(16, 185, 129, 255),
-                    "唤醒毛玻璃锁屏",
-                    lock_sub,
-                    Action::ToggleLockscreen,
-                ),
-            ],
-        );
-        self.render_sub_header_overlay(c, pal, "外观与设置");
+        let r = c.dp(pal.card_radius_dp);
+        let opts: &[(u64, &str)] = &[
+            (30, "30 秒"),
+            (60, "1 分钟"),
+            (120, "2 分钟"),
+            (300, "5 分钟"),
+            (0, "常亮"),
+        ];
+        let row_h = c.dp(60.0);
+        c.fill_round_rect(pad, y, cw, row_h * opts.len() as f32, r, pal.card);
+        for (i, &(secs, label)) in opts.iter().enumerate() {
+            let ry = y + i as f32 * row_h;
+            if i > 0 {
+                c.fill_round_rect(pad + c.dp(56.0), ry, cw - c.dp(74.0), 1.0, 0.0, pal.divider);
+            }
+            let selected = self.screen_timeout_secs == secs;
+            let cx = pad + c.dp(30.0);
+            let cy = ry + row_h * 0.5;
+            if selected {
+                c.fill_circle(cx, cy, c.dp(10.5), pal.accent);
+                c.fill_circle(cx, cy, c.dp(4.2), Color::WHITE);
+            } else {
+                c.fill_circle(cx, cy, c.dp(10.5), pal.text_muted);
+                c.fill_circle(cx, cy, c.dp(8.5), pal.card);
+            }
+            c.draw_text(label, pad + c.dp(56.0), ry + c.dp(20.5), c.dp(15.5), pal.text_primary, false);
+            self.hitboxes.push(HitBox {
+                x: pad,
+                y: ry,
+                w: cw,
+                h: row_h,
+                action: Action::SetScreenTimeout(secs),
+            });
+        }
+        self.finish_scroll_bounds(c, y + row_h * opts.len() as f32);
+        self.render_sub_header_overlay(c, pal, "屏幕自动熄灭");
     }
 
     fn render_modules(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {

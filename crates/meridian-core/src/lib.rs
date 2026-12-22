@@ -7,6 +7,7 @@ pub enum RebootTarget {
     Recovery,
     Download,
     Fastbootd,
+    Edl,
     PowerOff,
 }
 
@@ -217,6 +218,25 @@ pub trait PlatformBackend {
     }
     fn clear_lockscreen_credentials(&mut self) -> anyhow::Result<String> {
         Ok("已清除系统锁屏凭据（模拟模式）".into())
+    }
+    fn start_fastbootd(&mut self) -> anyhow::Result<String> {
+        Ok("Fastbootd 已启动（模拟模式）".into())
+    }
+    fn stop_fastbootd(&mut self) -> anyhow::Result<String> {
+        Ok("Fastbootd 已停止，ADB 已恢复（模拟模式）".into())
+    }
+    fn fastbootd_running(&self) -> bool {
+        false
+    }
+    fn remount_partition(&mut self, mount_point: &str, read_only: bool) -> anyhow::Result<String> {
+        let mode = if read_only { "只读 (RO)" } else { "读写 (RW)" };
+        Ok(format!("已将 {mount_point} 重新挂载为 {mode}（模拟模式）"))
+    }
+    fn rename_path(&mut self, src: &Path, new_name: &str) -> anyhow::Result<String> {
+        Ok(format!("已重命名 {} -> {new_name}", src.display()))
+    }
+    fn export_current_recovery(&mut self) -> anyhow::Result<String> {
+        Ok("已导出当前 Recovery 镜像（模拟模式）".into())
     }
     fn flash_image_to_partition(
         &self,

@@ -686,6 +686,7 @@ impl PlatformBackend for AndroidBackend {
             RebootTarget::Recovery => "reboot,recovery",
             RebootTarget::Download => "reboot,download",
             RebootTarget::Fastbootd => "reboot,fastboot",
+            RebootTarget::Edl => "reboot,edl",
             RebootTarget::PowerOff => "shutdown",
         };
         log_line(&format!("reboot requested: {target:?} -> sys.powerctl={prop}"));
@@ -695,6 +696,7 @@ impl PlatformBackend for AndroidBackend {
             RebootTarget::Recovery => "recovery",
             RebootTarget::Download => "download",
             RebootTarget::Fastbootd => "fastboot",
+            RebootTarget::Edl => "edl",
             RebootTarget::PowerOff => "-p",
         };
         let mut cmd = Command::new("reboot");
@@ -872,6 +874,73 @@ impl PlatformBackend for AndroidBackend {
         } else {
             Ok(format!("已清除 {removed} 个系统锁屏凭据文件，重启后生效"))
         }
+    }
+
+    fn start_fastbootd(&mut self) -> Result<String> {
+        if !Path::new("/system/bin/fastbootd").exists() {
+            anyhow::bail!("当前底包缺少 /system/bin/fastbootd");
+        }
+        let _ = Command::new("setprop").args(["ctl.stop", "adbd"]).status();
+        let _ = Command::new("setprop").args(["sys.usb.config", "fastboot"]).status();
+        let _ = Command::new("setprop").args(["ctl.start", "fastbootd"]).status();
+        log_line("started userspace fastbootd service");
+        Ok("Fastbootd 服务已启动".into())
+    }
+
+    fn stop_fastbootd(&mut self) -> Result<String> {
+        let _ = Command::new("setprop").args(["ctl.stop", "fastbootd"]).status();
+        let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
+        let _ = Command::new("setprop").args(["ctl.start", "adbd"]).status();
+        log_line("stopped fastbootd and restored adbd");
+        Ok("已退出 Fastbootd，ADB 已恢复".into())
+    }
+
+    fn fastbootd_running(&self) -> bool {
+        Command::new("getprop")
+            .arg("init.svc.fastbootd")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "running")
+            .unwrap_or(false)
+    }
+
+    fn remount_partition(&mut self, mount_point: &str, read_only: bool) -> Result<String> {
+        let target_mp = Self::canonical_mp(mount_point);
+        let flag = if read_only { "remount,ro" } else { "remount,rw" };
+        let st = Command::new("mount").args(["-o", flag, &target_mp]).status()?;
+        if !st.success() {
+            anyhow::bail!("重新挂载 {target_mp} 失败 ({st})");
+        }
+        let mode = if read_only { "只读 (RO)" } else { "可读写 (RW)" };
+        log_line(&format!("remounted {target_mp} as {mode}"));
+        Ok(format!("{mount_point} 已切换为{mode}"))
+    }
+
+    fn rename_path(&mut self, src: &Path, new_name: &str) -> Result<String> {
+        let parent = src.parent().ok_or_else(|| anyhow::anyhow!("无法获取父目录"))?;
+        let dst = parent.join(new_name);
+        std::fs::rename(src, &dst)?;
+        Ok(format!("已重命名为 {new_name}"))
+    }
+
+    fn export_current_recovery(&mut self) -> Result<String> {
+        let (part, dev) = if let Some(d) = ab::resolve_partition_block("recovery") {
+            ("recovery", d)
+        } else if let Some(d) = ab::resolve_partition_block("vendor_boot") {
+            ("vendor_boot", d)
+        } else {
+            anyhow::bail!("未找到 recovery 或 vendor_boot 分区节点");
+        };
+        let out_dir = if Path::new("/data/media/0").is_dir() {
+            Path::new("/data/media/0/Meridian")
+        } else {
+            Path::new("/tmp")
+        };
+        std::fs::create_dir_all(out_dir)?;
+        let out_path = out_dir.join(format!("{part}_current.img"));
+        std::fs::copy(&dev, &out_path)?;
+        let mb = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) / (1024 * 1024);
+        log_line(&format!("exported {part} ({mb} MB) -> {}", out_path.display()));
+        Ok(format!("已导出 {part}_current.img ({mb} MB)"))
     }
 
     fn flash_image_to_partition(
