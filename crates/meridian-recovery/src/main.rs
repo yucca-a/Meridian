@@ -880,18 +880,22 @@ impl PlatformBackend for AndroidBackend {
         if !Path::new("/system/bin/fastbootd").exists() {
             anyhow::bail!("当前底包缺少 /system/bin/fastbootd");
         }
-        let _ = Command::new("setprop").args(["ctl.stop", "adbd"]).status();
+        // Must transition through `none` so init.recovery.usb.rc unbinds UDC,
+        // removes configs/b.1/f1 (ffs.adb), stops adbd, and resets sys.usb.ffs.ready=0.
+        let _ = Command::new("setprop").args(["sys.usb.config", "none"]).status();
+        std::thread::sleep(Duration::from_millis(300));
         let _ = Command::new("setprop").args(["sys.usb.config", "fastboot"]).status();
-        let _ = Command::new("setprop").args(["ctl.start", "fastbootd"]).status();
-        log_line("started userspace fastbootd service");
+        std::thread::sleep(Duration::from_millis(500));
+        log_line("started userspace fastbootd service (via none -> fastboot)");
         Ok("Fastbootd 服务已启动".into())
     }
 
     fn stop_fastbootd(&mut self) -> Result<String> {
-        let _ = Command::new("setprop").args(["ctl.stop", "fastbootd"]).status();
+        let _ = Command::new("setprop").args(["sys.usb.config", "none"]).status();
+        std::thread::sleep(Duration::from_millis(300));
         let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
-        let _ = Command::new("setprop").args(["ctl.start", "adbd"]).status();
-        log_line("stopped fastbootd and restored adbd");
+        std::thread::sleep(Duration::from_millis(300));
+        log_line("stopped fastbootd and restored adbd (via none -> adb)");
         Ok("已退出 Fastbootd，ADB 已恢复".into())
     }
 
