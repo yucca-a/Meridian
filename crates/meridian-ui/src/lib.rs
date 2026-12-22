@@ -135,6 +135,7 @@ pub struct HitBox {
 
 pub struct App {
     pub page: Page,
+    pub page_stack: Vec<Page>,
     pub skin: SkinStyle,
     pub mode: ColorMode,
     pub tz_hours: i32,
@@ -214,6 +215,7 @@ impl Default for App {
     fn default() -> Self {
         Self {
             page: Page::Home,
+            page_stack: Vec::new(),
             skin: SkinStyle::OneUi,
             mode: ColorMode::Light, // Native One UI 9 Settings Light default
             tz_hours: 8,
@@ -582,9 +584,15 @@ impl App {
     fn execute_action(&mut self, action: Action, backend: &mut dyn PlatformBackend) {
         match action {
             Action::Navigate(p) => {
+                if p == Page::Home {
+                    self.page_stack.clear();
+                } else if self.page != p && self.page != Page::Splash {
+                    self.page_stack.push(self.page.clone());
+                }
                 self.page = p;
                 self.quick_panel_open = false;
                 self.scroll_y = 0.0;
+                self.scroll_vel = 0.0;
                 self.toast = None;
             }
             Action::Back => {
@@ -697,6 +705,9 @@ impl App {
                     Ok(lines) => {
                         self.text_viewer_title = name;
                         self.text_viewer_lines = lines;
+                        if self.page != Page::TextViewer {
+                            self.page_stack.push(self.page.clone());
+                        }
                         self.page = Page::TextViewer;
                         self.scroll_y = 0.0;
                     }
@@ -966,6 +977,9 @@ impl App {
             Action::EnterFastbootd => {
                 match backend.start_fastbootd() {
                     Ok(msg) => {
+                        if self.page != Page::Fastbootd {
+                            self.page_stack.push(self.page.clone());
+                        }
                         self.page = Page::Fastbootd;
                         self.scroll_y = 0.0;
                         self.toast = Some(msg);
@@ -976,12 +990,12 @@ impl App {
             Action::ExitFastbootd => {
                 match backend.stop_fastbootd() {
                     Ok(msg) => {
-                        self.page = Page::Home;
+                        self.page = self.page_stack.pop().unwrap_or(Page::Home);
                         self.scroll_y = 0.0;
                         self.toast = Some(msg);
                     }
                     Err(e) => {
-                        self.page = Page::Home;
+                        self.page = self.page_stack.pop().unwrap_or(Page::Home);
                         self.toast = Some(format!("退出 Fastbootd: {e}"));
                     }
                 }
@@ -1182,6 +1196,10 @@ impl App {
         if !self.gesture_fired && start_y > self.last_screen_h - dp * 40.0 && start_y - y > dp * 38.0 {
             self.gesture_fired = true;
             if self.page != Page::Home || self.scroll_y > 0.0 {
+                if self.page == Page::Fastbootd {
+                    let _ = backend.stop_fastbootd();
+                }
+                self.page_stack.clear();
                 self.page = Page::Home;
                 self.scroll_y = 0.0;
                 self.scroll_vel = 0.0;
@@ -1362,12 +1380,10 @@ impl App {
         if self.page == Page::Fastbootd {
             let _ = backend.stop_fastbootd();
         }
-        self.page = match self.page {
-            Page::ScreenTimeout | Page::Timezone => Page::Settings,
-            Page::TextViewer => Page::Files,
-            Page::Fastbootd => Page::Reboot,
-            _ => Page::Home,
-        };
+        self.file_selected = None;
+        self.file_multi_select = false;
+        self.file_checked.clear();
+        self.page = self.page_stack.pop().unwrap_or(Page::Home);
         self.scroll_y = 0.0;
         self.scroll_vel = 0.0;
         self.toast = None;
@@ -3314,6 +3330,25 @@ impl App {
             self.hitboxes.push(HitBox { x: bx2, y: by, w: bw2, h: c.dp(36.0), action: Action::QueueClear });
             y += qh + c.dp(12.0);
         }
+
+        // Quick storage location switcher pills (/sdcard, /usb_otg, /data, /)
+        let roots = [("内置存储", "/sdcard"), ("USB-OTG", "/usb_otg"), ("/data", "/data"), ("根目录", "/")];
+        let pill_w = (cw - c.dp(18.0)) / 4.0;
+        let pill_h = c.dp(32.0);
+        for (i, (label, path)) in roots.iter().enumerate() {
+            let px = pad + i as f32 * (pill_w + c.dp(6.0));
+            let active = self.current_dir.to_string_lossy() == *path;
+            c.fill_round_rect(px, y, pill_w, pill_h, pill_h * 0.5, if active { pal.accent } else { pal.card });
+            c.draw_text_centered(label, px + pill_w * 0.5, y + c.dp(8.0), c.dp(11.5), if active { Color::WHITE } else { pal.text_primary }, active);
+            self.hitboxes.push(HitBox {
+                x: px,
+                y,
+                w: pill_w,
+                h: pill_h,
+                action: Action::OpenDir(PathBuf::from(path)),
+            });
+        }
+        y += pill_h + c.dp(10.0);
 
         // Current path bar + Up button
         let path_str = self.current_dir.to_string_lossy().to_string();
