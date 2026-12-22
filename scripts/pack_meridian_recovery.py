@@ -101,7 +101,9 @@ def pack_recovery(
         stock_copy = work / f"stock_{image_name}"
         shutil.copy2(stock_recovery, stock_copy)
 
-        res_unpack = _run([str(magiskboot), "unpack", "-h", str(stock_copy)], cwd=work, check=False)
+        is_vendor_boot = image_name == "vendor_boot.img"
+        unpack_cmd = [str(magiskboot), "unpack", str(stock_copy)] if is_vendor_boot else [str(magiskboot), "unpack", "-h", str(stock_copy)]
+        res_unpack = _run(unpack_cmd, cwd=work, check=False)
         if res_unpack.returncode not in (0, 3):
             raise RuntimeError(f"magiskboot unpack failed ({res_unpack.returncode}) for {stock_copy.name}")
 
@@ -122,7 +124,10 @@ def pack_recovery(
                 else:
                     raise RuntimeError("magiskboot unpack did not produce ramdisk.cpio or vendor_ramdisk/*.cpio")
 
-        _patch_header_permissive(work / "header")
+        # Never alter vendor_boot header/cmdline (shared with normal Android boot; permissive/header
+        # edits can prevent Samsung One UI 7/8 system boot). Only patch classic recovery.img header.
+        if not is_vendor_boot:
+            _patch_header_permissive(work / "header")
 
         # Patch prop.default / system/etc/prop.default for root ADB if present
         for prop_entry in ("prop.default", "default.prop", "system/etc/prop.default"):
