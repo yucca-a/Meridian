@@ -220,10 +220,14 @@ pub struct App {
     pub wifi_kb_symbols: bool,
     pub wifi_spin_phase: f32,
     pub wifi_is_busy: bool,
+    pub wifi_ptr_pull: f32,
+    pub wifi_ptr_dragging: bool,
+    pub wifi_ptr_ticked: bool,
     pub prev_frame_buf: Vec<u8>,
     pub page_scroll_stack: Vec<f32>,
     pub page_snap_stack: Vec<Vec<u8>>, // Saved parent page snapshots for live 1:1 Predictive Back
     pub page_trans_snap: Option<Vec<u8>>,
+    pub page_trans_new_snap: Option<Vec<u8>>, // Cached incoming page frame for zero-redraw 120Hz transitions!
     pub page_trans_dir: i8, // +1 push, -1 pop, 0 idle
     pub page_trans_prog: f32,
     pub last_asleep_tap: Option<std::time::Instant>,
@@ -321,10 +325,14 @@ impl Default for App {
             wifi_kb_symbols: false,
             wifi_spin_phase: 0.0,
             wifi_is_busy: false,
+            wifi_ptr_pull: 0.0,
+            wifi_ptr_dragging: false,
+            wifi_ptr_ticked: false,
             prev_frame_buf: Vec::new(),
             page_scroll_stack: Vec::new(),
             page_snap_stack: Vec::new(),
             page_trans_snap: None,
+            page_trans_new_snap: None,
             page_trans_dir: 0,
             page_trans_prog: 1.0,
             last_asleep_tap: None,
@@ -1337,6 +1345,27 @@ impl App {
             return false;
         }
 
+        // Wi-Fi Page One UI 9 Pull-to-Refresh gesture when at top of list
+        if self.page == Page::Wifi
+            && self.wifi_selected_ssid.is_none()
+            && self.scroll_y <= 0.5
+            && !self.gesture_fired
+            && y > start_y + dp * 6.0
+        {
+            let pull = ((y - start_y) / (dp * 88.0)).clamp(0.0, 1.0);
+            self.wifi_ptr_dragging = true;
+            self.wifi_ptr_pull = pull;
+            if pull >= 0.72 && !self.wifi_ptr_ticked {
+                self.wifi_ptr_ticked = true;
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(48).max(20), 12);
+                }
+            } else if pull < 0.55 {
+                self.wifi_ptr_ticked = false;
+            }
+            return true;
+        }
+
         if !self.gesture_fired && dy.abs() > 0.5 {
             self.on_scroll(dy);
             return true;
@@ -1370,6 +1399,14 @@ impl App {
             self.quick_panel_open = should_open;
             if should_open && self.haptic_enabled {
                 backend.vibrate(self.haptic_pct.min(45), 12);
+            }
+            changed = true;
+        }
+        if self.wifi_ptr_dragging {
+            self.wifi_ptr_dragging = false;
+            self.wifi_ptr_ticked = false;
+            if self.wifi_ptr_pull >= 0.72 {
+                let _ = backend.wifi_scan();
             }
             changed = true;
         }
@@ -1423,7 +1460,7 @@ impl App {
         let edge_moving = self.edge_back_retracting && self.edge_back_side != 0;
         let scroll_moving = self.scroll_vel.abs() >= 0.8;
         let page_moving = self.page_trans_dir != 0;
-        let wifi_spinning = self.page == Page::Wifi && self.wifi_is_busy;
+        let wifi_spinning = self.page == Page::Wifi && (self.wifi_is_busy || self.wifi_ptr_pull > 0.01);
         qp_moving || lock_moving || edge_moving || scroll_moving || page_moving || wifi_spinning || self.page == Page::Splash
     }
 
@@ -1495,10 +1532,23 @@ impl App {
             changed = true;
         }
 
-        // Samsung 4-dot blue/green orbiting Wi-Fi scan spinner
-        if self.page == Page::Wifi && self.wifi_is_busy {
-            self.wifi_spin_phase = (self.wifi_spin_phase + dt * 5.2) % std::f32::consts::TAU;
-            changed = true;
+        // Samsung 4-dot blue/green orbiting Wi-Fi scan spinner + Pull-to-Refresh spring return
+        if self.page == Page::Wifi {
+            if self.wifi_is_busy || self.wifi_ptr_pull > 0.01 {
+                self.wifi_spin_phase = (self.wifi_spin_phase + dt * 5.2) % std::f32::consts::TAU;
+                changed = true;
+            }
+            if !self.wifi_ptr_dragging && self.wifi_ptr_pull > 0.0 {
+                let target = if self.wifi_is_busy && self.wifi_ptr_pull >= 0.55 { 0.65 } else { 0.0 };
+                let diff = target - self.wifi_ptr_pull;
+                if diff.abs() > 0.015 {
+                    self.wifi_ptr_pull += diff * (1.0 - (-16.0 * dt).exp());
+                    changed = true;
+                } else {
+                    self.wifi_ptr_pull = target;
+                    changed = true;
+                }
+            }
         }
 
         // Smooth 120Hz One UI 9 Page Push/Pop transition (~210ms)
@@ -1508,6 +1558,7 @@ impl App {
                 self.page_trans_prog = 1.0;
                 self.page_trans_dir = 0;
                 self.page_trans_snap = None;
+                self.page_trans_new_snap = None;
             }
             changed = true;
         }
@@ -1529,47 +1580,47 @@ impl App {
     fn start_page_transition(&mut self, dir: i8) {
         if !self.prev_frame_buf.is_empty() && self.page != Page::Splash {
             self.page_trans_snap = Some(self.prev_frame_buf.clone());
+            self.page_trans_new_snap = None;
             self.page_trans_dir = dir;
             self.page_trans_prog = 0.0;
         }
     }
 
+    /// Zero-redraw 120Hz One UI 9 Push/Pop composite (~2.0ms/frame!).
     fn composite_page_transition(&self, pixmap: &mut Pixmap) {
-        let Some(snap) = &self.page_trans_snap else {
+        let (Some(old_snap), Some(new_snap)) = (&self.page_trans_snap, &self.page_trans_new_snap) else {
             return;
         };
         let w = pixmap.width() as usize;
         let h = pixmap.height() as usize;
         let dst = pixmap.data_mut();
-        if snap.len() != dst.len() || w == 0 || h == 0 {
+        if old_snap.len() != dst.len() || new_snap.len() != dst.len() || w == 0 || h == 0 {
             return;
         }
         let p = self.page_trans_prog.clamp(0.0, 1.0);
-        // One UI 9 cubic ease-out curve
         let ease = 1.0 - (1.0 - p).powi(3);
         let row_bytes = w * 4;
 
         if self.page_trans_dir > 0 {
-            // Push: new page (currently in dst) slides in from right; old page (snap) parallax-shifts left + dims
+            // Push: new_snap slides in from right [split..w]; old_snap parallax-shifts left + dims in [0..split]
             let split = (((1.0 - ease) * w as f32) as usize).min(w);
             let parallax = ((0.22 * ease * w as f32) as usize).min(w.saturating_sub(split));
             let dim_num = ((1.0 - 0.22 * ease) * 256.0) as u32;
+            let split_bytes = split * 4;
+            let right_bytes = (w - split) * 4;
             for y in 0..h {
                 let row_off = y * row_bytes;
                 let row = &mut dst[row_off..row_off + row_bytes];
-                // Shift new page right into [split..w]
-                if split < w {
-                    row.copy_within(0..(w - split) * 4, split * 4);
+                if right_bytes > 0 {
+                    row[split_bytes..row_bytes].copy_from_slice(&new_snap[row_off..row_off + right_bytes]);
                 }
-                // Fill left [0..split] with dimmed parallax old page
-                let srow = &snap[row_off..row_off + row_bytes];
+                let srow = &old_snap[row_off..row_off + row_bytes];
                 for x in 0..split {
                     let sx = (x + parallax).min(w - 1) * 4;
                     let dx = x * 4;
-                    // Subtle 12px soft drop shadow right next to the sliding edge
-                    let sh = if split - x <= 12 {
-                        let k = 12 - (split - x);
-                        dim_num.saturating_sub((k as u32) * 5)
+                    let sh = if split - x <= 10 {
+                        let k = 10 - (split - x);
+                        dim_num.saturating_sub((k as u32) * 4)
                     } else {
                         dim_num
                     };
@@ -1580,33 +1631,33 @@ impl App {
                 }
             }
         } else {
-            // Pop: old sub-page (snap) slides out to right; parent page (currently in dst) returns from -22% parallax
+            // Pop: old_snap slides out right [split..w]; new_snap (parent) returns from -22% parallax in [0..split]
             let split = ((ease * w as f32) as usize).min(w);
             let inv = 1.0 - ease;
             let parallax = ((0.22 * inv * w as f32) as usize).min(w.saturating_sub(split));
             let dim_num = ((1.0 - 0.22 * inv) * 256.0) as u32;
+            let split_bytes = split * 4;
+            let right_bytes = (w - split) * 4;
             for y in 0..h {
                 let row_off = y * row_bytes;
                 let row = &mut dst[row_off..row_off + row_bytes];
-                // Dim & parallax-shift parent page in [0..split]
+                let nrow = &new_snap[row_off..row_off + row_bytes];
                 for x in 0..split {
                     let sx = (x + parallax).min(w - 1) * 4;
                     let dx = x * 4;
-                    let sh = if split - x <= 12 {
-                        let k = 12 - (split - x);
-                        dim_num.saturating_sub((k as u32) * 5)
+                    let sh = if split - x <= 10 {
+                        let k = 10 - (split - x);
+                        dim_num.saturating_sub((k as u32) * 4)
                     } else {
                         dim_num
                     };
-                    row[dx] = ((row[sx] as u32 * sh) >> 8) as u8;
-                    row[dx + 1] = ((row[sx + 1] as u32 * sh) >> 8) as u8;
-                    row[dx + 2] = ((row[sx + 2] as u32 * sh) >> 8) as u8;
+                    row[dx] = ((nrow[sx] as u32 * sh) >> 8) as u8;
+                    row[dx + 1] = ((nrow[sx + 1] as u32 * sh) >> 8) as u8;
+                    row[dx + 2] = ((nrow[sx + 2] as u32 * sh) >> 8) as u8;
                     row[dx + 3] = 255;
                 }
-                // Overlay exiting sub-page in [split..w]
-                if split < w {
-                    let srow = &snap[row_off..row_off + row_bytes];
-                    row[split * 4..w * 4].copy_from_slice(&srow[0..(w - split) * 4]);
+                if right_bytes > 0 {
+                    row[split_bytes..row_bytes].copy_from_slice(&old_snap[row_off..row_off + right_bytes]);
                 }
             }
         }
@@ -2058,7 +2109,7 @@ impl App {
 
         // Fast path when fully locked and not yet dragging: skip underlying page redraw completely
         let locked_opaque = self.screen_locked && self.lock_drag < 0.01 && self.lock_backdrop.is_some();
-        // Zero-redraw 120Hz fast path during live Predictive Edge-Back drag!
+        // Zero-redraw 120Hz fast paths during live Predictive Edge-Back OR Push/Pop page transition!
         let live_edge_fast = !locked_opaque
             && !qp_active
             && self.page_trans_dir == 0
@@ -2067,8 +2118,12 @@ impl App {
             && self.page != Page::Home
             && !self.page_snap_stack.is_empty()
             && self.prev_frame_buf.len() == pixmap.data().len();
+        let page_trans_fast = !locked_opaque
+            && !qp_active
+            && self.page_trans_dir != 0
+            && self.page_trans_new_snap.as_ref().map(|b| b.len() == pixmap.data().len()).unwrap_or(false);
 
-        if !locked_opaque && !live_edge_fast && (!qp_active || self.qp_backdrop.is_none()) {
+        if !locked_opaque && !live_edge_fast && !page_trans_fast && (!qp_active || self.qp_backdrop.is_none()) {
             let mut c = Canvas::new(pixmap, fonts);
             c.clear(pal.bg);
             // Layer 1: Page content + opaque top app bar
@@ -2101,9 +2156,12 @@ impl App {
             }
         }
 
-        // Composite 120Hz One UI 9 Page Push/Pop OR Live 1:1 Predictive Edge-Back (zero-redraw fast path!)
+        // Composite 120Hz One UI 9 Page Push/Pop OR Live 1:1 Predictive Edge-Back (both zero-redraw fast paths!)
         if !locked_opaque && !qp_active {
             if self.page_trans_dir != 0 {
+                if self.page_trans_new_snap.is_none() {
+                    self.page_trans_new_snap = Some(pixmap.data().to_vec());
+                }
                 self.composite_page_transition(pixmap);
             } else if live_edge_fast {
                 self.composite_live_edge_back_fast(pixmap);
@@ -3937,7 +3995,29 @@ impl App {
             y += ch + c.dp(20.0);
         }
 
-        // 3. Authentic One UI 9 "可用的网络" card (pure white, 26dp radius, ZERO horizontal dividers, blue Wi-Fi fan icons + green '+' row)
+        // 3. Authentic One UI 9 "可用的网络" card (with smooth Pull-to-Refresh offset + floating white circular 4-dot spinner!)
+        let ptr_px = c.dp(56.0) * self.wifi_ptr_pull.clamp(0.0, 1.0);
+        if self.wifi_ptr_pull > 0.04 {
+            let badge_r = c.dp(19.0);
+            let bcx = screen_w * 0.5;
+            let bcy = y + ptr_px * 0.5 - c.dp(4.0);
+            let alpha = (self.wifi_ptr_pull * 1.4).clamp(0.0, 1.0);
+            c.fill_circle(bcx, bcy + c.dp(2.0), badge_r + c.dp(1.5), Color::from_rgba8(0, 0, 0, (24.0 * alpha) as u8));
+            let badge_bg = if pal.is_dark {
+                Color::from_rgba8(44, 44, 52, (255.0 * alpha) as u8)
+            } else {
+                Color::from_rgba8(255, 255, 255, (255.0 * alpha) as u8)
+            };
+            c.fill_circle(bcx, bcy, badge_r, badge_bg);
+            let spin_ang = if self.wifi_ptr_dragging {
+                self.wifi_ptr_pull * std::f32::consts::TAU * 1.2
+            } else {
+                self.wifi_spin_phase
+            };
+            self.draw_samsung_4dot_spinner(c, bcx, bcy, spin_ang);
+        }
+        y += ptr_px;
+
         c.draw_text("可用的网络", pad + c.dp(18.0), y, c.dp(13.0), pal.text_muted, false);
         y += c.dp(24.0);
 

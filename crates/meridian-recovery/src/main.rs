@@ -703,17 +703,25 @@ impl PlatformBackend for AndroidBackend {
                 .ok_or_else(|| anyhow::anyhow!("未找到 userdata 分区设备节点"))?;
 
                 let formatted = if Path::new("/system/bin/make_f2fs").exists() {
+                    // TWRP / OrangeFox standard Android F2FS formatting (-g android sets quota/project_quota/extra_attr/etc.)
                     let st = Command::new("/system/bin/make_f2fs")
-                        .args(["-f", "-O", "extra_attr,inode_checksum,sb_checksum,compression", dev])
+                        .args(["-g", "android", "-f", dev])
                         .status();
                     if st.map(|s| s.success()).unwrap_or(false) {
                         true
                     } else {
-                        Command::new("/system/bin/make_f2fs")
-                            .args(["-f", dev])
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false)
+                        let st2 = Command::new("/system/bin/make_f2fs")
+                            .args(["-f", "-O", "extra_attr,inode_checksum,sb_checksum,compression", dev])
+                            .status();
+                        if st2.map(|s| s.success()).unwrap_or(false) {
+                            true
+                        } else {
+                            Command::new("/system/bin/make_f2fs")
+                                .args(["-f", dev])
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false)
+                        }
                     }
                 } else if Path::new("/system/bin/mke2fs").exists() {
                     Command::new("/system/bin/mke2fs")
@@ -727,6 +735,16 @@ impl PlatformBackend for AndroidBackend {
 
                 if !formatted {
                     anyhow::bail!("格式化 {dev} 失败，请检查分区是否仍被占用");
+                }
+
+                // Clear /metadata FBE encryption keys if mounted/present (TWRP / OrangeFox standard)
+                if Path::new("/metadata").is_dir() {
+                    for sub in ["vold", "fbe", "apex", "gsi"] {
+                        let p = Path::new("/metadata").join(sub);
+                        if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        }
+                    }
                 }
 
                 // Remount clean /data and bind-mount /sdcard
