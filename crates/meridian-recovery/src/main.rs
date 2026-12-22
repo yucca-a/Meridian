@@ -1,4 +1,5 @@
 mod ab;
+mod als;
 mod display;
 mod input;
 mod mtp;
@@ -1678,6 +1679,14 @@ fn load_persisted_settings(app: &mut App, backend: &mut AndroidBackend) {
                 "lockscreen_enabled" => {
                     app.lockscreen_enabled = v == "1" || v == "true";
                 }
+                "auto_brightness" => {
+                    app.auto_brightness = v == "1" || v == "true";
+                }
+                "auto_brightness_bias" => {
+                    if let Ok(b) = v.parse::<f32>() {
+                        app.auto_brightness_bias = b.clamp(-40.0, 40.0);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1706,7 +1715,7 @@ fn save_persisted_settings(app: &App) {
         ColorMode::Light => "light",
     };
     let content = format!(
-        "mode={}\ntz_hours={}\nbrightness_pct={}\nhaptic_enabled={}\nhaptic_pct={}\nscreen_timeout_secs={}\nlockscreen_enabled={}\n",
+        "mode={}\ntz_hours={}\nbrightness_pct={}\nhaptic_enabled={}\nhaptic_pct={}\nscreen_timeout_secs={}\nlockscreen_enabled={}\nauto_brightness={}\nauto_brightness_bias={:.1}\n",
         mode_str,
         app.tz_hours,
         app.brightness_pct,
@@ -1714,6 +1723,8 @@ fn save_persisted_settings(app: &App) {
         app.haptic_pct,
         app.screen_timeout_secs,
         if app.lockscreen_enabled { 1 } else { 0 },
+        if app.auto_brightness { 1 } else { 0 },
+        app.auto_brightness_bias,
     );
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, content.as_bytes()).is_ok() {
@@ -1789,6 +1800,13 @@ fn run() -> Result<()> {
         ..App::default()
     };
     load_persisted_settings(&mut app, &mut backend);
+    let mut als = als::AlsController::probe(app.brightness_pct, app.auto_brightness_bias);
+    log_line(&format!(
+        "als probed: sensor={} available={} auto={}",
+        als.sensor_name(),
+        als.is_available(),
+        app.auto_brightness
+    ));
     app.render(&mut pixmap, &fonts, &backend);
     display.present(&pixmap);
 
@@ -1877,6 +1895,26 @@ fn run() -> Result<()> {
         }
         if app.tick_animation(dt_secs) {
             dirty = true;
+        }
+        // Adaptive Auto-Brightness (iOS-style logarithmic + hysteresis + smooth asymmetric easing)
+        if app.brightness_user_adjusted {
+            app.brightness_user_adjusted = false;
+            als.on_manual_adjust(app.brightness_pct);
+            app.auto_brightness_bias = als.bias();
+        }
+        als.set_active(app.auto_brightness && !app.screen_asleep && app.page != Page::Splash);
+        if !app.screen_asleep && app.page != Page::Splash {
+            let (maybe_pct, first_lux) = als.tick(dt_secs);
+            if let Some(lux) = first_lux {
+                log_line(&format!("als live reading: lux={lux:.1}, bias={:+.1}", als.bias()));
+            }
+            if let Some(pct) = maybe_pct {
+                app.brightness_pct = pct;
+                backend.set_brightness(pct);
+                if app.quick_panel_open {
+                    dirty = true;
+                }
+            }
         }
         // Auto-sleep after configured idle timeout (disabled during Splash or when set to 0)
         if !app.screen_asleep
@@ -2120,7 +2158,14 @@ fn run() -> Result<()> {
             boost.maybe_relax();
             // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup;
             // long timeout lets Qualcomm LPM enter C4 / cluster power collapse cleanly)
-            input.wait_events(1000);
+            let wait_ms = if als.is_gliding() {
+                33
+            } else if app.auto_brightness && als.is_available() && !app.screen_asleep {
+                350
+            } else {
+                1000
+            };
+            input.wait_events(wait_ms);
         } else if !dirty && app.page == Page::Splash {
             input.wait_events(40);
         }

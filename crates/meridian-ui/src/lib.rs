@@ -149,6 +149,9 @@ pub struct App {
     pub term_input: String,
     pub term_lines: Vec<String>,
     pub brightness_pct: u8,
+    pub auto_brightness: bool,
+    pub auto_brightness_bias: f32,
+    pub brightness_user_adjusted: bool,
     pub haptic_pct: u8,
     pub haptic_enabled: bool,
     pub screen_asleep: bool,
@@ -228,6 +231,9 @@ impl Default for App {
                 "点击下方快捷命令或软键盘输入 Shell 指令".into(),
             ],
             brightness_pct: 22,
+            auto_brightness: true,
+            auto_brightness_bias: 0.0,
+            brightness_user_adjusted: false,
             haptic_pct: 60,
             haptic_enabled: true,
             screen_asleep: false,
@@ -299,10 +305,28 @@ impl App {
         }
         // Check sliders inside Quick Panel first for instant tap-to-set
         if self.quick_panel_open {
+            let dp = (self.last_screen_w / 360.0).max(1.0);
             if let Some(s) = self.brightness_slider {
                 if x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h {
-                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.01, 1.0) * 100.0).round().max(1.0) as u8;
-                    self.brightness_pct = pct.clamp(5, 100);
+                    // Rightmost 42dp circle is the dedicated 'A' (Auto-Brightness) toggle button
+                    if x >= s.x + s.w - dp * 42.0 {
+                        self.auto_brightness = !self.auto_brightness;
+                        self.settings_dirty = true;
+                        self.toast = Some(if self.auto_brightness {
+                            "自动亮度已开启（拖动滑条可叠加偏好）".into()
+                        } else {
+                            "自动亮度已关闭".into()
+                        });
+                        if self.haptic_enabled {
+                            backend.vibrate(self.haptic_pct.min(50).max(20), 14);
+                        }
+                        return true;
+                    }
+                    let usable_w = (s.w - dp * 42.0).max(1.0);
+                    let pct = (((x - s.x) / usable_w).clamp(0.01, 1.0) * 100.0).round().max(1.0) as u8;
+                    self.brightness_pct = pct.clamp(1, 100);
+                    self.brightness_user_adjusted = true;
+                    self.settings_dirty = true;
                     backend.set_brightness(self.brightness_pct);
                     if self.haptic_enabled {
                         backend.vibrate(self.haptic_pct / 2, 16);
@@ -906,16 +930,18 @@ impl App {
         }
 
         if self.quick_panel_open {
-            // Live brightness slider drag
+            // Live brightness slider drag (excludes the right-side 'A' Auto toggle button)
             if let Some(s) = self.brightness_slider {
+                let usable_w = (s.w - dp * 42.0).max(1.0);
                 if start_x >= s.x - 16.0
-                    && start_x <= s.x + s.w + 16.0
+                    && start_x <= s.x + usable_w
                     && start_y >= s.y - 16.0
                     && start_y <= s.y + s.h + 16.0
                 {
-                    let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.01, 1.0) * 100.0).round().max(1.0) as u8;
+                    let pct = (((x - s.x) / usable_w).clamp(0.01, 1.0) * 100.0).round().max(1.0) as u8;
                     if pct != self.brightness_pct {
                         self.brightness_pct = pct;
+                        self.brightness_user_adjusted = true;
                         self.settings_dirty = true;
                         backend.set_brightness(self.brightness_pct);
                         return true;
@@ -1873,7 +1899,7 @@ impl App {
             mtp_on,
             self.mode,
             self.skin,
-            clock.to_string(),
+            format!("{clock}|auto={}", self.auto_brightness),
         );
         if self.qp_sheet.is_none() || self.qp_sheet_key.as_ref() != Some(&key) {
             if let Some(mut sheet_pm) = Pixmap::new(pw, sheet_h_px) {
@@ -2096,12 +2122,27 @@ impl App {
         draw_icon(c, IconKind::Sun, bx + sl_h * 0.5, sl_y + sl_h * 0.5, c.dp(19.0), Color::WHITE);
         c.draw_text_right(
             &format!("{}%", self.brightness_pct),
-            bx + sl_w - c.dp(12.0),
+            bx + sl_w - c.dp(40.0),
             sl_y + c.dp(15.0),
-            c.dp(12.0),
-            if self.brightness_pct > 72 { Color::WHITE } else { pal.text_primary },
+            c.dp(11.5),
+            if self.brightness_pct > 58 { Color::WHITE } else { pal.text_primary },
             true,
         );
+        // Embedded One UI / iOS style 'A' (Auto-Brightness) toggle circle inside brightness pill
+        let ax = bx + sl_w - c.dp(22.0);
+        let ay = sl_y + sl_h * 0.5;
+        let ar = c.dp(14.5);
+        let (abg, afg) = if self.auto_brightness {
+            if self.brightness_pct > 82 {
+                (Color::WHITE, pal.accent)
+            } else {
+                (pal.accent, Color::WHITE)
+            }
+        } else {
+            (pal.card, pal.text_secondary)
+        };
+        c.fill_circle(ax, ay, ar, abg);
+        c.draw_text_centered("A", ax, ay - c.dp(6.5), c.dp(12.0), afg, true);
 
         let hx = pad + sl_w + sl_gap;
         c.fill_round_rect(hx, sl_y, sl_w, sl_h, sl_h * 0.5, pal.card_alt);
