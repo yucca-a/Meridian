@@ -184,10 +184,11 @@ pub fn read_super_partitions(super_dev: &str) -> Result<Vec<LogicalPartition>> {
 }
 
 fn init_dm_buf(buf: &mut [u8], name: &str, flags: u32, target_count: u32) {
+    let total_len = buf.len() as u32;
     buf.fill(0);
     // version = [4, 0, 0]
     buf[0..4].copy_from_slice(&4u32.to_le_bytes());
-    buf[12..16].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+    buf[12..16].copy_from_slice(&total_len.to_le_bytes());
     buf[16..20].copy_from_slice(&(DM_IOCTL_SIZE as u32).to_le_bytes());
     buf[20..24].copy_from_slice(&target_count.to_le_bytes());
     buf[28..32].copy_from_slice(&flags.to_le_bytes());
