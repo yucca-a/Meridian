@@ -10,8 +10,8 @@ use anyhow::Result;
 use display::{set_backlight_percent, Display};
 use input::{Haptics, HardwareKey, InputAction, TouchInput};
 use meridian_core::{
-    BackupPartition, BackupSnapshot, DeviceInfo, FileEntry, ModuleEntry, PartitionEntry,
-    PlatformBackend, RebootTarget, WifiNetwork, WifiStatus,
+    BackupPartition, BackupSnapshot, DeviceInfo, FileEntry, FlashablePartition, ModuleEntry,
+    PartitionEntry, PlatformBackend, RebootTarget, WifiNetwork, WifiStatus,
 };
 use meridian_ui::canvas::FontPack;
 use meridian_ui::theme::{ColorMode, SkinStyle};
@@ -22,6 +22,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
@@ -548,11 +550,18 @@ impl PlatformBackend for AndroidBackend {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let meta = entry.metadata()?;
+            let modified_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             out.push(FileEntry {
                 name: entry.file_name().to_string_lossy().to_string(),
                 path: entry.path(),
                 is_dir: meta.is_dir(),
                 size_bytes: meta.len(),
+                modified_secs,
             });
         }
         out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
@@ -568,181 +577,38 @@ impl PlatformBackend for AndroidBackend {
         path: &Path,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<Vec<String>> {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::process::Stdio;
-
-        let mut logs = Vec::new();
-        let mut emit = |msg: String| {
-            log_line(&format!("flash: {msg}"));
-            on_line(&msg);
-            logs.push(msg);
-        };
-        emit(format!("[Meridian] 开始刷入 {}", path.display()));
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        if ext == "img" {
-            let part = if fname.contains("vendor_boot") {
-                "vendor_boot"
-            } else if fname.contains("init_boot") {
-                "init_boot"
-            } else if fname.contains("recovery") {
-                "recovery"
-            } else if fname.contains("boot") {
-                "boot"
-            } else if fname.contains("dtbo") {
-                "dtbo"
-            } else if fname.contains("vbmeta_system") {
-                "vbmeta_system"
-            } else if fname.contains("vbmeta") {
-                "vbmeta"
-            } else if fname.contains("super") {
-                "super"
-            } else {
-                anyhow::bail!("无法从文件名识别目标分区: {fname}");
-            };
-            let dev = ab::resolve_partition_block(part)
-                .ok_or_else(|| anyhow::anyhow!("目标分区节点不存在: /dev/block/by-name/{part}"))?;
-            let total_bytes = std::fs::metadata(path)?.len().max(1);
-            emit(format!(
-                "[Meridian] 直刷镜像 -> {dev} ({:.1} MB)",
-                total_bytes as f64 / 1_048_576.0
-            ));
-            let mut src = std::fs::File::open(path)?;
-            let mut dst = OpenOptions::new().write(true).open(&dev)?;
-            let mut buf = vec![0u8; 4 * 1024 * 1024];
-            let mut written = 0u64;
-            let mut last_pct = 0u64;
-            loop {
-                let n = src.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                dst.write_all(&buf[..n])?;
-                written += n as u64;
-                let pct = (written * 100 / total_bytes).min(100);
-                if pct >= last_pct + 10 || pct == 100 {
-                    last_pct = pct;
-                    emit(format!(
-                        "[Meridian] 写入 {part}: {pct}% ({:.1} / {:.1} MB)",
-                        written as f64 / 1_048_576.0,
-                        total_bytes as f64 / 1_048_576.0
-                    ));
-                }
-            }
-            dst.sync_all()?;
-            let _ = Command::new("sync").status();
-            emit(format!("[Meridian] {part} 分区刷入完成并已 sync"));
-            return Ok(logs);
-        }
-
-        if ext == "zip" {
-            let ub = Path::new("/tmp/meridian_update_binary");
-            emit("[Meridian] 正在从 ZIP 提取 update-binary...".into());
-            let ext_out = Command::new("unzip")
-                .args(["-p", &path.to_string_lossy(), "META-INF/com/google/android/update-binary"])
-                .output()?;
-            if !ext_out.status.success() || ext_out.stdout.is_empty() {
-                anyhow::bail!("ZIP 包中未找到 META-INF/com/google/android/update-binary");
-            }
-            std::fs::write(ub, &ext_out.stdout)?;
-            let _ = Command::new("chmod").args(["755", "/tmp/meridian_update_binary"]).status();
-            emit("[Meridian] 已提取 update-binary，开始流式执行刷机脚本...".into());
-            let mut child = Command::new("/system/bin/sh")
-                .args(["/tmp/meridian_update_binary", "3", "1", &path.to_string_lossy()])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            if let Some(stdout) = child.stdout.take() {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
-                    if let Some(msg) = line.strip_prefix("ui_print ") {
-                        if !msg.trim().is_empty() {
-                            emit(msg.to_string());
-                        }
-                    } else if let Some(prog) = line.strip_prefix("set_progress ") {
-                        if let Ok(v) = prog.trim().parse::<f32>() {
-                            emit(format!("[进度] {:.0}%", (v.clamp(0.0, 1.0) * 100.0)));
-                        }
-                    } else if !line.trim().is_empty() && !line.starts_with("progress ") {
-                        emit(line);
-                    }
-                }
-            }
-            let status = child.wait()?;
-            if !status.success() {
-                if let Some(mut stderr) = child.stderr.take() {
-                    let mut err = String::new();
-                    let _ = stderr.read_to_string(&mut err);
-                    if !err.trim().is_empty() {
-                        emit(format!("STDERR: {}", err.trim()));
-                    }
-                }
-                anyhow::bail!("update-binary 退出码 {status}");
-            }
-            let _ = Command::new("sync").status();
-            emit("[Meridian] ZIP 卡刷完成！".into());
-            return Ok(logs);
-        }
-
-        anyhow::bail!("暂不支持该文件格式（仅支持 .zip / .img）")
+        flash_package_stream_impl(path, on_line)
     }
 
     fn start_adb_sideload(&self, on_line: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
-        let mut logs = Vec::new();
-        let mut emit = |msg: String| {
-            log_line(&format!("sideload: {msg}"));
-            on_line(&msg);
-            logs.push(msg);
-        };
-        if !Path::new("/system/bin/minadbd").exists() {
-            anyhow::bail!("当前 Recovery 镜像缺少 /system/bin/minadbd");
-        }
-        emit("[Sideload] 正在切换至 minadbd 接收模式...".into());
-        emit("[Sideload] 请在电脑执行: adb sideload <刷机包.zip>".into());
-        let _ = Command::new("setprop").args(["ctl.stop", "adbd"]).status();
-        let _ = Command::new("setprop").args(["sys.usb.config", "sideload"]).status();
-        std::thread::sleep(Duration::from_millis(400));
+        let cancel = AtomicBool::new(false);
+        start_adb_sideload_cancelable_impl(&cancel, on_line)
+    }
 
-        let status = Command::new("/system/bin/minadbd")
-            .arg("--sideload")
-            .status();
-
-        // Restore normal ADB immediately after sideload ends or exits
-        let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
-        let _ = Command::new("setprop").args(["ctl.start", "adbd"]).status();
-
-        match status {
-            Ok(st) if st.success() => {
-                let pkg = Path::new("/sideload/package.zip");
-                if pkg.exists() {
-                    emit("[Sideload] 已接收到刷机包，开始刷入...".into());
-                    let flash_logs = self.flash_package_stream(pkg, on_line)?;
-                    logs.extend(flash_logs);
-                } else {
-                    emit("[Sideload] minadbd 已退出（未收到包或已取消）".into());
-                }
-            }
-            Ok(st) => {
-                emit(format!("[Sideload] 已退出 ({st})，ADB 已恢复"));
-            }
-            Err(e) => {
-                anyhow::bail!("启动 minadbd 失败: {e}");
-            }
-        }
-        Ok(logs)
+    fn start_adb_sideload_cancelable(
+        &self,
+        cancel: &AtomicBool,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<Vec<String>> {
+        start_adb_sideload_cancelable_impl(cancel, on_line)
     }
 
     fn wipe_target(&mut self, target: &str) -> Result<String> {
         match target {
+            "Cache" => {
+                if let Ok(entries) = std::fs::read_dir("/cache") {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        } else {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+                let _ = Command::new("sync").status();
+                Ok("已清除 Cache".into())
+            }
             "Dalvik / Cache" => {
                 let _ = Command::new("rm")
                     .args(["-rf", "/data/dalvik-cache", "/cache/dalvik-cache"])
@@ -760,7 +626,7 @@ impl PlatformBackend for AndroidBackend {
                 let _ = Command::new("sync").status();
                 Ok("已清除 Dalvik / Cache".into())
             }
-            "恢复出厂设置" => {
+            "恢复出厂设置" | "Data" | "Data（保留内置存储）" => {
                 if !Path::new("/data").is_dir() {
                     anyhow::bail!("/data 未挂载");
                 }
@@ -779,7 +645,42 @@ impl PlatformBackend for AndroidBackend {
                     }
                 }
                 let _ = Command::new("sync").status();
-                Ok("已完成恢复出厂设置".into())
+                Ok("已完成 Data 清除（已保留内置存储）".into())
+            }
+            "Metadata" => {
+                if Path::new("/metadata").is_dir() {
+                    for sub in ["vold", "fbe", "apex", "gsi", "ota"] {
+                        let p = Path::new("/metadata").join(sub);
+                        if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        }
+                    }
+                    let _ = Command::new("sync").status();
+                    Ok("已清除 Metadata 分区数据".into())
+                } else {
+                    anyhow::bail!("/metadata 未挂载或不存在")
+                }
+            }
+            "内置存储 /sdcard" | "Internal Storage" => {
+                let target_dir = if Path::new("/data/media/0").is_dir() {
+                    Path::new("/data/media/0")
+                } else if Path::new("/sdcard").is_dir() {
+                    Path::new("/sdcard")
+                } else {
+                    anyhow::bail!("内置存储未挂载");
+                };
+                if let Ok(entries) = std::fs::read_dir(target_dir) {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        } else {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+                let _ = Command::new("sync").status();
+                Ok("已清空内置存储 /sdcard".into())
             }
             "格式化 Data" => {
                 log_line("Format Data requested: unmounting /sdcard and /data...");
@@ -883,6 +784,7 @@ impl PlatformBackend for AndroidBackend {
             RebootTarget::System => "reboot",
             RebootTarget::Recovery => "reboot,recovery",
             RebootTarget::Download => "reboot,download",
+            RebootTarget::Bootloader => "reboot,bootloader",
             RebootTarget::Fastbootd => "reboot,fastboot",
             RebootTarget::Edl => "reboot,edl",
             RebootTarget::PowerOff => "shutdown",
@@ -893,6 +795,7 @@ impl PlatformBackend for AndroidBackend {
             RebootTarget::System => "",
             RebootTarget::Recovery => "recovery",
             RebootTarget::Download => "download",
+            RebootTarget::Bootloader => "bootloader",
             RebootTarget::Fastbootd => "fastboot",
             RebootTarget::Edl => "edl",
             RebootTarget::PowerOff => "-p",
@@ -1006,17 +909,17 @@ impl PlatformBackend for AndroidBackend {
     fn read_text_preview(&self, path: &Path, max_bytes: usize) -> Result<Vec<String>> {
         use std::io::Read;
         let mut f = std::fs::File::open(path)?;
-        let mut buf = vec![0u8; max_bytes.min(128 * 1024)];
+        let mut buf = vec![0u8; max_bytes.min(512 * 1024)];
         let n = f.read(&mut buf)?;
         buf.truncate(n);
         let text = String::from_utf8_lossy(&buf);
-        Ok(text.lines().take(180).map(|l| l.to_string()).collect())
+        Ok(text.lines().take(2000).map(|l| l.to_string()).collect())
     }
 
     fn fsck_partition(&mut self, mount_point: &str) -> Result<String> {
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
         if Self::is_mp_mounted(&mounts, mount_point) {
-            anyhow::bail!("{mount_point} 当前已挂载，请先在上方关闭挂载开关再执行检查修复");
+            anyhow::bail!("{mount_point} 当前已挂载，请先在「分区挂载」关闭挂载开关再执行检查修复");
         }
         let (dev, tools): (&str, &[(&str, &[&str])]) = match mount_point {
             "/data" => (
@@ -1028,6 +931,13 @@ impl PlatformBackend for AndroidBackend {
             ),
             "/cache" => (
                 "/dev/block/by-name/cache",
+                &[
+                    ("/system/bin/e2fsck", &["-p", "-f"]),
+                    ("/system/bin/fsck.f2fs", &["-f"]),
+                ],
+            ),
+            "/metadata" => (
+                "/dev/block/by-name/metadata",
                 &[
                     ("/system/bin/e2fsck", &["-p", "-f"]),
                     ("/system/bin/fsck.f2fs", &["-f"]),
@@ -1151,59 +1061,87 @@ impl PlatformBackend for AndroidBackend {
         part: &str,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<Vec<String>> {
-        use std::io::{Read, Write};
-        let mut logs = Vec::new();
-        let mut emit = |msg: String| {
-            log_line(&format!("flash_img: {msg}"));
-            on_line(&msg);
-            logs.push(msg);
-        };
-        let dev = ab::resolve_partition_block(part)
-            .ok_or_else(|| anyhow::anyhow!("目标分区节点不存在: /dev/block/by-name/{part}"))?;
-        let total_bytes = std::fs::metadata(path)?.len().max(1);
-        emit(format!(
-            "[Meridian] 直刷镜像 {} -> {dev} ({:.1} MB)",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            total_bytes as f64 / 1_048_576.0
-        ));
-        let mut src = std::fs::File::open(path)?;
-        let mut dst = OpenOptions::new().write(true).open(&dev)?;
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        let mut written = 0u64;
-        let mut last_pct = 0u64;
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            dst.write_all(&buf[..n])?;
-            written += n as u64;
-            let pct = (written * 100 / total_bytes).min(100);
-            if pct >= last_pct + 10 || pct == 100 {
-                last_pct = pct;
-                emit(format!(
-                    "[Meridian] 写入 {part}: {pct}% ({:.1} / {:.1} MB)",
-                    written as f64 / 1_048_576.0,
-                    total_bytes as f64 / 1_048_576.0
-                ));
-            }
+        flash_image_to_partition_slot_impl(path, part, "current", on_line)
+    }
+
+    fn flash_image_to_partition_slot(
+        &self,
+        path: &Path,
+        part: &str,
+        slot_mode: &str,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<Vec<String>> {
+        flash_image_to_partition_slot_impl(path, part, slot_mode, on_line)
+    }
+
+    fn flashable_partitions(&self) -> Vec<FlashablePartition> {
+        ab::probe_flashable_partitions()
+    }
+
+    fn compute_file_hashes(&self, path: &Path) -> Result<(String, String)> {
+        meridian_core::hash::compute_file_hashes_pure(path)
+    }
+
+    fn extract_zip(&mut self, path: &Path) -> Result<String> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("/sdcard"));
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("extracted");
+        let dest = parent.join(stem);
+        std::fs::create_dir_all(&dest)?;
+        let out = Command::new("unzip")
+            .args(["-o", &path.to_string_lossy(), "-d", &dest.to_string_lossy()])
+            .output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("解压失败 ({}): {}", out.status, err.trim());
         }
-        dst.sync_all()?;
-        let _ = Command::new("sync").status();
-        emit(format!("[Meridian] {part} 分区写入完成并已 sync"));
-        Ok(logs)
+        log_line(&format!("extracted zip {} -> {}", path.display(), dest.display()));
+        Ok(format!("已解压至 {stem}/"))
     }
 
     fn run_shell(&mut self, cmd: &str) -> Result<Vec<String>> {
-        let mut out_lines = vec![format!("$ {cmd}")];
-        let out = Command::new("/system/bin/sh").args(["-c", cmd]).output()?;
-        for l in String::from_utf8_lossy(&out.stdout).lines().take(36) {
+        self.run_shell_in_dir(Path::new("/"), cmd)
+    }
+
+    fn run_shell_in_dir(&mut self, cwd: &Path, cmd: &str) -> Result<Vec<String>> {
+        let mut command = Command::new("/system/bin/sh");
+        command.args(["-c", cmd]);
+        if cwd.is_dir() {
+            command.current_dir(cwd);
+        }
+        let out = command.output()?;
+        let mut out_lines = Vec::new();
+        for l in String::from_utf8_lossy(&out.stdout).lines().take(500) {
             out_lines.push(l.to_string());
         }
-        for l in String::from_utf8_lossy(&out.stderr).lines().take(12) {
+        for l in String::from_utf8_lossy(&out.stderr).lines().take(120) {
             out_lines.push(format!("! {l}"));
         }
         Ok(out_lines)
+    }
+
+    fn is_samsung_device(&self) -> bool {
+        let brand = Command::new("getprop")
+            .arg("ro.product.brand")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
+            .unwrap_or_default();
+        let mfr = Command::new("getprop")
+            .arg("ro.product.manufacturer")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
+            .unwrap_or_default();
+        if !brand.is_empty() || !mfr.is_empty() {
+            return brand.contains("samsung") || mfr.contains("samsung");
+        }
+        let info = &self.cached_info.borrow().0;
+        let combined = format!("{} {}", info.marketing_name, info.model).to_lowercase();
+        combined.contains("galaxy") || combined.contains("samsung") || combined.contains("sm-")
     }
 
     fn avb_details(&self) -> Vec<(String, String)> {
@@ -2050,6 +1988,276 @@ fn unlock_samsung_usb_host() {
     }
 }
 
+fn flash_package_stream_impl(
+    path: &Path,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Vec<String>> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+
+    let mut logs = Vec::new();
+    let mut emit = |msg: String| {
+        log_line(&format!("flash: {msg}"));
+        on_line(&msg);
+        logs.push(msg);
+    };
+    emit(format!("[Meridian] 开始刷入 {}", path.display()));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if ext == "img" {
+        let part = if fname.contains("vendor_kernel_boot") {
+            "vendor_kernel_boot"
+        } else if fname.contains("vendor_boot") {
+            "vendor_boot"
+        } else if fname.contains("init_boot") {
+            "init_boot"
+        } else if fname.contains("recovery") {
+            "recovery"
+        } else if fname.contains("boot") {
+            "boot"
+        } else if fname.contains("dtbo") {
+            "dtbo"
+        } else if fname.contains("vbmeta_system") {
+            "vbmeta_system"
+        } else if fname.contains("vbmeta") {
+            "vbmeta"
+        } else if fname.contains("super") {
+            "super"
+        } else {
+            anyhow::bail!("无法从文件名识别目标分区: {fname}");
+        };
+        return flash_image_to_partition_slot_impl(path, part, "current", on_line);
+    }
+
+    if ext == "zip" {
+        let ub = Path::new("/tmp/meridian_update_binary");
+        emit("[Meridian] 正在从 ZIP 提取 update-binary...".into());
+        let ext_out = Command::new("unzip")
+            .args([
+                "-p",
+                &path.to_string_lossy(),
+                "META-INF/com/google/android/update-binary",
+            ])
+            .output()?;
+        if !ext_out.status.success() || ext_out.stdout.is_empty() {
+            anyhow::bail!("ZIP 包中未找到 META-INF/com/google/android/update-binary");
+        }
+        std::fs::write(ub, &ext_out.stdout)?;
+        let _ = Command::new("chmod")
+            .args(["755", "/tmp/meridian_update_binary"])
+            .status();
+
+        let is_elf = meridian_core::is_elf_binary(&ext_out.stdout);
+        let mut child = if is_elf {
+            emit("[Meridian] 检测到原生 ELF update-binary，直接执行...".into());
+            Command::new(ub)
+                .args(["3", "1", &path.to_string_lossy()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?
+        } else {
+            emit("[Meridian] 检测到 Shell 脚本 update-binary，通过 /system/bin/sh 执行...".into());
+            Command::new("/system/bin/sh")
+                .args(["/tmp/meridian_update_binary", "3", "1", &path.to_string_lossy()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?
+        };
+
+        if let Some(stdout) = child.stdout.take() {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(msg) = line.strip_prefix("ui_print ") {
+                    if !msg.trim().is_empty() {
+                        emit(msg.to_string());
+                    }
+                } else if let Some(prog) = line.strip_prefix("set_progress ") {
+                    if let Ok(v) = prog.trim().parse::<f32>() {
+                        emit(format!("[进度] {:.0}%", v.clamp(0.0, 1.0) * 100.0));
+                    }
+                } else if let Some(rest) = line.strip_prefix("progress ") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        if let Ok(v) = tok.parse::<f32>() {
+                            emit(format!("[进度] {:.0}%", v.clamp(0.0, 1.0) * 100.0));
+                        }
+                    }
+                } else if !line.trim().is_empty() {
+                    emit(line);
+                }
+            }
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            if let Some(mut stderr) = child.stderr.take() {
+                let mut err = String::new();
+                let _ = stderr.read_to_string(&mut err);
+                if !err.trim().is_empty() {
+                    emit(format!("STDERR: {}", err.trim()));
+                }
+            }
+            anyhow::bail!("update-binary 退出码 {status}");
+        }
+        let _ = Command::new("sync").status();
+        emit("[Meridian] ZIP 卡刷完成！".into());
+        return Ok(logs);
+    }
+
+    anyhow::bail!("暂不支持该文件格式（仅支持 .zip / .img）")
+}
+
+fn flash_image_to_partition_slot_impl(
+    path: &Path,
+    part: &str,
+    slot_mode: &str,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Vec<String>> {
+    use std::io::Read;
+    let mut logs = Vec::new();
+    let mut emit = |msg: String| {
+        log_line(&format!("flash_img: {msg}"));
+        on_line(&msg);
+        logs.push(msg);
+    };
+    let targets = ab::resolve_partition_block_for_slot(part, slot_mode);
+    if targets.is_empty() {
+        anyhow::bail!("目标分区节点不存在: /dev/block/by-name/{part}");
+    }
+    let total_bytes = std::fs::metadata(path)?.len().max(1);
+    let target_count = targets.len() as u64;
+    for (idx, (disp_name, dev)) in targets.iter().enumerate() {
+        emit(format!(
+            "[Meridian] 直刷镜像 {} -> {dev} ({:.1} MB)",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            total_bytes as f64 / 1_048_576.0
+        ));
+        let mut src = std::fs::File::open(path)?;
+        let mut dst = OpenOptions::new().write(true).open(dev)?;
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let mut written = 0u64;
+        let mut last_pct = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+            written += n as u64;
+            let pct = (written * 100 / total_bytes).min(100);
+            if pct >= last_pct + 5 || pct == 100 {
+                last_pct = pct;
+                let overall = ((idx as u64 * 100) + pct) / target_count;
+                emit(format!(
+                    "[进度] {overall}% · 写入 {disp_name}: {pct}% ({:.1} / {:.1} MB)",
+                    written as f64 / 1_048_576.0,
+                    total_bytes as f64 / 1_048_576.0
+                ));
+            }
+        }
+        dst.sync_all()?;
+        emit(format!("[Meridian] {disp_name} 分区写入完成"));
+    }
+    let _ = Command::new("sync").status();
+    emit("[Meridian] 所有目标分区写入完成并已 sync".into());
+    Ok(logs)
+}
+
+fn start_adb_sideload_cancelable_impl(
+    cancel: &AtomicBool,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Vec<String>> {
+    let mut logs = Vec::new();
+    let mut emit = |msg: String| {
+        log_line(&format!("sideload: {msg}"));
+        on_line(&msg);
+        logs.push(msg);
+    };
+    if !Path::new("/system/bin/minadbd").exists() {
+        anyhow::bail!("当前 Recovery 镜像缺少 /system/bin/minadbd");
+    }
+    emit("[Sideload] 正在切换至 minadbd 接收模式...".into());
+    emit("[Sideload] 请在电脑执行: adb sideload <刷机包.zip>".into());
+    let _ = Command::new("setprop").args(["ctl.stop", "adbd"]).status();
+    let _ = Command::new("setprop").args(["sys.usb.config", "sideload"]).status();
+    std::thread::sleep(Duration::from_millis(350));
+
+    let mut child = Command::new("/system/bin/minadbd")
+        .arg("--sideload")
+        .spawn()?;
+
+    let mut was_cancelled = false;
+    let exit_status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            was_cancelled = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
+                let _ = Command::new("setprop").args(["ctl.start", "adbd"]).status();
+                anyhow::bail!("监控 minadbd 失败: {e}");
+            }
+        }
+    };
+
+    // Always restore normal ADB immediately after sideload ends or is cancelled
+    let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
+    let _ = Command::new("setprop").args(["ctl.start", "adbd"]).status();
+
+    if was_cancelled {
+        emit("[Sideload] 已取消 ADB Sideload，正常 ADB 已恢复".into());
+        return Ok(logs);
+    }
+
+    match exit_status {
+        Some(st) if st.success() => {
+            let pkg = Path::new("/sideload/package.zip");
+            if pkg.exists() {
+                emit("[Sideload] 已接收到刷机包，开始刷入...".into());
+                let flash_logs = flash_package_stream_impl(pkg, on_line)?;
+                logs.extend(flash_logs);
+            } else {
+                emit("[Sideload] minadbd 已退出（未收到包）".into());
+            }
+        }
+        Some(st) => {
+            emit(format!("[Sideload] 已退出 ({st})，ADB 已恢复"));
+        }
+        None => {}
+    }
+    Ok(logs)
+}
+
+enum FlashWorkerEvent {
+    Line(String),
+    Progress(f32),
+    Done(std::result::Result<String, String>),
+}
+
+fn parse_progress_from_line(line: &str) -> Option<f32> {
+    if let Some(rest) = line.strip_prefix("[进度]") {
+        let tok = rest.trim().split(|c: char| !c.is_ascii_digit() && c != '.').next()?;
+        if let Ok(v) = tok.parse::<f32>() {
+            return Some((v / 100.0).clamp(0.0, 1.0));
+        }
+    }
+    None
+}
+
 fn run() -> Result<()> {
     log_line("Meridian Recovery v0.6.5 starting (AGPL-3.0)");
     configure_cpu_power_management();
@@ -2116,6 +2324,8 @@ fn run() -> Result<()> {
     let mut qp_prewarmed = false;
     let mut perf_logs = 0u8;
     let mut logged_flip = false;
+    let mut flash_rx: Option<mpsc::Receiver<FlashWorkerEvent>> = None;
+    let mut flash_cancel = Arc::new(AtomicBool::new(false));
     loop {
         let now = Instant::now();
         let dt_secs = (now - last_tick).as_secs_f32();
@@ -2219,9 +2429,10 @@ fn run() -> Result<()> {
                 }
             }
         }
-        // Auto-sleep after configured idle timeout (disabled during Splash or when set to 0)
+        // Auto-sleep after configured idle timeout (disabled during Splash, active flashing, or when set to 0)
         if !app.screen_asleep
             && app.page != Page::Splash
+            && !app.flash_running
             && app.screen_timeout_secs > 0
             && last_activity.elapsed() >= Duration::from_secs(app.screen_timeout_secs)
         {
@@ -2292,100 +2503,220 @@ fn run() -> Result<()> {
                 ));
             }
         }
-        // Execute streaming flash / backup / sideload tasks with live DRM screen refresh per line
-        if let Some(flash_path) = app.pending_flash.take() {
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
-            let mut stream_logs = app.logs.clone();
-            let res = backend.flash_package_stream(&flash_path, &mut |line| {
-                stream_logs.push(line.to_string());
-                if stream_logs.len() > 60 {
-                    stream_logs.remove(0);
-                }
-                app.logs = stream_logs.clone();
-                app.render(&mut pixmap, &fonts, &backend);
-                display.present(&pixmap);
-            });
-            match res {
-                Ok(lines) => {
-                    app.logs = lines;
-                    app.toast = Some(format!(
-                        "刷入完成: {}",
-                        flash_path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                }
-                Err(e) => {
-                    app.logs.push(format!("[错误] {e}"));
-                    app.toast = Some(format!("刷入失败: {e}"));
+        // Forward user cancel request to background Sideload worker
+        if app.flash_cancel_requested {
+            app.flash_cancel_requested = false;
+            flash_cancel.store(true, Ordering::Relaxed);
+        }
+
+        // Drain non-blocking background flash / sideload worker events
+        if let Some(rx) = &flash_rx {
+            let mut finished = false;
+            while let Ok(ev) = rx.try_recv() {
+                dirty = true;
+                last_activity = Instant::now();
+                match ev {
+                    FlashWorkerEvent::Line(line) => {
+                        if let Some(p) = parse_progress_from_line(&line) {
+                            app.flash_progress = Some(p);
+                        }
+                        app.flash_logs.push(line.clone());
+                        if app.flash_logs.len() > 1000 {
+                            app.flash_logs.remove(0);
+                        }
+                        app.logs.push(line);
+                        if app.logs.len() > 200 {
+                            app.logs.remove(0);
+                        }
+                    }
+                    FlashWorkerEvent::Progress(p) => {
+                        app.flash_progress = Some(p.clamp(0.0, 1.0));
+                    }
+                    FlashWorkerEvent::Done(res) => {
+                        app.flash_running = false;
+                        app.flash_is_sideload = false;
+                        finished = true;
+                        match res {
+                            Ok(msg) => {
+                                app.flash_finished_ok = Some(true);
+                                app.flash_progress = Some(1.0);
+                                app.toast = Some(msg);
+                            }
+                            Err(e) => {
+                                app.flash_finished_ok = Some(false);
+                                app.flash_logs.push(format!("[错误] {e}"));
+                                app.toast = Some(e);
+                            }
+                        }
+                    }
                 }
             }
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
-            last_activity = Instant::now();
+            if finished {
+                flash_rx = None;
+            }
         }
-        if !app.pending_flash_queue.is_empty() {
-            let queue = std::mem::take(&mut app.pending_flash_queue);
-            let total = queue.len();
-            let mut ok_cnt = 0usize;
-            let mut stream_logs = app.logs.clone();
-            for (idx, qpath) in queue.iter().enumerate() {
-                let qname = qpath.file_name().unwrap_or_default().to_string_lossy().to_string();
-                stream_logs.push(format!("[队列 {}/{}] 开始刷入 {qname}", idx + 1, total));
-                app.logs = stream_logs.clone();
-                app.render(&mut pixmap, &fonts, &backend);
-                display.present(&pixmap);
-                let res = backend.flash_package_stream(qpath, &mut |line| {
-                    stream_logs.push(line.to_string());
-                    if stream_logs.len() > 60 {
-                        stream_logs.remove(0);
+
+        // Update elapsed timer on active FlashConsole
+        if app.flash_running {
+            if let Some(t0) = app.flash_started_at {
+                let secs = t0.elapsed().as_secs();
+                if secs != app.flash_elapsed_secs {
+                    app.flash_elapsed_secs = secs;
+                    dirty = true;
+                }
+            }
+        }
+
+        // Spawn non-blocking background workers for Flash / Queue / IMG / Sideload
+        if flash_rx.is_none() {
+            if let Some(flash_path) = app.pending_flash.take() {
+                let (tx, rx) = mpsc::channel();
+                flash_rx = Some(rx);
+                flash_cancel = Arc::new(AtomicBool::new(false));
+                app.flash_running = true;
+                app.flash_is_sideload = false;
+                app.flash_finished_ok = None;
+                app.flash_progress = Some(0.0);
+                app.flash_started_at = Some(Instant::now());
+                app.flash_elapsed_secs = 0;
+                std::thread::spawn(move || {
+                    let fname = flash_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    let res = flash_package_stream_impl(&flash_path, &mut |line| {
+                        let _ = tx.send(FlashWorkerEvent::Line(line.to_string()));
+                    });
+                    match res {
+                        Ok(_) => {
+                            let _ = tx.send(FlashWorkerEvent::Done(Ok(format!("刷入完成: {fname}"))));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(FlashWorkerEvent::Done(Err(format!("刷入失败: {e}"))));
+                        }
                     }
-                    app.logs = stream_logs.clone();
-                    app.render(&mut pixmap, &fonts, &backend);
-                    display.present(&pixmap);
                 });
-                match res {
-                    Ok(_) => ok_cnt += 1,
-                    Err(e) => {
-                        stream_logs.push(format!("[队列错误] {qname}: {e}"));
-                        app.logs = stream_logs.clone();
-                        app.toast = Some(format!("队列在第 {} 个包中止: {e}", idx + 1));
-                        break;
+                dirty = true;
+            } else if !app.pending_flash_queue.is_empty() {
+                let queue = std::mem::take(&mut app.pending_flash_queue);
+                let (tx, rx) = mpsc::channel();
+                flash_rx = Some(rx);
+                flash_cancel = Arc::new(AtomicBool::new(false));
+                app.flash_running = true;
+                app.flash_is_sideload = false;
+                app.flash_finished_ok = None;
+                app.flash_progress = Some(0.0);
+                app.flash_started_at = Some(Instant::now());
+                app.flash_elapsed_secs = 0;
+                std::thread::spawn(move || {
+                    let total = queue.len();
+                    let mut ok_cnt = 0usize;
+                    let mut err_out: Option<String> = None;
+                    for (idx, qpath) in queue.iter().enumerate() {
+                        let qname = qpath
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        let _ = tx.send(FlashWorkerEvent::Line(format!(
+                            "[队列 {}/{}] 开始刷入 {qname}",
+                            idx + 1,
+                            total
+                        )));
+                        let _ = tx.send(FlashWorkerEvent::Progress(idx as f32 / total as f32));
+                        let res = flash_package_stream_impl(qpath, &mut |line| {
+                            let _ = tx.send(FlashWorkerEvent::Line(line.to_string()));
+                        });
+                        match res {
+                            Ok(_) => {
+                                ok_cnt += 1;
+                                let _ = tx.send(FlashWorkerEvent::Progress(
+                                    ok_cnt as f32 / total as f32,
+                                ));
+                            }
+                            Err(e) => {
+                                err_out = Some(format!("队列在第 {} 个包中止: {e}", idx + 1));
+                                break;
+                            }
+                        }
                     }
-                }
+                    if let Some(e) = err_out {
+                        let _ = tx.send(FlashWorkerEvent::Done(Err(e)));
+                    } else {
+                        let _ = tx.send(FlashWorkerEvent::Done(Ok(format!(
+                            "队列连刷完成 ({ok_cnt}/{total})"
+                        ))));
+                    }
+                });
+                dirty = true;
+            } else if let Some((img_path, part, slot_mode)) = app.pending_flash_img.take() {
+                let (tx, rx) = mpsc::channel();
+                flash_rx = Some(rx);
+                flash_cancel = Arc::new(AtomicBool::new(false));
+                app.flash_running = true;
+                app.flash_is_sideload = false;
+                app.flash_finished_ok = None;
+                app.flash_progress = Some(0.0);
+                app.flash_started_at = Some(Instant::now());
+                app.flash_elapsed_secs = 0;
+                std::thread::spawn(move || {
+                    let res = flash_image_to_partition_slot_impl(
+                        &img_path,
+                        &part,
+                        &slot_mode,
+                        &mut |line| {
+                            let _ = tx.send(FlashWorkerEvent::Line(line.to_string()));
+                        },
+                    );
+                    match res {
+                        Ok(_) => {
+                            let _ = tx.send(FlashWorkerEvent::Done(Ok(format!(
+                                "镜像已成功刷入 {part}"
+                            ))));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(FlashWorkerEvent::Done(Err(format!(
+                                "刷入 {part} 失败: {e}"
+                            ))));
+                        }
+                    }
+                });
+                dirty = true;
+            } else if app.pending_sideload {
+                app.pending_sideload = false;
+                let (tx, rx) = mpsc::channel();
+                flash_rx = Some(rx);
+                flash_cancel = Arc::new(AtomicBool::new(false));
+                let cancel_flag = flash_cancel.clone();
+                app.flash_running = true;
+                app.flash_is_sideload = true;
+                app.flash_finished_ok = None;
+                app.flash_progress = None; // indeterminate until flashing starts
+                app.flash_started_at = Some(Instant::now());
+                app.flash_elapsed_secs = 0;
+                std::thread::spawn(move || {
+                    let res = start_adb_sideload_cancelable_impl(&cancel_flag, &mut |line| {
+                        let _ = tx.send(FlashWorkerEvent::Line(line.to_string()));
+                    });
+                    match res {
+                        Ok(_) => {
+                            let msg = if cancel_flag.load(Ordering::Relaxed) {
+                                "ADB Sideload 已取消，ADB 已恢复".into()
+                            } else {
+                                "ADB Sideload 已结束".into()
+                            };
+                            let _ = tx.send(FlashWorkerEvent::Done(Ok(msg)));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(FlashWorkerEvent::Done(Err(format!(
+                                "Sideload 失败: {e}"
+                            ))));
+                        }
+                    }
+                });
+                dirty = true;
             }
-            if ok_cnt == total {
-                app.toast = Some(format!("队列连刷完成 ({ok_cnt}/{total})"));
-            }
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
-            last_activity = Instant::now();
-        }
-        if let Some((img_path, part)) = app.pending_flash_img.take() {
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
-            let mut stream_logs = app.logs.clone();
-            let res = backend.flash_image_to_partition(&img_path, &part, &mut |line| {
-                stream_logs.push(line.to_string());
-                if stream_logs.len() > 60 {
-                    stream_logs.remove(0);
-                }
-                app.logs = stream_logs.clone();
-                app.render(&mut pixmap, &fonts, &backend);
-                display.present(&pixmap);
-            });
-            match res {
-                Ok(lines) => {
-                    app.logs = lines;
-                    app.toast = Some(format!("镜像已成功刷入 {part}"));
-                }
-                Err(e) => {
-                    app.logs.push(format!("[错误] {e}"));
-                    app.toast = Some(format!("刷入 {part} 失败: {e}"));
-                }
-            }
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
-            last_activity = Instant::now();
         }
         if let Some(part_names) = app.pending_backup.take() {
             app.render(&mut pixmap, &fonts, &backend);
@@ -2406,34 +2737,6 @@ fn run() -> Result<()> {
             match res {
                 Ok(msg) => app.toast = Some(msg),
                 Err(e) => app.toast = Some(format!("备份失败: {e}")),
-            }
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
-            last_activity = Instant::now();
-        }
-        if app.pending_sideload {
-            app.pending_sideload = false;
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
-            let mut stream_logs = app.logs.clone();
-            let res = backend.start_adb_sideload(&mut |line| {
-                stream_logs.push(line.to_string());
-                if stream_logs.len() > 60 {
-                    stream_logs.remove(0);
-                }
-                app.logs = stream_logs.clone();
-                app.render(&mut pixmap, &fonts, &backend);
-                display.present(&pixmap);
-            });
-            match res {
-                Ok(lines) => {
-                    app.logs = lines;
-                    app.toast = Some("ADB Sideload 已结束".into());
-                }
-                Err(e) => {
-                    app.logs.push(format!("[错误] {e}"));
-                    app.toast = Some(format!("Sideload 失败: {e}"));
-                }
             }
             app.render(&mut pixmap, &fonts, &backend);
             display.present(&pixmap);
@@ -2461,7 +2764,9 @@ fn run() -> Result<()> {
             boost.maybe_relax();
             // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup;
             // long timeout lets Qualcomm LPM enter C4 / cluster power collapse cleanly)
-            let mut wait_ms = if als.is_gliding() {
+            let mut wait_ms = if flash_rx.is_some() {
+                100
+            } else if als.is_gliding() {
                 33
             } else if app.auto_brightness && als.is_available() && !app.screen_asleep {
                 350

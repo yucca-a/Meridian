@@ -47,6 +47,59 @@ fn main() -> anyhow::Result<()> {
     render_shot(&out_dir, "06-home-hyperos-light.png", &fonts, &backend, Page::Home, SkinStyle::HyperOs, ColorMode::Light, None)?;
     render_shot(&out_dir, "07-settings-hyperos-dark.png", &fonts, &backend, Page::Settings, SkinStyle::HyperOs, ColorMode::Dark, None)?;
     render_shot(&out_dir, "08-timezone-hyperos-light.png", &fonts, &backend, Page::Timezone, SkinStyle::HyperOs, ColorMode::Light, None)?;
+    render_shot(&out_dir, "09-terminal-oneui9-dark.png", &fonts, &backend, Page::Terminal, SkinStyle::OneUi, ColorMode::Dark, None)?;
+    render_shot(&out_dir, "10-files-oneui9-light.png", &fonts, &backend, Page::Files, SkinStyle::OneUi, ColorMode::Light, None)?;
+    render_shot(&out_dir, "11-adv-wipe-hyperos-light.png", &fonts, &backend, Page::AdvancedWipe, SkinStyle::HyperOs, ColorMode::Light, None)?;
+    render_shot(&out_dir, "12-reboot-hyperos-light.png", &fonts, &backend, Page::Reboot, SkinStyle::HyperOs, ColorMode::Light, None)?;
+    render_shot(&out_dir, "13-fsck-oneui9-light.png", &fonts, &backend, Page::Fsck, SkinStyle::OneUi, ColorMode::Light, None)?;
+
+    // FlashConsole preview (progress bar + wrapped log stream + post-flash buttons)
+    let mut fc_pixmap = Pixmap::new(1080, 2316).unwrap();
+    let mut fc_app = App {
+        page: Page::FlashConsole,
+        skin: SkinStyle::OneUi,
+        mode: ColorMode::Light,
+        flash_title: "MeridianOS_S9180ZHS8GZK4.zip".into(),
+        flash_running: false,
+        flash_finished_ok: Some(true),
+        flash_progress: Some(1.0),
+        flash_elapsed_secs: 47,
+        flash_logs: vec![
+            "[Meridian] 开始刷入 /sdcard/MeridianOS_S9180ZHS8GZK4_Decrypted.zip".into(),
+            "[Meridian] 正在从 ZIP 提取 update-binary...".into(),
+            "[Meridian] 检测到原生 ELF update-binary，直接执行...".into(),
+            "[进度] 45% · 正在写入 system_a / vendor_a 动态分区镜像".into(),
+            "[进度] 100%".into(),
+            "[Meridian] ZIP 卡刷完成！".into(),
+        ],
+        ..App::default()
+    };
+    fc_app.render(&mut fc_pixmap, &fonts, &backend);
+    fc_pixmap.save_png(out_dir.join("14-flash-console-oneui9-light.png"))?;
+    println!("Rendered {}", out_dir.join("14-flash-console-oneui9-light.png").display());
+
+    // Format Data (`yes` confirmation modal with unified soft keyboard)
+    let mut fd_pixmap = Pixmap::new(1080, 2316).unwrap();
+    let mut fd_app = App {
+        page: Page::Wipe,
+        skin: SkinStyle::HyperOs,
+        mode: ColorMode::Dark,
+        ..App::default()
+    };
+    let mut mock_mut = MockBackend::default();
+    fd_app.on_tap(0.0, 0.0, &mut mock_mut);
+    fd_app.text_modal = Some(meridian_ui::TextInputModal {
+        kind: meridian_ui::TextModalKind::FormatDataConfirm,
+        title: "格式化 Data 确认".into(),
+        subtitle: "将彻底格式化 /data 并清空全部个人数据与加密密钥。请输入 yes 继续：".into(),
+        placeholder: "输入 yes 以确认".into(),
+        confirm_label: "格式化".into(),
+        destructive: true,
+        text: "ye".into(),
+    });
+    fd_app.render(&mut fd_pixmap, &fonts, &backend);
+    fd_pixmap.save_png(out_dir.join("15-format-data-modal-hyperos-dark.png"))?;
+    println!("Rendered {}", out_dir.join("15-format-data-modal-hyperos-dark.png").display());
 
     let mut qp_pixmap = Pixmap::new(1080, 2316).unwrap();
     let mut qp_app = App {

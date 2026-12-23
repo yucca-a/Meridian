@@ -1,11 +1,20 @@
+pub mod hash;
+
 use chrono::{FixedOffset, Timelike, Utc};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+/// Returns true if the leading bytes carry the ELF binary magic (`\x7fELF`).
+pub fn is_elf_binary(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[..4] == b"\x7fELF"
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebootTarget {
     System,
     Recovery,
     Download,
+    Bootloader,
     Fastbootd,
     Edl,
     PowerOff,
@@ -69,6 +78,14 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub size_bytes: u64,
+    pub modified_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlashablePartition {
+    pub name: String,
+    pub label: String,
+    pub is_slotted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -187,7 +204,22 @@ pub trait PlatformBackend {
         on_line(msg);
         Ok(vec![msg.into()])
     }
+    fn start_adb_sideload_cancelable(
+        &self,
+        _cancel: &AtomicBool,
+        on_line: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<Vec<String>> {
+        self.start_adb_sideload(on_line)
+    }
     fn wipe_target(&mut self, target: &str) -> anyhow::Result<String>;
+    fn wipe_targets_multi(&mut self, targets: &[String]) -> anyhow::Result<String> {
+        let mut done = Vec::new();
+        for t in targets {
+            self.wipe_target(t)?;
+            done.push(t.as_str());
+        }
+        Ok(format!("已清除: {}", done.join("、")))
+    }
     fn reboot(&mut self, target: RebootTarget) -> anyhow::Result<String>;
     fn set_brightness(&mut self, _pct: u8) {}
     fn vibrate(&mut self, _strength_pct: u8, _duration_ms: u16) {}
@@ -247,6 +279,57 @@ pub trait PlatformBackend {
         let msg = format!("[Meridian] 刷入镜像 {} -> {part}", path.display());
         on_line(&msg);
         Ok(vec![msg])
+    }
+    fn flash_image_to_partition_slot(
+        &self,
+        path: &Path,
+        part: &str,
+        slot_mode: &str,
+        on_line: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<Vec<String>> {
+        let target_desc = match slot_mode {
+            "_a" => format!("{part}_a"),
+            "_b" => format!("{part}_b"),
+            "both" => format!("{part} (A+B)"),
+            _ => part.to_string(),
+        };
+        self.flash_image_to_partition(path, &target_desc, on_line)
+    }
+    fn flashable_partitions(&self) -> Vec<FlashablePartition> {
+        let ab = self.is_ab_device();
+        vec![
+            FlashablePartition { name: "boot".into(), label: "Boot (内核)".into(), is_slotted: ab },
+            FlashablePartition { name: "init_boot".into(), label: "Init Boot (Ramdisk)".into(), is_slotted: ab },
+            FlashablePartition { name: "recovery".into(), label: "Recovery".into(), is_slotted: ab },
+            FlashablePartition { name: "vendor_boot".into(), label: "Vendor Boot".into(), is_slotted: ab },
+            FlashablePartition { name: "vendor_kernel_boot".into(), label: "Vendor Kernel Boot".into(), is_slotted: ab },
+            FlashablePartition { name: "dtbo".into(), label: "DTBO".into(), is_slotted: ab },
+            FlashablePartition { name: "vbmeta".into(), label: "VBMeta".into(), is_slotted: ab },
+            FlashablePartition { name: "vbmeta_system".into(), label: "VBMeta System".into(), is_slotted: ab },
+            FlashablePartition { name: "super".into(), label: "Super (动态分区)".into(), is_slotted: false },
+        ]
+    }
+    fn compute_file_hashes(&self, path: &Path) -> anyhow::Result<(String, String)> {
+        if path.is_file() {
+            hash::compute_file_hashes_pure(path)
+        } else {
+            Ok((
+                "d41d8cd98f00b204e9800998ecf8427e".into(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            ))
+        }
+    }
+    fn extract_zip(&mut self, path: &Path) -> anyhow::Result<String> {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        Ok(format!("已解压至 {stem}/（模拟模式）"))
+    }
+    fn run_shell_in_dir(&mut self, _cwd: &Path, cmd: &str) -> anyhow::Result<Vec<String>> {
+        self.run_shell(cmd)
+    }
+    fn is_samsung_device(&self) -> bool {
+        let info = self.device_info();
+        let combined = format!("{} {} {}", info.marketing_name, info.model, info.os_name).to_lowercase();
+        combined.contains("galaxy") || combined.contains("samsung") || combined.contains("sm-") || combined.contains("one ui")
     }
     fn create_backup_stream_opts(
         &self,
@@ -392,11 +475,11 @@ impl PlatformBackend for MockBackend {
 
     fn list_dir(&self, _dir: &Path) -> anyhow::Result<Vec<FileEntry>> {
         Ok(vec![
-            FileEntry { name: "MeridianOS_S9180ZHS8GZK4_Decrypted.zip".into(), path: PathBuf::from("/sdcard/MeridianOS_S9180ZHS8GZK4_Decrypted.zip"), is_dir: false, size_bytes: 6_480_000_000 },
-            FileEntry { name: "KernelSU_Next_v3.3.1.zip".into(), path: PathBuf::from("/sdcard/KernelSU_Next_v3.3.1.zip"), is_dir: false, size_bytes: 18_400_000 },
-            FileEntry { name: "recovery.img".into(), path: PathBuf::from("/sdcard/recovery.img"), is_dir: false, size_bytes: 109_051_904 },
-            FileEntry { name: "Download".into(), path: PathBuf::from("/sdcard/Download"), is_dir: true, size_bytes: 0 },
-            FileEntry { name: "Meridian".into(), path: PathBuf::from("/sdcard/Meridian"), is_dir: true, size_bytes: 0 },
+            FileEntry { name: "MeridianOS_S9180ZHS8GZK4_Decrypted.zip".into(), path: PathBuf::from("/sdcard/MeridianOS_S9180ZHS8GZK4_Decrypted.zip"), is_dir: false, size_bytes: 6_480_000_000, modified_secs: 1_766_500_000 },
+            FileEntry { name: "KernelSU_Next_v3.3.1.zip".into(), path: PathBuf::from("/sdcard/KernelSU_Next_v3.3.1.zip"), is_dir: false, size_bytes: 18_400_000, modified_secs: 1_766_480_000 },
+            FileEntry { name: "recovery.img".into(), path: PathBuf::from("/sdcard/recovery.img"), is_dir: false, size_bytes: 109_051_904, modified_secs: 1_766_420_000 },
+            FileEntry { name: "Download".into(), path: PathBuf::from("/sdcard/Download"), is_dir: true, size_bytes: 0, modified_secs: 1_766_490_000 },
+            FileEntry { name: "Meridian".into(), path: PathBuf::from("/sdcard/Meridian"), is_dir: true, size_bytes: 0, modified_secs: 1_766_460_000 },
         ])
     }
 
@@ -420,6 +503,13 @@ impl PlatformBackend for MockBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elf_magic_detection() {
+        assert!(is_elf_binary(b"\x7fELF\x02\x01\x01\x00"));
+        assert!(!is_elf_binary(b"#!/sbin/sh\necho hi"));
+        assert!(!is_elf_binary(b"\x7fEL"));
+    }
 
     #[test]
     fn noon_advice_windows() {

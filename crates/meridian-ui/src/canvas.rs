@@ -362,6 +362,38 @@ impl<'a> Canvas<'a> {
         let w = self.measure_text(text, size_px, bold);
         self.draw_text(text, x_right - w, y_top, size_px, color, bold);
     }
+
+    /// Wrap a single text line to fit within `max_width_px` using exact glyph advances.
+    pub fn wrap_text(&self, text: &str, max_width_px: f32, size_px: f32, bold: bool) -> Vec<String> {
+        if text.is_empty() || max_width_px <= size_px {
+            return vec![text.to_string()];
+        }
+        let font = if bold { &self.fonts.bold } else { &self.fonts.regular };
+        let scaled = font.as_scaled(PxScale::from(size_px));
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut cur_w = 0.0f32;
+        let mut prev = None;
+        for ch in text.chars() {
+            let gid = scaled.glyph_id(ch);
+            let kern = prev.map(|p| scaled.kern(p, gid)).unwrap_or(0.0);
+            let adv = scaled.h_advance(gid);
+            if !cur.is_empty() && cur_w + kern + adv > max_width_px {
+                out.push(std::mem::take(&mut cur));
+                cur_w = adv;
+                cur.push(ch);
+                prev = Some(gid);
+            } else {
+                cur.push(ch);
+                cur_w += kern + adv;
+                prev = Some(gid);
+            }
+        }
+        if !cur.is_empty() || out.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {

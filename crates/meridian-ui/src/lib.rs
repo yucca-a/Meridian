@@ -1,23 +1,28 @@
 pub mod canvas;
 pub mod icons;
+pub mod keyboard;
 pub mod theme;
 
 use crate::canvas::{Canvas, FontPack};
 use crate::icons::{draw_icon, IconKind};
+use crate::keyboard::{keyboard_height_px, render_soft_keyboard, SoftKeyboardState};
 use crate::theme::{ColorMode, Palette, SkinStyle};
 use meridian_core::{DeviceInfo, NoonAdvice, PlatformBackend, RebootTarget};
-use std::path::PathBuf;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
+use std::path::{Component, Path, PathBuf};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Transform};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
     Splash,
     Home,
     Install,
+    FlashConsole,
     Files,
     TextViewer,
     Wipe,
+    AdvancedWipe,
     Mount,
+    Fsck,
     Tools,
     Terminal,
     Avb,
@@ -32,6 +37,44 @@ pub enum Page {
     Timezone,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSortMode {
+    Name,
+    Size,
+    Time,
+}
+
+#[derive(Debug, Clone)]
+pub enum TextModalKind {
+    RenameFile(PathBuf),
+    NewFolder,
+    FormatDataConfirm,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextInputModal {
+    pub kind: TextModalKind,
+    pub title: String,
+    pub subtitle: String,
+    pub placeholder: String,
+    pub confirm_label: String,
+    pub destructive: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImgPickerState {
+    pub path: PathBuf,
+    pub selected_part: String,
+    pub slot_mode: String, // "current" | "_a" | "_b" | "both"
+}
+
+#[derive(Debug, Clone)]
+pub struct InfoDialog {
+    pub title: String,
+    pub rows: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     Navigate(Page),
@@ -39,6 +82,9 @@ pub enum Action {
     ToggleMount(String),
     FlashFile(PathBuf),
     Wipe(String),
+    ToggleAdvWipe(String),
+    ExecuteAdvWipe,
+    OpenFormatDataModal,
     Reboot(RebootTarget),
     ToggleColorMode,
     SetColorMode(ColorMode),
@@ -54,7 +100,16 @@ pub enum Action {
     ToggleFileMultiSelect,
     ToggleFileChecked(PathBuf),
     DeleteCheckedFiles,
-    RenameFileBak(PathBuf),
+    CopyCheckedFiles,
+    MoveCheckedFiles,
+    SetFileSort(FileSortMode),
+    OpenRenameModal(PathBuf),
+    OpenNewFolderModal,
+    SubmitTextModal,
+    CancelTextModal,
+    ComputeFileHash(PathBuf),
+    CloseInfoDialog,
+    ExtractZip(PathBuf),
     SetLogFilter(&'static str),
     ExportCurrentRecovery,
     TapVersionEgg,
@@ -75,12 +130,16 @@ pub enum Action {
     ClearClipboard,
     ChmodFile(PathBuf, u32),
     ViewTextFile(PathBuf),
-    CreateNewFolder,
     DeleteFile(PathBuf),
     QueueAdd(PathBuf),
     QueueClear,
     QueueFlashAll,
-    SelectImgTarget(PathBuf, String),
+    OpenImgPicker(PathBuf),
+    ImgPickerSelectPart(String),
+    ImgPickerSelectSlot(String),
+    ImgPickerConfirm,
+    ImgPickerCancel,
+    CancelSideload,
     FsckPartition(String),
     ToggleBackupCompress,
     ToggleBackupToOtg,
@@ -100,15 +159,17 @@ pub enum Action {
     WifiSelect(String),
     WifiConnect,
     WifiCancelSelect,
-    WifiKey(&'static str),
-    WifiBackspace,
-    WifiToggleShift,
-    WifiToggleSymbols,
+    KbChar(&'static str),
+    KbBackspace,
+    KbShift,
+    KbToggleSymMain,
+    KbToggleSymPage,
     Noop,
-    TermKey(&'static str),
-    TermBackspace,
     TermExec,
     TermQuickCmd(&'static str),
+    TermHistoryPrev,
+    TermHistoryNext,
+    TermTabComplete,
     ToolPlaceholder(&'static str),
     ConfirmDialog,
     CancelDialog,
@@ -173,6 +234,18 @@ pub struct App {
     pub edge_back_retracting: bool,
     pub term_input: String,
     pub term_lines: Vec<String>,
+    pub term_cwd: PathBuf,
+    pub term_prev_cwd: PathBuf,
+    pub term_history: Vec<String>,
+    pub term_hist_idx: Option<usize>,
+    pub term_scroll_offset: f32,
+    pub term_max_scroll: f32,
+    pub kb: SoftKeyboardState,
+    pub text_modal: Option<TextInputModal>,
+    pub info_dialog: Option<InfoDialog>,
+    pub img_picker: Option<ImgPickerState>,
+    pub adv_wipe_selected: Vec<String>,
+    pub fsck_results: Vec<String>,
     pub brightness_pct: u8,
     pub auto_brightness: bool,
     pub auto_brightness_bias: f32,
@@ -199,12 +272,27 @@ pub struct App {
     pub confirm_dialog: Option<ConfirmDialog>,
     pub pending_flash: Option<PathBuf>,
     pub pending_flash_queue: Vec<PathBuf>,
-    pub pending_flash_img: Option<(PathBuf, String)>,
+    pub pending_flash_img: Option<(PathBuf, String, String)>,
     pub pending_backup: Option<Vec<String>>,
     pub pending_sideload: bool,
+    pub flash_title: String,
+    pub flash_running: bool,
+    pub flash_is_sideload: bool,
+    pub flash_cancel_requested: bool,
+    pub flash_progress: Option<f32>,
+    pub flash_started_at: Option<std::time::Instant>,
+    pub flash_elapsed_secs: u64,
+    pub flash_finished_ok: Option<bool>,
+    pub flash_logs: Vec<String>,
+    pub flash_log_scroll_offset: f32,
+    pub flash_log_max_scroll: f32,
+    pub flash_anim_phase: f32,
     pub flash_queue: Vec<PathBuf>,
     pub file_selected: Option<PathBuf>,
-    pub file_clipboard: Option<(PathBuf, bool)>,
+    pub file_clipboard: Vec<PathBuf>,
+    pub file_clipboard_move: bool,
+    pub file_sort: FileSortMode,
+    pub file_sort_desc: bool,
     pub text_viewer_title: String,
     pub text_viewer_lines: Vec<String>,
     pub backup_compress: bool,
@@ -216,9 +304,6 @@ pub struct App {
     pub wifi_networks: Vec<meridian_core::WifiNetwork>,
     pub wifi_selected_ssid: Option<String>,
     pub wifi_password: String,
-    pub wifi_shift_mode: u8, // 0 = lower, 1 = shift once, 2 = caps lock
-    pub wifi_shift_tap_at: Option<std::time::Instant>,
-    pub wifi_kb_symbols: bool,
     pub wifi_spin_phase: f32,
     pub wifi_is_busy: bool,
     pub wifi_ptr_pull: f32,
@@ -277,9 +362,21 @@ impl Default for App {
             edge_back_retracting: false,
             term_input: String::new(),
             term_lines: vec![
-                "Meridian Shell v0.5.0 (AGPL-3.0)".into(),
-                "点击下方快捷命令或软键盘输入 Shell 指令".into(),
+                "Meridian Shell v0.7.0 (AGPL-3.0)".into(),
+                "支持 cd 持久化目录、↑/↓ 历史、Tab 补全与滑动回看".into(),
             ],
+            term_cwd: PathBuf::from("/sdcard"),
+            term_prev_cwd: PathBuf::from("/sdcard"),
+            term_history: Vec::new(),
+            term_hist_idx: None,
+            term_scroll_offset: 0.0,
+            term_max_scroll: 0.0,
+            kb: SoftKeyboardState::default(),
+            text_modal: None,
+            info_dialog: None,
+            img_picker: None,
+            adv_wipe_selected: vec!["Dalvik / Cache".into(), "Cache".into()],
+            fsck_results: Vec::new(),
             brightness_pct: 22,
             auto_brightness: true,
             auto_brightness_bias: 0.0,
@@ -309,9 +406,24 @@ impl Default for App {
             pending_flash_img: None,
             pending_backup: None,
             pending_sideload: false,
+            flash_title: String::new(),
+            flash_running: false,
+            flash_is_sideload: false,
+            flash_cancel_requested: false,
+            flash_progress: None,
+            flash_started_at: None,
+            flash_elapsed_secs: 0,
+            flash_finished_ok: None,
+            flash_logs: Vec::new(),
+            flash_log_scroll_offset: 0.0,
+            flash_log_max_scroll: 0.0,
+            flash_anim_phase: 0.0,
             flash_queue: Vec::new(),
             file_selected: None,
-            file_clipboard: None,
+            file_clipboard: Vec::new(),
+            file_clipboard_move: false,
+            file_sort: FileSortMode::Name,
+            file_sort_desc: false,
             text_viewer_title: String::new(),
             text_viewer_lines: Vec::new(),
             backup_compress: true,
@@ -323,9 +435,6 @@ impl Default for App {
             wifi_networks: Vec::new(),
             wifi_selected_ssid: None,
             wifi_password: String::new(),
-            wifi_shift_mode: 0,
-            wifi_shift_tap_at: None,
-            wifi_kb_symbols: false,
             wifi_spin_phase: 0.0,
             wifi_is_busy: false,
             wifi_ptr_pull: 0.0,
@@ -463,17 +572,37 @@ impl App {
         // Gate destructive / high-impact operations behind native One UI 9 bottom confirm dialog
         match &action {
             Action::Wipe(target) => {
+                if target.contains("格式化") {
+                    self.execute_action(Action::OpenFormatDataModal, backend);
+                    return true;
+                }
                 self.confirm_dialog = Some(ConfirmDialog {
                     title: format!("确认执行「{target}」？"),
-                    message: if target.contains("格式化") {
-                        "此操作将彻底清空 /data 分区及所有个人数据与加密元数据，无法撤销。".into()
-                    } else if target.contains("出厂") {
+                    message: if target.contains("出厂") {
                         "此操作将清除所有应用与系统设置（保留内置存储照片与下载）。".into()
                     } else {
                         "将安全清理 Dalvik 与 Cache 缓存，不会丢失个人文件。".into()
                     },
                     confirm_label: "确认清除".into(),
-                    destructive: !target.contains("Dalvik"),
+                    destructive: !target.contains("Dalvik") && target != "Cache",
+                    action,
+                });
+                return true;
+            }
+            Action::ExecuteAdvWipe => {
+                if self.adv_wipe_selected.is_empty() {
+                    self.toast = Some("请先勾选至少一个清除项目".into());
+                    return true;
+                }
+                let joined = self.adv_wipe_selected.join("、");
+                let has_danger = self.adv_wipe_selected.iter().any(|t| {
+                    t.contains("Data") || t.contains("Metadata") || t.contains("内置存储")
+                });
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("确认清除 {} 项分区？", self.adv_wipe_selected.len()),
+                    message: format!("即将清除：{joined}。此操作不可撤销，请确认已做好备份。"),
+                    confirm_label: "立即清除".into(),
+                    destructive: has_danger,
                     action,
                 });
                 return true;
@@ -511,6 +640,11 @@ impl App {
                 return true;
             }
             Action::FlashFile(p) => {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                if ext == "img" {
+                    self.execute_action(Action::OpenImgPicker(p.clone()), backend);
+                    return true;
+                }
                 let name = p.file_name().unwrap_or_default().to_string_lossy();
                 self.confirm_dialog = Some(ConfirmDialog {
                     title: "确认刷入文件？".into(),
@@ -521,11 +655,24 @@ impl App {
                 });
                 return true;
             }
-            Action::SelectImgTarget(p, part) => {
-                let name = p.file_name().unwrap_or_default().to_string_lossy();
+            Action::ImgPickerConfirm => {
+                let Some(pk) = &self.img_picker else {
+                    return true;
+                };
+                if pk.selected_part.is_empty() {
+                    self.toast = Some("请先选择目标分区".into());
+                    return true;
+                }
+                let name = pk.path.file_name().unwrap_or_default().to_string_lossy();
+                let slot_txt = match pk.slot_mode.as_str() {
+                    "_a" => " (Slot A)",
+                    "_b" => " (Slot B)",
+                    "both" => " (Slot A + B 双槽)",
+                    _ => "",
+                };
                 self.confirm_dialog = Some(ConfirmDialog {
-                    title: format!("刷入镜像到 {part}？"),
-                    message: format!("将把「{name}」直接写入底层 {part} 分区，请确认镜像匹配当前机型。"),
+                    title: format!("刷入镜像到 {}{}？", pk.selected_part, slot_txt),
+                    message: format!("将把「{name}」直接写入底层 {}{} 分区，请确认镜像匹配当前机型。", pk.selected_part, slot_txt),
                     confirm_label: "确认写入".into(),
                     destructive: true,
                     action,
@@ -592,6 +739,12 @@ impl App {
                         "确认进入",
                         false,
                     ),
+                    RebootTarget::Bootloader => (
+                        "重启到 Bootloader (Fastboot)？",
+                        "设备将重启进入底层 Fastboot / Bootloader 引导刷机模式。",
+                        "确认进入",
+                        false,
+                    ),
                     RebootTarget::Fastbootd => (
                         "重启到 Fastbootd？",
                         "设备将重启进入用户态 Fastboot 模式。",
@@ -655,11 +808,14 @@ impl App {
                 if p == Page::Wifi {
                     self.wifi_selected_ssid = None;
                     self.wifi_password.clear();
-                    self.wifi_shift_mode = 0;
-                    self.wifi_kb_symbols = false;
+                    self.kb.reset();
                     if backend.wifi_status().available {
                         let _ = backend.wifi_scan();
                     }
+                }
+                if p == Page::Terminal {
+                    self.kb.reset();
+                    self.term_scroll_offset = 0.0;
                 }
             }
             Action::Back => {
@@ -731,31 +887,43 @@ impl App {
             }
             Action::CopyFile(p) => {
                 let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                self.file_clipboard = Some((p, false));
+                self.file_clipboard = vec![p];
+                self.file_clipboard_move = false;
                 self.file_selected = None;
                 self.toast = Some(format!("已复制「{name}」，进入目标目录点击粘贴"));
             }
             Action::MoveFile(p) => {
                 let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                self.file_clipboard = Some((p, true));
+                self.file_clipboard = vec![p];
+                self.file_clipboard_move = true;
                 self.file_selected = None;
                 self.toast = Some(format!("已剪切「{name}」，进入目标目录点击粘贴"));
             }
             Action::PasteFile => {
-                if let Some((src, is_move)) = self.file_clipboard.clone() {
-                    match backend.copy_path(&src, &self.current_dir, is_move) {
-                        Ok(msg) => {
-                            if is_move {
-                                self.file_clipboard = None;
-                            }
-                            self.toast = Some(msg);
+                if !self.file_clipboard.is_empty() {
+                    let items = self.file_clipboard.clone();
+                    let is_move = self.file_clipboard_move;
+                    let mut ok = 0usize;
+                    let mut last_err = None;
+                    for src in &items {
+                        match backend.copy_path(src, &self.current_dir, is_move) {
+                            Ok(_) => ok += 1,
+                            Err(e) => last_err = Some(e.to_string()),
                         }
-                        Err(e) => self.toast = Some(format!("操作失败: {e}")),
+                    }
+                    if is_move && ok > 0 {
+                        self.file_clipboard.clear();
+                    }
+                    let verb = if is_move { "移动" } else { "复制" };
+                    if let Some(err) = last_err {
+                        self.toast = Some(format!("已{verb} {ok}/{} 项（部分失败: {err}）", items.len()));
+                    } else {
+                        self.toast = Some(format!("已{verb} {ok} 项至当前目录"));
                     }
                 }
             }
             Action::ClearClipboard => {
-                self.file_clipboard = None;
+                self.file_clipboard.clear();
                 self.toast = Some("已清空剪贴板".into());
             }
             Action::ChmodFile(p, mode) => {
@@ -768,7 +936,7 @@ impl App {
             Action::ViewTextFile(p) => {
                 self.file_selected = None;
                 let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                match backend.read_text_preview(&p, 128 * 1024) {
+                match backend.read_text_preview(&p, 512 * 1024) {
                     Ok(lines) => {
                         self.text_viewer_title = name;
                         self.text_viewer_lines = lines;
@@ -781,16 +949,125 @@ impl App {
                     Err(e) => self.toast = Some(format!("无法读取文本: {e}")),
                 }
             }
-            Action::CreateNewFolder => {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() % 10000)
-                    .unwrap_or(0);
-                let name = format!("NewFolder_{ts}");
-                match backend.create_dir(&self.current_dir, &name) {
-                    Ok(msg) => self.toast = Some(msg),
-                    Err(e) => self.toast = Some(format!("新建失败: {e}")),
+            Action::OpenRenameModal(p) => {
+                self.file_selected = None;
+                let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                self.kb.reset();
+                self.text_modal = Some(TextInputModal {
+                    kind: TextModalKind::RenameFile(p),
+                    title: "重命名文件".into(),
+                    subtitle: format!("原名称：{fname}"),
+                    placeholder: "输入新文件名".into(),
+                    confirm_label: "重命名".into(),
+                    destructive: false,
+                    text: fname,
+                });
+            }
+            Action::OpenNewFolderModal => {
+                self.kb.reset();
+                self.text_modal = Some(TextInputModal {
+                    kind: TextModalKind::NewFolder,
+                    title: "新建文件夹".into(),
+                    subtitle: format!("创建位置：{}", self.current_dir.display()),
+                    placeholder: "输入文件夹名称".into(),
+                    confirm_label: "创建".into(),
+                    destructive: false,
+                    text: String::new(),
+                });
+            }
+            Action::OpenFormatDataModal => {
+                self.kb.reset();
+                self.text_modal = Some(TextInputModal {
+                    kind: TextModalKind::FormatDataConfirm,
+                    title: "格式化 Data 确认".into(),
+                    subtitle: "将彻底格式化 /data 并清空全部个人数据与加密密钥。请输入 yes 继续：".into(),
+                    placeholder: "输入 yes 以确认".into(),
+                    confirm_label: "格式化".into(),
+                    destructive: true,
+                    text: String::new(),
+                });
+            }
+            Action::CancelTextModal => {
+                self.text_modal = None;
+                self.kb.reset();
+            }
+            Action::SubmitTextModal => {
+                if let Some(modal) = self.text_modal.clone() {
+                    let val = modal.text.trim().to_string();
+                    match modal.kind {
+                        TextModalKind::RenameFile(src) => {
+                            if val.is_empty() || val.contains('/') {
+                                self.toast = Some("文件名不能为空且不能包含 /".into());
+                                return;
+                            }
+                            self.text_modal = None;
+                            self.kb.reset();
+                            match backend.rename_path(&src, &val) {
+                                Ok(msg) => self.toast = Some(msg),
+                                Err(e) => self.toast = Some(format!("重命名失败: {e}")),
+                            }
+                        }
+                        TextModalKind::NewFolder => {
+                            if val.is_empty() || val.contains('/') {
+                                self.toast = Some("文件夹名不能为空且不能包含 /".into());
+                                return;
+                            }
+                            self.text_modal = None;
+                            self.kb.reset();
+                            match backend.create_dir(&self.current_dir, &val) {
+                                Ok(msg) => self.toast = Some(msg),
+                                Err(e) => self.toast = Some(format!("新建失败: {e}")),
+                            }
+                        }
+                        TextModalKind::FormatDataConfirm => {
+                            if val.eq_ignore_ascii_case("yes") {
+                                self.text_modal = None;
+                                self.kb.reset();
+                                match backend.wipe_target("格式化 Data") {
+                                    Ok(msg) => self.toast = Some(msg),
+                                    Err(e) => self.toast = Some(format!("格式化失败: {e}")),
+                                }
+                            } else {
+                                self.toast = Some("请输入 yes 以确认格式化 Data".into());
+                            }
+                        }
+                    }
                 }
+            }
+            Action::ComputeFileHash(p) => {
+                self.file_selected = None;
+                let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                match backend.compute_file_hashes(&p) {
+                    Ok((md5, sha256)) => {
+                        self.info_dialog = Some(InfoDialog {
+                            title: format!("校验和 · {fname}"),
+                            rows: vec![
+                                ("MD5".into(), md5),
+                                ("SHA-256".into(), sha256),
+                            ],
+                        });
+                    }
+                    Err(e) => self.toast = Some(format!("计算校验和失败: {e}")),
+                }
+            }
+            Action::CloseInfoDialog => {
+                self.info_dialog = None;
+            }
+            Action::ExtractZip(p) => {
+                self.file_selected = None;
+                match backend.extract_zip(&p) {
+                    Ok(msg) => self.toast = Some(msg),
+                    Err(e) => self.toast = Some(format!("解压失败: {e}")),
+                }
+            }
+            Action::SetFileSort(mode) => {
+                if self.file_sort == mode {
+                    self.file_sort_desc = !self.file_sort_desc;
+                } else {
+                    self.file_sort = mode;
+                    self.file_sort_desc = false;
+                }
+                self.scroll_y = 0.0;
             }
             Action::QueueAdd(p) => {
                 self.file_selected = None;
@@ -809,22 +1086,78 @@ impl App {
             Action::QueueFlashAll => {
                 if !self.flash_queue.is_empty() {
                     let cnt = self.flash_queue.len();
-                    self.logs = vec![format!("[Meridian] 准备连续刷入 {cnt} 个队列包...")];
-                    self.pending_flash_queue = std::mem::take(&mut self.flash_queue);
-                    self.toast = Some(format!("正在连续刷入 {cnt} 个包..."));
+                    let queue = std::mem::take(&mut self.flash_queue);
+                    self.enter_flash_console(
+                        format!("队列连刷 ({cnt} 个包)"),
+                        vec![format!("[Meridian] 准备连续刷入 {cnt} 个队列包...")],
+                        false,
+                    );
+                    self.pending_flash_queue = queue;
                 }
             }
-            Action::SelectImgTarget(p, part) => {
+            Action::OpenImgPicker(p) => {
                 self.file_selected = None;
-                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                self.logs = vec![format!("[Meridian] 准备刷入镜像 {name} -> {part}...")];
-                self.pending_flash_img = Some((p, part.clone()));
-                self.page = Page::Install;
-                self.toast = Some(format!("正在刷入 {part}..."));
+                let parts = backend.flashable_partitions();
+                let guessed = Self::guess_img_partition(&p, &parts);
+                self.img_picker = Some(ImgPickerState {
+                    path: p,
+                    selected_part: guessed,
+                    slot_mode: "current".into(),
+                });
+            }
+            Action::ImgPickerSelectPart(part) => {
+                if let Some(pk) = &mut self.img_picker {
+                    pk.selected_part = part;
+                }
+            }
+            Action::ImgPickerSelectSlot(slot) => {
+                if let Some(pk) = &mut self.img_picker {
+                    pk.slot_mode = slot;
+                }
+            }
+            Action::ImgPickerCancel => {
+                self.img_picker = None;
+            }
+            Action::ImgPickerConfirm => {
+                if let Some(pk) = self.img_picker.take() {
+                    let name = pk.path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let slot_label = match pk.slot_mode.as_str() {
+                        "_a" => " [Slot A]",
+                        "_b" => " [Slot B]",
+                        "both" => " [Slot A+B]",
+                        _ => "",
+                    };
+                    self.enter_flash_console(
+                        format!("刷入镜像 -> {}{}", pk.selected_part, slot_label),
+                        vec![format!("[Meridian] 准备刷入镜像 {name} -> {}{}...", pk.selected_part, slot_label)],
+                        false,
+                    );
+                    self.pending_flash_img = Some((pk.path, pk.selected_part, pk.slot_mode));
+                }
+            }
+            Action::CancelSideload => {
+                if self.flash_running && self.flash_is_sideload {
+                    self.flash_cancel_requested = true;
+                    self.flash_logs.push("[Sideload] 正在取消 minadbd 并恢复 ADB...".into());
+                    self.toast = Some("正在取消 ADB Sideload...".into());
+                }
             }
             Action::FsckPartition(mp) => match backend.fsck_partition(&mp) {
-                Ok(msg) => self.toast = Some(msg),
-                Err(e) => self.toast = Some(format!("检查失败: {e}")),
+                Ok(msg) => {
+                    self.fsck_results.push(format!("[OK] {msg}"));
+                    if self.fsck_results.len() > 20 {
+                        self.fsck_results.remove(0);
+                    }
+                    self.toast = Some(msg);
+                }
+                Err(e) => {
+                    let msg = format!("[ERR] {mp}: {e}");
+                    self.fsck_results.push(msg);
+                    if self.fsck_results.len() > 20 {
+                        self.fsck_results.remove(0);
+                    }
+                    self.toast = Some(format!("检查失败: {e}"));
+                }
             },
             Action::ToggleBackupCompress => {
                 self.backup_compress = !self.backup_compress;
@@ -897,12 +1230,15 @@ impl App {
                 }
             }
             Action::StartAdbSideload => {
-                self.logs = vec![
-                    "[Meridian] 正在启动 ADB Sideload...".into(),
-                    "请在电脑端执行: adb sideload <刷机包.zip>".into(),
-                ];
+                self.enter_flash_console(
+                    "ADB Sideload 线刷".into(),
+                    vec![
+                        "[Meridian] 正在启动 ADB Sideload...".into(),
+                        "请在电脑端执行: adb sideload <刷机包.zip>".into(),
+                    ],
+                    true,
+                );
                 self.pending_sideload = true;
-                self.toast = Some("已进入 ADB Sideload 模式".into());
             }
             Action::SwitchSlot(slot) => match backend.set_active_slot(&slot) {
                 Ok(msg) => self.toast = Some(msg),
@@ -923,9 +1259,7 @@ impl App {
             Action::WifiSelect(ssid) => {
                 self.wifi_selected_ssid = Some(ssid.clone());
                 self.wifi_password.clear();
-                self.wifi_shift_mode = 0;
-                self.wifi_shift_tap_at = None;
-                self.wifi_kb_symbols = false;
+                self.kb.reset();
                 let nets = backend.wifi_cached_networks();
                 let secured = nets
                     .iter()
@@ -945,47 +1279,41 @@ impl App {
             Action::WifiCancelSelect => {
                 self.wifi_selected_ssid = None;
                 self.wifi_password.clear();
-                self.wifi_shift_mode = 0;
-                self.wifi_kb_symbols = false;
+                self.kb.reset();
             }
-            Action::WifiKey(s) => {
-                if self.wifi_password.len() < 64 {
-                    self.wifi_password.push_str(s);
-                    if self.wifi_shift_mode == 1 && !self.wifi_kb_symbols {
-                        self.wifi_shift_mode = 0;
+            Action::KbChar(s) => {
+                if let Some(modal) = &mut self.text_modal {
+                    if modal.text.len() < 128 {
+                        modal.text.push_str(s);
+                        self.kb.on_char_inserted();
                     }
+                } else if self.wifi_selected_ssid.is_some() {
+                    if self.wifi_password.len() < 64 {
+                        self.wifi_password.push_str(s);
+                        self.kb.on_char_inserted();
+                    }
+                } else if self.page == Page::Terminal && self.term_input.len() < 256 {
+                    self.term_input.push_str(s);
+                    self.kb.on_char_inserted();
                 }
             }
-            Action::WifiBackspace => {
-                self.wifi_password.pop();
-            }
-            Action::WifiToggleShift => {
-                let now = std::time::Instant::now();
-                match self.wifi_shift_mode {
-                    0 => {
-                        self.wifi_shift_mode = 1;
-                        self.wifi_shift_tap_at = Some(now);
-                    }
-                    1 => {
-                        if self
-                            .wifi_shift_tap_at
-                            .map(|t| t.elapsed() <= std::time::Duration::from_millis(400))
-                            .unwrap_or(false)
-                        {
-                            self.wifi_shift_mode = 2; // Double-tap -> Caps Lock (iOS style)
-                        } else {
-                            self.wifi_shift_mode = 0;
-                        }
-                        self.wifi_shift_tap_at = None;
-                    }
-                    _ => {
-                        self.wifi_shift_mode = 0;
-                        self.wifi_shift_tap_at = None;
-                    }
+            Action::KbBackspace => {
+                if let Some(modal) = &mut self.text_modal {
+                    modal.text.pop();
+                } else if self.wifi_selected_ssid.is_some() {
+                    self.wifi_password.pop();
+                } else if self.page == Page::Terminal {
+                    self.term_input.pop();
                 }
             }
-            Action::WifiToggleSymbols => {
-                self.wifi_kb_symbols = !self.wifi_kb_symbols;
+            Action::KbShift => {
+                self.kb.tap_shift();
+            }
+            Action::KbToggleSymMain => {
+                self.kb.toggle_symbols_main();
+            }
+            Action::KbToggleSymPage => {
+                self.kb.toggle_symbols_page();
             }
             Action::Noop => {}
             Action::WifiConnect => {
@@ -995,8 +1323,7 @@ impl App {
                         Ok(msg) => {
                             self.wifi_selected_ssid = None;
                             self.wifi_password.clear();
-                            self.wifi_shift_mode = 0;
-                            self.wifi_kb_symbols = false;
+                            self.kb.reset();
                             self.toast = Some(msg);
                         }
                         Err(e) => self.toast = Some(format!("连接失败: {e}")),
@@ -1007,47 +1334,49 @@ impl App {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("恢复失败: {e}")),
             },
-            Action::TermKey(s) => {
-                if self.term_input.len() < 96 {
-                    self.term_input.push_str(s);
-                }
-            }
-            Action::TermBackspace => {
-                self.term_input.pop();
-            }
             Action::TermExec => {
                 let cmd = self.term_input.trim().to_string();
                 self.term_input.clear();
-                if cmd == "clear" {
-                    self.term_lines.clear();
-                } else if !cmd.is_empty() {
-                    match backend.run_shell(&cmd) {
-                        Ok(lines) => {
-                            self.term_lines.extend(lines);
-                            if self.term_lines.len() > 80 {
-                                let drain = self.term_lines.len() - 80;
-                                self.term_lines.drain(0..drain);
-                            }
+                self.term_hist_idx = None;
+                self.term_scroll_offset = 0.0;
+                if !cmd.is_empty() {
+                    if self.term_history.last().map(|s| s.as_str()) != Some(cmd.as_str()) {
+                        self.term_history.push(cmd.clone());
+                        if self.term_history.len() > 100 {
+                            self.term_history.remove(0);
                         }
-                        Err(e) => self.term_lines.push(format!("ERR: {e}")),
                     }
+                    self.exec_terminal_command(&cmd, backend);
                 }
             }
             Action::TermQuickCmd(cmd) => {
-                if cmd == "clear" {
-                    self.term_lines.clear();
-                } else {
-                    match backend.run_shell(cmd) {
-                        Ok(lines) => {
-                            self.term_lines.extend(lines);
-                            if self.term_lines.len() > 80 {
-                                let drain = self.term_lines.len() - 80;
-                                self.term_lines.drain(0..drain);
-                            }
-                        }
-                        Err(e) => self.term_lines.push(format!("ERR: {e}")),
+                self.term_scroll_offset = 0.0;
+                self.exec_terminal_command(cmd, backend);
+            }
+            Action::TermHistoryPrev => {
+                if !self.term_history.is_empty() {
+                    let next_idx = match self.term_hist_idx {
+                        None => self.term_history.len() - 1,
+                        Some(0) => 0,
+                        Some(i) => i - 1,
+                    };
+                    self.term_hist_idx = Some(next_idx);
+                    self.term_input = self.term_history[next_idx].clone();
+                }
+            }
+            Action::TermHistoryNext => {
+                if let Some(i) = self.term_hist_idx {
+                    if i + 1 < self.term_history.len() {
+                        self.term_hist_idx = Some(i + 1);
+                        self.term_input = self.term_history[i + 1].clone();
+                    } else {
+                        self.term_hist_idx = None;
+                        self.term_input.clear();
                     }
                 }
+            }
+            Action::TermTabComplete => {
+                self.term_tab_complete(backend);
             }
             Action::ToggleMount(mp) => match backend.toggle_mount(&mp) {
                 Ok(m) => self.toast = Some(format!("{} {}", mp, if m { "已挂载" } else { "已卸载" })),
@@ -1055,14 +1384,31 @@ impl App {
             },
             Action::FlashFile(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                self.logs = vec![format!("[Meridian] 正在准备刷入 {name}...")];
+                self.enter_flash_console(
+                    format!("刷入 {name}"),
+                    vec![format!("[Meridian] 正在准备刷入 {name}...")],
+                    false,
+                );
                 self.pending_flash = Some(path);
-                self.toast = Some(format!("正在刷入: {name}"));
             }
             Action::Wipe(target) => match backend.wipe_target(&target) {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("清除失败: {e}")),
             },
+            Action::ToggleAdvWipe(target) => {
+                if let Some(pos) = self.adv_wipe_selected.iter().position(|x| x == &target) {
+                    self.adv_wipe_selected.remove(pos);
+                } else {
+                    self.adv_wipe_selected.push(target);
+                }
+            }
+            Action::ExecuteAdvWipe => {
+                let targets = self.adv_wipe_selected.clone();
+                match backend.wipe_targets_multi(&targets) {
+                    Ok(msg) => self.toast = Some(msg),
+                    Err(e) => self.toast = Some(format!("高级清除失败: {e}")),
+                }
+            }
             Action::Reboot(target) => match backend.reboot(target) {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("重启失败: {e}")),
@@ -1177,17 +1523,26 @@ impl App {
                 self.file_multi_select = false;
                 self.toast = Some(format!("已批量删除 {ok} 项"));
             }
-            Action::RenameFileBak(p) => {
-                self.file_selected = None;
-                let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                let new_name = if let Some(stripped) = fname.strip_suffix(".bak") {
-                    stripped.to_string()
+            Action::CopyCheckedFiles => {
+                if self.file_checked.is_empty() {
+                    self.toast = Some("请先勾选文件".into());
                 } else {
-                    format!("{fname}.bak")
-                };
-                match backend.rename_path(&p, &new_name) {
-                    Ok(msg) => self.toast = Some(msg),
-                    Err(e) => self.toast = Some(format!("重命名失败: {e}")),
+                    let n = self.file_checked.len();
+                    self.file_clipboard = std::mem::take(&mut self.file_checked);
+                    self.file_clipboard_move = false;
+                    self.file_multi_select = false;
+                    self.toast = Some(format!("已复制 {n} 项，进入目标目录点击粘贴"));
+                }
+            }
+            Action::MoveCheckedFiles => {
+                if self.file_checked.is_empty() {
+                    self.toast = Some("请先勾选文件".into());
+                } else {
+                    let n = self.file_checked.len();
+                    self.file_clipboard = std::mem::take(&mut self.file_checked);
+                    self.file_clipboard_move = true;
+                    self.file_multi_select = false;
+                    self.toast = Some(format!("已剪切 {n} 项，进入目标目录点击粘贴"));
                 }
             }
             Action::SetLogFilter(flt) => {
@@ -1214,6 +1569,232 @@ impl App {
             }
             Action::ConfirmDialog | Action::CancelDialog => {}
             Action::DismissToast => self.toast = None,
+        }
+    }
+
+    fn enter_flash_console(&mut self, title: String, initial_logs: Vec<String>, is_sideload: bool) {
+        if self.page != Page::FlashConsole {
+            self.start_page_transition(1);
+            self.page_stack.push(self.page.clone());
+            self.page_scroll_stack.push(self.scroll_y);
+            if !self.prev_frame_buf.is_empty() {
+                if self.page_snap_stack.len() >= 4 {
+                    self.page_snap_stack.remove(0);
+                }
+                self.page_snap_stack.push(self.prev_frame_buf.clone());
+            }
+        }
+        self.page = Page::FlashConsole;
+        self.scroll_y = 0.0;
+        self.scroll_vel = 0.0;
+        self.flash_title = title;
+        self.flash_logs = initial_logs.clone();
+        self.logs = initial_logs;
+        self.flash_log_scroll_offset = 0.0;
+        self.flash_running = true;
+        self.flash_is_sideload = is_sideload;
+        self.flash_cancel_requested = false;
+        self.flash_progress = if is_sideload { None } else { Some(0.0) };
+        self.flash_started_at = Some(std::time::Instant::now());
+        self.flash_elapsed_secs = 0;
+        self.flash_finished_ok = None;
+        self.toast = None;
+    }
+
+    fn guess_img_partition(path: &Path, parts: &[meridian_core::FlashablePartition]) -> String {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let priority = [
+            "vendor_kernel_boot",
+            "vendor_boot",
+            "init_boot",
+            "vbmeta_system",
+            "vbmeta_vendor",
+            "vbmeta",
+            "recovery",
+            "boot",
+            "dtbo",
+            "super",
+            "optics",
+            "prism",
+            "modem",
+        ];
+        for cand in priority {
+            if fname.contains(cand) && parts.iter().any(|p| p.name == cand) {
+                return cand.to_string();
+            }
+        }
+        parts.first().map(|p| p.name.clone()).unwrap_or_else(|| "boot".into())
+    }
+
+    pub fn normalize_posix_path(base: &Path, input: &str) -> PathBuf {
+        let raw = if input.starts_with('/') {
+            PathBuf::from(input)
+        } else {
+            base.join(input)
+        };
+        let mut out = PathBuf::from("/");
+        for comp in raw.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                    if out.as_os_str().is_empty() {
+                        out.push("/");
+                    }
+                }
+                Component::Normal(seg) => out.push(seg),
+                Component::Prefix(_) => {}
+            }
+        }
+        if out.as_os_str().is_empty() {
+            PathBuf::from("/")
+        } else {
+            out
+        }
+    }
+
+    fn truncate_with_ellipsis(c: &Canvas, text: &str, max_w: f32, size_px: f32, bold: bool) -> String {
+        if c.measure_text(text, size_px, bold) <= max_w {
+            return text.to_string();
+        }
+        let ell_w = c.measure_text("…", size_px, bold);
+        let budget = (max_w - ell_w).max(0.0);
+        let mut out = String::new();
+        for ch in text.chars() {
+            let mut next = out.clone();
+            next.push(ch);
+            if c.measure_text(&next, size_px, bold) > budget {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+
+    fn push_term_line(&mut self, line: String) {
+        self.term_lines.push(line);
+        if self.term_lines.len() > 500 {
+            let drain = self.term_lines.len() - 500;
+            self.term_lines.drain(0..drain);
+        }
+    }
+
+    fn term_prompt_prefix(&self) -> String {
+        let s = self.term_cwd.to_string_lossy();
+        if s.len() <= 20 {
+            format!("{s} $ ")
+        } else {
+            let tail: String = s.chars().rev().take(17).collect::<String>().chars().rev().collect();
+            format!("...{tail} $ ")
+        }
+    }
+
+    pub fn exec_terminal_command(&mut self, cmd: &str, backend: &mut dyn PlatformBackend) {
+        let prompt = format!("{}{}", self.term_prompt_prefix(), cmd);
+        self.push_term_line(prompt);
+        if cmd == "clear" {
+            self.term_lines.clear();
+            return;
+        }
+        // Built-in `cd` handling to maintain persistent `term_cwd`
+        if cmd == "cd" || cmd.starts_with("cd ") {
+            let arg = cmd.strip_prefix("cd").unwrap_or("").trim();
+            let target = if arg.is_empty() || arg == "~" {
+                PathBuf::from("/sdcard")
+            } else if arg == "-" {
+                self.term_prev_cwd.clone()
+            } else if let Some(rest) = arg.strip_prefix("~/") {
+                Self::normalize_posix_path(Path::new("/sdcard"), rest)
+            } else {
+                Self::normalize_posix_path(&self.term_cwd, arg)
+            };
+            // Verify directory exists via backend.list_dir (works on Android & Mock)
+            if backend.list_dir(&target).is_ok() {
+                self.term_prev_cwd = self.term_cwd.clone();
+                self.term_cwd = target;
+            } else {
+                self.push_term_line(format!("cd: {}: No such directory", target.display()));
+            }
+            return;
+        }
+        if cmd == "pwd" {
+            let cwd = self.term_cwd.display().to_string();
+            self.push_term_line(cwd);
+            return;
+        }
+        match backend.run_shell_in_dir(&self.term_cwd, cmd) {
+            Ok(lines) => {
+                for l in lines {
+                    self.push_term_line(l);
+                }
+            }
+            Err(e) => self.push_term_line(format!("ERR: {e}")),
+        }
+    }
+
+    pub fn term_tab_complete(&mut self, backend: &dyn PlatformBackend) {
+        let input = self.term_input.clone();
+        let split_at = input
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let token = &input[split_at..];
+        let (dir_prefix, name_prefix) = match token.rfind('/') {
+            Some(slash) => (&token[..=slash], &token[slash + 1..]),
+            None => ("", token),
+        };
+        let search_dir = if dir_prefix.is_empty() {
+            self.term_cwd.clone()
+        } else {
+            Self::normalize_posix_path(&self.term_cwd, dir_prefix)
+        };
+        let Ok(entries) = backend.list_dir(&search_dir) else {
+            return;
+        };
+        let matches: Vec<_> = entries
+            .into_iter()
+            .filter(|e| e.name.starts_with(name_prefix))
+            .collect();
+        if matches.is_empty() {
+            return;
+        }
+        if matches.len() == 1 {
+            let m = &matches[0];
+            let suffix = if m.is_dir { "/" } else { "" };
+            self.term_input.truncate(split_at);
+            self.term_input.push_str(dir_prefix);
+            self.term_input.push_str(&m.name);
+            self.term_input.push_str(suffix);
+        } else {
+            // Longest common prefix among matches
+            let first = matches[0].name.as_bytes();
+            let mut lcp_len = first.len();
+            for m in &matches[1..] {
+                let b = m.name.as_bytes();
+                let common = first.iter().zip(b.iter()).take_while(|(a, c)| a == c).count();
+                lcp_len = lcp_len.min(common);
+            }
+            while lcp_len > 0 && !matches[0].name.is_char_boundary(lcp_len) {
+                lcp_len -= 1;
+            }
+            let lcp = &matches[0].name[..lcp_len];
+            if lcp.len() > name_prefix.len() {
+                self.term_input.truncate(split_at);
+                self.term_input.push_str(dir_prefix);
+                self.term_input.push_str(lcp);
+            } else {
+                let names: Vec<String> = matches
+                    .iter()
+                    .take(12)
+                    .map(|m| if m.is_dir { format!("{}/", m.name) } else { m.name.clone() })
+                    .collect();
+                self.push_term_line(names.join("  "));
+            }
         }
     }
 
@@ -1387,6 +1968,15 @@ impl App {
         }
 
         if !self.gesture_fired && dy.abs() > 0.5 {
+            if self.page == Page::Terminal {
+                // Dragging down (+dy) scrolls back into older history (increases offset from bottom)
+                self.term_scroll_offset = (self.term_scroll_offset + dy).clamp(0.0, self.term_max_scroll);
+                return true;
+            }
+            if self.page == Page::FlashConsole {
+                self.flash_log_scroll_offset = (self.flash_log_scroll_offset + dy).clamp(0.0, self.flash_log_max_scroll);
+                return true;
+            }
             self.on_scroll(dy);
             return true;
         }
@@ -1482,7 +2072,8 @@ impl App {
         let scroll_moving = self.scroll_vel.abs() >= 0.8;
         let page_moving = self.page_trans_dir != 0;
         let wifi_spinning = self.page == Page::Wifi && (self.wifi_is_busy || self.wifi_ptr_pull > 0.01);
-        qp_moving || lock_moving || edge_moving || scroll_moving || page_moving || wifi_spinning || self.page == Page::Splash
+        let flash_indeterminate = self.page == Page::FlashConsole && self.flash_running && self.flash_progress.is_none();
+        qp_moving || lock_moving || edge_moving || scroll_moving || page_moving || wifi_spinning || flash_indeterminate || self.page == Page::Splash
     }
 
     pub fn tick_animation(&mut self, dt_secs: f32) -> bool {
@@ -1570,6 +2161,12 @@ impl App {
                     changed = true;
                 }
             }
+        }
+
+        // Indeterminate progress bar glide on FlashConsole (e.g. waiting for ADB Sideload)
+        if self.page == Page::FlashConsole && self.flash_running && self.flash_progress.is_none() {
+            self.flash_anim_phase = (self.flash_anim_phase + dt * 0.85) % 1.0;
+            changed = true;
         }
 
         // Smooth 120Hz One UI 9 Page Push/Pop transition (300ms quartic ease-out, zero Frame-0 dt jump!)
@@ -1750,11 +2347,32 @@ impl App {
     }
 
     fn navigate_back(&mut self, backend: &mut dyn PlatformBackend) {
+        if self.text_modal.is_some() {
+            self.text_modal = None;
+            self.kb.reset();
+            return;
+        }
+        if self.info_dialog.is_some() {
+            self.info_dialog = None;
+            return;
+        }
+        if self.img_picker.is_some() {
+            self.img_picker = None;
+            return;
+        }
         if self.page == Page::Wifi && self.wifi_selected_ssid.is_some() {
             self.wifi_selected_ssid = None;
             self.wifi_password.clear();
-            self.wifi_shift_mode = 0;
-            self.wifi_kb_symbols = false;
+            self.kb.reset();
+            return;
+        }
+        if self.page == Page::FlashConsole && self.flash_running {
+            if self.flash_is_sideload {
+                self.flash_cancel_requested = true;
+                self.toast = Some("正在取消 ADB Sideload...".into());
+            } else {
+                self.toast = Some("正在刷入分区，请勿中断".into());
+            }
             return;
         }
         if self.page == Page::Fastbootd {
@@ -2169,10 +2787,13 @@ impl App {
                 Page::Splash => unreachable!(),
                 Page::Home => self.render_home(&mut c, &pal, &info, backend),
                 Page::Install => self.render_install(&mut c, &pal, backend),
+                Page::FlashConsole => self.render_flash_console(&mut c, &pal),
                 Page::Files => self.render_files(&mut c, &pal, backend),
                 Page::TextViewer => self.render_text_viewer(&mut c, &pal),
                 Page::Wipe => self.render_wipe(&mut c, &pal),
+                Page::AdvancedWipe => self.render_advanced_wipe(&mut c, &pal),
                 Page::Mount => self.render_mount(&mut c, &pal, backend),
+                Page::Fsck => self.render_fsck(&mut c, &pal, backend),
                 Page::Tools => self.render_tools(&mut c, &pal, &info, backend),
                 Page::Terminal => self.render_terminal(&mut c, &pal),
                 Page::Avb => self.render_avb(&mut c, &pal, backend),
@@ -2297,6 +2918,18 @@ impl App {
 
         if let Some(sel_path) = self.file_selected.clone() {
             self.render_file_action_sheet(&mut c, &pal, &sel_path);
+        }
+
+        if let Some(pk) = self.img_picker.clone() {
+            self.render_img_picker(&mut c, &pal, &pk, backend);
+        }
+
+        if let Some(info_dlg) = self.info_dialog.clone() {
+            self.render_info_dialog(&mut c, &pal, &info_dlg);
+        }
+
+        if let Some(modal) = self.text_modal.clone() {
+            self.render_text_input_modal(&mut c, &pal, &modal);
         }
 
         if let Some(dlg) = self.confirm_dialog.clone() {
@@ -3744,7 +4377,7 @@ impl App {
             &[
                 (IconKind::Shield, Color::from_rgba8(16, 185, 129, 255), "AVB / VBMeta", &info.avb_status, Action::Navigate(Page::Avb)),
                 (IconKind::Shield, Color::from_rgba8(139, 92, 246, 255), "SELinux 模式", &info.selinux_mode, Action::ToggleSelinux),
-                (IconKind::Mount, Color::from_rgba8(245, 158, 11, 255), "文件系统检测", "", Action::Navigate(Page::Terminal)),
+                (IconKind::Mount, Color::from_rgba8(245, 158, 11, 255), "文件系统检测", "", Action::Navigate(Page::Fsck)),
                 (IconKind::Install, Color::from_rgba8(236, 72, 153, 255), "导出诊断日志", "", Action::ExportLogs),
                 (IconKind::Shield, Color::from_rgba8(14, 165, 233, 255), "导出 Recovery 镜像", "", Action::ExportCurrentRecovery),
             ],
@@ -3774,118 +4407,138 @@ impl App {
 
     fn render_terminal(&mut self, c: &mut Canvas, pal: &Palette) {
         let w = c.pixmap.width() as f32;
-        let h = c.pixmap.height() as f32;
-        let pad = c.dp(14.0);
+        let pad = c.dp(12.0);
         let cw = w - pad * 2.0;
 
-        // Console output card (dark terminal surface for crisp legibility)
-        let term_y = c.dp(92.0);
-        let kb_total_h = c.dp(258.0);
-        let term_h = (h - term_y - kb_total_h - c.dp(24.0)).max(c.dp(160.0));
-        c.fill_round_rect(pad, term_y, cw, term_h, c.dp(20.0), Color::from_rgba8(16, 18, 22, 255));
+        // Reserve space for docked unified keyboard + Shell quick control bar
+        let kb_h = keyboard_height_px(c);
+        let bar_h = c.dp(34.0);
+        let gap_y = c.dp(8.0);
+        let bar_y = c.pixmap.height() as f32 - kb_h - bar_h - gap_y;
 
-        let line_h = c.dp(17.5);
-        let max_lines = ((term_h - c.dp(44.0)) / line_h).floor().max(1.0) as usize;
-        let start = self.term_lines.len().saturating_sub(max_lines);
-        for (i, line) in self.term_lines[start..].iter().enumerate() {
-            let trimmed: String = line.chars().take(46).collect();
-            c.draw_text(
-                &trimmed,
-                pad + c.dp(12.0),
-                term_y + c.dp(10.0) + i as f32 * line_h,
-                c.dp(11.5),
-                Color::from_rgba8(220, 232, 245, 255),
-                false,
+        // Console output card (dark terminal surface with wrapped scrollable history)
+        let term_y = c.dp(90.0);
+        let term_h = (bar_y - term_y - c.dp(10.0)).max(c.dp(140.0));
+        let term_r = c.dp(if self.is_hyperos() { 20.0 } else { 18.0 });
+        self.fill_surface(c, pad, term_y, cw, term_h, term_r, Color::from_rgba8(15, 17, 22, 255));
+
+        let text_size = c.dp(11.6);
+        let line_h = c.dp(17.0);
+        let text_pad_x = c.dp(12.0);
+        let text_max_w = cw - text_pad_x * 2.0 - c.dp(6.0);
+        let prompt_area_h = c.dp(34.0);
+        let view_top = term_y + c.dp(10.0);
+        let view_h = (term_h - prompt_area_h - c.dp(14.0)).max(line_h);
+
+        // Wrap all terminal lines dynamically to console width (no 46-char truncation!)
+        let mut wrapped: Vec<String> = Vec::with_capacity(self.term_lines.len() * 2);
+        for raw in &self.term_lines {
+            for seg in c.wrap_text(raw, text_max_w, text_size, false) {
+                wrapped.push(seg);
+            }
+        }
+        let total_content_h = wrapped.len() as f32 * line_h;
+        self.term_max_scroll = (total_content_h - view_h).max(0.0);
+        self.term_scroll_offset = self.term_scroll_offset.clamp(0.0, self.term_max_scroll);
+
+        // Bottom-anchored viewport offset (offset 0.0 = pinned to newest output)
+        let top_px = (total_content_h - view_h - self.term_scroll_offset).max(0.0);
+        let first_idx = (top_px / line_h).floor() as usize;
+        let max_vis = (view_h / line_h).ceil() as usize + 1;
+        let end_idx = (first_idx + max_vis).min(wrapped.len());
+
+        for idx in first_idx..end_idx {
+            let ly = view_top + (idx as f32 * line_h - top_px);
+            if ly < view_top - c.dp(2.0) || ly + line_h > view_top + view_h + c.dp(4.0) {
+                continue;
+            }
+            let line = &wrapped[idx];
+            let col = if line.starts_with('!') || line.starts_with("ERR:") || line.starts_with("cd:") {
+                Color::from_rgba8(248, 113, 113, 255)
+            } else if line.contains(" $ ") {
+                Color::from_rgba8(125, 211, 252, 255)
+            } else {
+                Color::from_rgba8(224, 232, 242, 255)
+            };
+            c.draw_text(line, pad + text_pad_x, ly, text_size, col, false);
+        }
+
+        // Subtle scrollbar indicator inside console right edge when scrollable
+        if self.term_max_scroll > 1.0 {
+            let track_h = view_h;
+            let thumb_h = ((view_h / total_content_h) * track_h).clamp(c.dp(22.0), track_h);
+            let scroll_frac = 1.0 - (self.term_scroll_offset / self.term_max_scroll);
+            let thumb_y = view_top + scroll_frac * (track_h - thumb_h);
+            c.fill_round_rect(
+                pad + cw - c.dp(6.0),
+                thumb_y,
+                c.dp(3.0),
+                thumb_h,
+                c.dp(1.5),
+                Color::from_rgba8(148, 163, 184, 150),
             );
         }
-        // Prompt input line inside console bottom
-        let prompt_y = term_y + term_h - c.dp(28.0);
+
+        // Prompt divider + live CWD prompt input line at console bottom
+        let prompt_div_y = term_y + term_h - prompt_area_h;
+        c.fill_round_rect(pad + c.dp(10.0), prompt_div_y, cw - c.dp(20.0), 1.0, 0.0, Color::from_rgba8(42, 48, 60, 255));
+        let prompt_str = format!("{}{}|", self.term_prompt_prefix(), self.term_input);
+        let prompt_lines = c.wrap_text(&prompt_str, text_max_w, c.dp(12.2), true);
+        let visible_prompt = prompt_lines.last().map(|s| s.as_str()).unwrap_or(&prompt_str);
         c.draw_text(
-            &format!("$ {}_", self.term_input),
-            pad + c.dp(12.0),
-            prompt_y,
-            c.dp(12.5),
+            visible_prompt,
+            pad + text_pad_x,
+            prompt_div_y + c.dp(8.5),
+            c.dp(12.2),
             pal.accent,
             true,
         );
 
-        // Quick command chips row
-        let chip_y = term_y + term_h + c.dp(10.0);
-        let chip_h = c.dp(30.0);
-        let chips = ["ls /sdcard", "df -h", "mount", "uname -a", "clear"];
-        let chip_w = (cw - c.dp(20.0)) / chips.len() as f32;
-        for (i, cmd) in chips.iter().enumerate() {
-            let cx = pad + i as f32 * (chip_w + c.dp(5.0));
-            c.fill_round_rect(cx, chip_y, chip_w, chip_h, chip_h * 0.5, pal.card);
-            c.draw_text_centered(cmd, cx + chip_w * 0.5, chip_y + c.dp(8.0), c.dp(10.5), pal.text_primary, false);
+        // Top Shell quick control bar: Tab, ↑, ↓, _, /, -, *, |
+        let controls: [(&str, Action); 8] = [
+            ("Tab", Action::TermTabComplete),
+            ("↑", Action::TermHistoryPrev),
+            ("↓", Action::TermHistoryNext),
+            ("_", Action::KbChar("_")),
+            ("/", Action::KbChar("/")),
+            ("-", Action::KbChar("-")),
+            ("*", Action::KbChar("*")),
+            ("|", Action::KbChar("|")),
+        ];
+        let cgap = c.dp(4.0);
+        let ctrl_w = (cw - cgap * (controls.len() as f32 - 1.0)) / controls.len() as f32;
+        for (i, (lbl, act)) in controls.into_iter().enumerate() {
+            let cx = pad + i as f32 * (ctrl_w + cgap);
+            let is_nav = i < 3;
+            let bg = if is_nav { pal.card_alt } else { pal.card };
+            self.fill_surface(c, cx, bar_y, ctrl_w, bar_h, c.dp(10.0), bg);
+            c.draw_text_centered(
+                lbl,
+                cx + ctrl_w * 0.5,
+                bar_y + c.dp(9.0),
+                c.dp(if is_nav { 12.0 } else { 14.0 }),
+                pal.text_primary,
+                true,
+            );
             self.hitboxes.push(HitBox {
                 x: cx,
-                y: chip_y,
-                w: chip_w,
-                h: chip_h,
-                action: Action::TermQuickCmd(cmd),
+                y: bar_y,
+                w: ctrl_w,
+                h: bar_h,
+                action: act,
             });
         }
 
-        // Compact on-screen QWERTY keyboard
-        let rows: [&[&str]; 4] = [
-            &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-            &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-            &["a", "s", "d", "f", "g", "h", "j", "k", "l", "/"],
-            &["z", "x", "c", "v", "b", "n", "m", "-", ".", "DEL"],
-        ];
-        let kb_y0 = chip_y + chip_h + c.dp(10.0);
-        let key_h = c.dp(38.0);
-        let gap = c.dp(4.0);
-        for (r_idx, row) in rows.iter().enumerate() {
-            let ky = kb_y0 + r_idx as f32 * (key_h + gap);
-            let kw = (cw - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
-            for (c_idx, &key) in row.iter().enumerate() {
-                let kx = pad + c_idx as f32 * (kw + gap);
-                if key == "DEL" {
-                    c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), pal.card_alt);
-                    // Crisp vector backspace icon (avoids missing U+232B glyph box)
-                    let cx = kx + kw * 0.5;
-                    let cy = ky + key_h * 0.5;
-                    let hw = c.dp(7.5);
-                    let hh = c.dp(5.2);
-                    let st = c.dp(1.5);
-                    let col = pal.text_primary;
-                    // Left-pointing pentagon outline
-                    c.stroke_line(cx - hw, cy, cx - hw * 0.35, cy - hh, st, col);
-                    c.stroke_line(cx - hw * 0.35, cy - hh, cx + hw, cy - hh, st, col);
-                    c.stroke_line(cx + hw, cy - hh, cx + hw, cy + hh, st, col);
-                    c.stroke_line(cx + hw, cy + hh, cx - hw * 0.35, cy + hh, st, col);
-                    c.stroke_line(cx - hw * 0.35, cy + hh, cx - hw, cy, st, col);
-                    // Inner X
-                    let xoff = c.dp(2.3);
-                    let xcx = cx + c.dp(1.8);
-                    c.stroke_line(xcx - xoff, cy - xoff, xcx + xoff, cy + xoff, st, col);
-                    c.stroke_line(xcx + xoff, cy - xoff, xcx - xoff, cy + xoff, st, col);
-                } else {
-                    c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), pal.card);
-                    c.draw_text_centered(key, kx + kw * 0.5, ky + c.dp(11.0), c.dp(13.5), pal.text_primary, false);
-                }
-                let act = if key == "DEL" {
-                    Action::TermBackspace
-                } else {
-                    Action::TermKey(key)
-                };
-                self.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: act });
-            }
-        }
-        // Bottom space + execute row
-        let bot_y = kb_y0 + 4.0 * (key_h + gap);
-        let sp_w = cw * 0.68;
-        c.fill_round_rect(pad, bot_y, sp_w, key_h, c.dp(10.0), pal.card);
-        c.draw_text_centered("空格", pad + sp_w * 0.5, bot_y + c.dp(11.0), c.dp(13.0), pal.text_secondary, false);
-        self.hitboxes.push(HitBox { x: pad, y: bot_y, w: sp_w, h: key_h, action: Action::TermKey(" ") });
-
-        let ex_x = pad + sp_w + c.dp(8.0);
-        let ex_w = cw - sp_w - c.dp(8.0);
-        c.fill_round_rect(ex_x, bot_y, ex_w, key_h, c.dp(10.0), pal.accent);
-        c.draw_text_centered("执行", ex_x + ex_w * 0.5, bot_y + c.dp(11.0), c.dp(13.5), Color::WHITE, true);
-        self.hitboxes.push(HitBox { x: ex_x, y: bot_y, w: ex_w, h: key_h, action: Action::TermExec });
+        // Unified multi-page soft keyboard docked flush at bottom
+        render_soft_keyboard(
+            c,
+            pal,
+            self.skin,
+            &self.kb,
+            "执行",
+            &mut self.hitboxes,
+            Action::TermExec,
+        );
 
         self.render_sub_header_overlay(c, pal, "终端");
     }
@@ -3903,15 +4556,13 @@ impl App {
         if ext == "zip" {
             btns.push(("立即刷入", pal.accent, Action::FlashFile(path.clone())));
             btns.push(("加入队列", Color::from_rgba8(14, 165, 233, 255), Action::QueueAdd(path.clone())));
+            btns.push(("一键解压", Color::from_rgba8(99, 102, 241, 255), Action::ExtractZip(path.clone())));
         } else if ext == "img" {
-            btns.push(("刷入 boot", pal.accent, Action::SelectImgTarget(path.clone(), "boot".into())));
-            btns.push(("刷入 init_boot", pal.accent, Action::SelectImgTarget(path.clone(), "init_boot".into())));
-            btns.push(("刷入 recovery", pal.accent, Action::SelectImgTarget(path.clone(), "recovery".into())));
-            btns.push(("刷入 vendor_boot", pal.accent, Action::SelectImgTarget(path.clone(), "vendor_boot".into())));
+            btns.push(("选择分区刷入", pal.accent, Action::OpenImgPicker(path.clone())));
         }
         btns.push(("查看文本", Color::from_rgba8(16, 185, 129, 255), Action::ViewTextFile(path.clone())));
-        let ren_lbl = if name.ends_with(".bak") { "恢复原名" } else { "重命名 (.bak)" };
-        btns.push((ren_lbl, pal.card_alt, Action::RenameFileBak(path.clone())));
+        btns.push(("查看校验和", Color::from_rgba8(245, 158, 11, 255), Action::ComputeFileHash(path.clone())));
+        btns.push(("重命名", pal.card_alt, Action::OpenRenameModal(path.clone())));
         btns.push(("复制", pal.card_alt, Action::CopyFile(path.clone())));
         btns.push(("移动", pal.card_alt, Action::MoveFile(path.clone())));
         btns.push(("权限 0644", pal.card_alt, Action::ChmodFile(path.clone(), 0o644)));
@@ -3922,27 +4573,27 @@ impl App {
         let rows = (btns.len() + 1) / cols;
         let pad = c.dp(16.0);
         let cw = w - pad * 2.0;
-        let btn_h = c.dp(44.0);
-        let gap = c.dp(10.0);
-        let sheet_h = c.dp(96.0) + rows as f32 * (btn_h + gap);
-        let sy = h - sheet_h - c.dp(22.0);
+        let btn_h = c.dp(42.0);
+        let gap = c.dp(9.0);
+        let sheet_h = c.dp(92.0) + rows as f32 * (btn_h + gap);
+        let sy = h - sheet_h - c.dp(20.0);
         let r = c.dp(pal.card_radius_dp);
 
-        c.fill_round_rect(pad, sy, cw, sheet_h, r, pal.card);
-        self.hitboxes.push(HitBox { x: pad, y: sy, w: cw, h: sheet_h, action: Action::DismissToast });
+        self.fill_surface(c, pad, sy, cw, sheet_h, r, pal.card);
+        self.hitboxes.push(HitBox { x: pad, y: sy, w: cw, h: sheet_h, action: Action::Noop });
         let short_name: String = name.chars().take(28).collect();
-        c.draw_text(&short_name, pad + c.dp(20.0), sy + c.dp(20.0), c.dp(16.0), pal.text_primary, true);
-        c.draw_text(&path.display().to_string(), pad + c.dp(20.0), sy + c.dp(44.0), c.dp(11.0), pal.text_secondary, false);
+        c.draw_text(&short_name, pad + c.dp(20.0), sy + c.dp(18.0), c.dp(16.0), pal.text_primary, true);
+        c.draw_text(&path.display().to_string(), pad + c.dp(20.0), sy + c.dp(42.0), c.dp(11.0), pal.text_secondary, false);
 
         let bw = (cw - c.dp(40.0) - gap) * 0.5;
         for (i, (label, bg, act)) in btns.into_iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
             let bx = pad + c.dp(20.0) + col as f32 * (bw + gap);
-            let by = sy + c.dp(72.0) + row as f32 * (btn_h + gap);
+            let by = sy + c.dp(68.0) + row as f32 * (btn_h + gap);
             let fg = if bg == pal.card_alt { pal.text_primary } else { Color::WHITE };
-            c.fill_round_rect(bx, by, bw, btn_h, btn_h * 0.5, bg);
-            c.draw_text_centered(label, bx + bw * 0.5, by + c.dp(13.0), c.dp(13.5), fg, true);
+            self.fill_surface(c, bx, by, bw, btn_h, if self.is_hyperos() { c.dp(14.0) } else { btn_h * 0.5 }, bg);
+            c.draw_text_centered(label, bx + bw * 0.5, by + c.dp(12.5), c.dp(13.2), fg, true);
             self.hitboxes.push(HitBox { x: bx, y: by, w: bw, h: btn_h, action: act });
         }
     }
@@ -3950,6 +4601,7 @@ impl App {
     fn render_text_viewer(&mut self, c: &mut Canvas, pal: &Palette) {
         let mut y = self.sub_content_y(c);
         let pad = c.dp(14.0);
+        let screen_h = c.pixmap.height() as f32;
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
@@ -3960,31 +4612,43 @@ impl App {
         for (i, (lbl, flt)) in filters.iter().enumerate() {
             let px = pad + i as f32 * (pw + c.dp(6.0));
             let active = self.log_filter == *flt;
-            c.fill_round_rect(px, y, pw, ph, ph * 0.5, if active { pal.accent } else { pal.card });
+            self.fill_surface(c, px, y, pw, ph, ph * 0.5, if active { pal.accent } else { pal.card });
             c.draw_text_centered(lbl, px + pw * 0.5, y + c.dp(7.0), c.dp(11.5), if active { Color::WHITE } else { pal.text_primary }, active);
             self.hitboxes.push(HitBox { x: px, y, w: pw, h: ph, action: Action::SetLogFilter(flt) });
         }
         y += ph + c.dp(10.0);
 
-        let filtered: Vec<&String> = if self.log_filter.is_empty() {
-            self.text_viewer_lines.iter().collect()
-        } else {
-            let needle = self.log_filter.to_lowercase();
-            self.text_viewer_lines
-                .iter()
-                .filter(|l| l.to_lowercase().contains(&needle))
-                .collect()
-        };
-        let line_h = c.dp(19.0);
-        let total_lines = filtered.len().max(1);
+        let text_size = c.dp(11.6);
+        let max_text_w = cw - c.dp(28.0);
+        let mut wrapped_lines: Vec<String> = Vec::new();
+        let needle = self.log_filter.to_lowercase();
+        for raw in &self.text_viewer_lines {
+            if !needle.is_empty() && !raw.to_lowercase().contains(&needle) {
+                continue;
+            }
+            for seg in c.wrap_text(raw, max_text_w, text_size, false) {
+                wrapped_lines.push(seg);
+            }
+        }
+
+        let line_h = c.dp(18.5);
+        let total_lines = wrapped_lines.len().max(1);
         let card_h = c.dp(28.0) + total_lines as f32 * line_h;
-        c.fill_round_rect(pad, y, cw, card_h, r, pal.card);
-        if filtered.is_empty() {
+        // Clamp card backdrop draw height to visible screen slice so huge files stay fast
+        let draw_top = y.max(-c.dp(40.0));
+        let draw_bot = (y + card_h).min(screen_h + c.dp(40.0));
+        if draw_bot > draw_top {
+            self.fill_surface(c, pad, draw_top, cw, draw_bot - draw_top, r, pal.card);
+        }
+        if wrapped_lines.is_empty() {
             c.draw_text("(无匹配内容)", pad + c.dp(16.0), y + c.dp(16.0), c.dp(13.0), pal.text_secondary, false);
         } else {
-            for (i, line) in filtered.iter().enumerate() {
-                let s: String = line.chars().take(48).collect();
-                c.draw_text(&s, pad + c.dp(14.0), y + c.dp(14.0) + i as f32 * line_h, c.dp(11.8), pal.text_primary, false);
+            let text_y0 = y + c.dp(14.0);
+            let first = (((-text_y0).max(0.0)) / line_h).floor() as usize;
+            let last = ((((screen_h - text_y0).max(0.0)) / line_h).ceil() as usize + 1).min(wrapped_lines.len());
+            for i in first..last {
+                let ly = text_y0 + i as f32 * line_h;
+                c.draw_text(&wrapped_lines[i], pad + c.dp(14.0), ly, text_size, pal.text_primary, false);
             }
         }
         self.finish_scroll_bounds(c, y + card_h);
@@ -3999,6 +4663,7 @@ impl App {
     fn render_files(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
         let mut y = self.render_sub_header(c, pal, "文件管理器");
         let pad = c.dp(16.0);
+        let screen_h = c.pixmap.height() as f32;
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
@@ -4009,7 +4674,7 @@ impl App {
         for (i, (label, path)) in roots.iter().enumerate() {
             let px = pad + i as f32 * (pill_w + c.dp(6.0));
             let active = self.current_dir.to_string_lossy() == *path;
-            c.fill_round_rect(px, y, pill_w, pill_h, pill_h * 0.5, if active { pal.accent } else { pal.card });
+            self.fill_surface(c, px, y, pill_w, pill_h, pill_h * 0.5, if active { pal.accent } else { pal.card });
             c.draw_text_centered(label, px + pill_w * 0.5, y + c.dp(8.0), c.dp(11.5), if active { Color::WHITE } else { pal.text_primary }, active);
             self.hitboxes.push(HitBox {
                 x: px,
@@ -4019,89 +4684,165 @@ impl App {
                 action: Action::OpenDir(PathBuf::from(path)),
             });
         }
-        y += pill_h + c.dp(10.0);
+        y += pill_h + c.dp(8.0);
 
-        // Clipboard bar if a file is copied/cut
-        if let Some((ref clip_path, is_move)) = self.file_clipboard {
-            let cname = clip_path.file_name().unwrap_or_default().to_string_lossy();
-            let bar_h = c.dp(44.0);
-            c.fill_round_rect(pad, y, cw, bar_h, c.dp(18.0), pal.card);
-            let mode_s = if is_move { "移动" } else { "复制" };
-            let short_c: String = cname.chars().take(14).collect();
-            c.draw_text(&format!("剪贴板({mode_s}): {short_c}"), pad + c.dp(14.0), y + c.dp(14.0), c.dp(12.2), pal.text_primary, true);
-            let paste_w = c.dp(76.0);
-            let cancel_w = c.dp(48.0);
-            let px = pad + cw - paste_w - cancel_w - c.dp(14.0);
-            c.fill_round_rect(px, y + c.dp(7.0), paste_w, c.dp(30.0), c.dp(15.0), pal.accent);
-            c.draw_text_centered("粘贴至此", px + paste_w * 0.5, y + c.dp(14.0), c.dp(11.5), Color::WHITE, true);
-            self.hitboxes.push(HitBox { x: px, y, w: paste_w, h: bar_h, action: Action::PasteFile });
-            let cx = px + paste_w + c.dp(6.0);
-            c.fill_round_rect(cx, y + c.dp(7.0), cancel_w, c.dp(30.0), c.dp(15.0), pal.card_alt);
-            c.draw_text_centered("取消", cx + cancel_w * 0.5, y + c.dp(14.0), c.dp(11.5), pal.text_secondary, false);
-            self.hitboxes.push(HitBox { x: cx, y, w: cancel_w, h: bar_h, action: Action::ClearClipboard });
-            y += bar_h + c.dp(10.0);
+        // Sort bar (名称 / 大小 / 修改时间) + Multi-Select & New Folder buttons
+        let sort_items = [
+            ("名称", FileSortMode::Name),
+            ("大小", FileSortMode::Size),
+            ("时间", FileSortMode::Time),
+        ];
+        let sw = c.dp(56.0);
+        let sh = c.dp(26.0);
+        for (i, (lbl, mode)) in sort_items.iter().enumerate() {
+            let sx = pad + i as f32 * (sw + c.dp(5.0));
+            let active = self.file_sort == *mode;
+            let txt = if active {
+                format!("{}{}", lbl, if self.file_sort_desc { "↓" } else { "↑" })
+            } else {
+                (*lbl).to_string()
+            };
+            self.fill_surface(c, sx, y, sw, sh, sh * 0.5, if active { pal.accent } else { pal.card });
+            c.draw_text_centered(
+                &txt,
+                sx + sw * 0.5,
+                y + c.dp(6.0),
+                c.dp(11.0),
+                if active { Color::WHITE } else { pal.text_secondary },
+                active,
+            );
+            self.hitboxes.push(HitBox { x: sx, y: y - c.dp(2.0), w: sw, h: sh + c.dp(4.0), action: Action::SetFileSort(*mode) });
         }
-
-        // Current path + Multi-Select & New Folder buttons
-        c.draw_text(&format!("路径：{}", self.current_dir.display()), pad + c.dp(6.0), y + c.dp(4.0), c.dp(12.0), pal.text_secondary, false);
-        let nf_w = c.dp(68.0);
-        let ms_w = c.dp(50.0);
+        let nf_w = c.dp(64.0);
+        let ms_w = c.dp(48.0);
         let nf_x = pad + cw - nf_w;
         let ms_x = nf_x - ms_w - c.dp(6.0);
-        c.fill_round_rect(ms_x, y - c.dp(2.0), ms_w, c.dp(26.0), c.dp(13.0), if self.file_multi_select { pal.accent } else { pal.card });
+        self.fill_surface(c, ms_x, y, ms_w, sh, sh * 0.5, if self.file_multi_select { pal.accent } else { pal.card });
         c.draw_text_centered(
             if self.file_multi_select { "完成" } else { "多选" },
             ms_x + ms_w * 0.5,
-            y + c.dp(4.0),
+            y + c.dp(6.0),
             c.dp(11.0),
             if self.file_multi_select { Color::WHITE } else { pal.text_primary },
             true,
         );
-        self.hitboxes.push(HitBox { x: ms_x, y: y - c.dp(4.0), w: ms_w, h: c.dp(32.0), action: Action::ToggleFileMultiSelect });
-        c.fill_round_rect(nf_x, y - c.dp(2.0), nf_w, c.dp(26.0), c.dp(13.0), pal.card);
-        c.draw_text_centered("+ 新建", nf_x + nf_w * 0.5, y + c.dp(4.0), c.dp(11.0), pal.accent, true);
-        self.hitboxes.push(HitBox { x: nf_x, y: y - c.dp(4.0), w: nf_w, h: c.dp(32.0), action: Action::CreateNewFolder });
-        y += c.dp(30.0);
+        self.hitboxes.push(HitBox { x: ms_x, y: y - c.dp(2.0), w: ms_w, h: sh + c.dp(4.0), action: Action::ToggleFileMultiSelect });
+        self.fill_surface(c, nf_x, y, nf_w, sh, sh * 0.5, pal.card);
+        c.draw_text_centered("+ 新建", nf_x + nf_w * 0.5, y + c.dp(6.0), c.dp(11.0), pal.accent, true);
+        self.hitboxes.push(HitBox { x: nf_x, y: y - c.dp(2.0), w: nf_w, h: sh + c.dp(4.0), action: Action::OpenNewFolderModal });
+        y += sh + c.dp(8.0);
 
-        if self.file_multi_select {
-            let bh = c.dp(42.0);
-            c.fill_round_rect(pad, y, cw, bh, c.dp(18.0), pal.card);
-            c.draw_text(&format!("已勾选 {} 项", self.file_checked.len()), pad + c.dp(16.0), y + c.dp(13.0), c.dp(12.5), pal.text_primary, true);
-            let del_w = c.dp(82.0);
-            let dx = pad + cw - del_w - c.dp(8.0);
-            c.fill_round_rect(dx, y + c.dp(6.0), del_w, c.dp(30.0), c.dp(15.0), pal.danger);
-            c.draw_text_centered("批量删除", dx + del_w * 0.5, y + c.dp(13.0), c.dp(11.5), Color::WHITE, true);
-            self.hitboxes.push(HitBox { x: dx, y, w: del_w, h: bh, action: Action::DeleteCheckedFiles });
-            y += bh + c.dp(10.0);
+        // Clipboard bar if one or more files are copied/cut
+        if !self.file_clipboard.is_empty() {
+            let bar_h = c.dp(44.0);
+            self.fill_surface(c, pad, y, cw, bar_h, c.dp(18.0), pal.card);
+            let mode_s = if self.file_clipboard_move { "移动" } else { "复制" };
+            let summary = if self.file_clipboard.len() == 1 {
+                let cname = self.file_clipboard[0].file_name().unwrap_or_default().to_string_lossy();
+                let short_c: String = cname.chars().take(14).collect();
+                format!("剪贴板({mode_s}): {short_c}")
+            } else {
+                format!("剪贴板({mode_s} {} 项)", self.file_clipboard.len())
+            };
+            c.draw_text(&summary, pad + c.dp(14.0), y + c.dp(14.0), c.dp(12.2), pal.text_primary, true);
+            let paste_w = c.dp(74.0);
+            let cancel_w = c.dp(46.0);
+            let px = pad + cw - paste_w - cancel_w - c.dp(14.0);
+            self.fill_surface(c, px, y + c.dp(7.0), paste_w, c.dp(30.0), c.dp(15.0), pal.accent);
+            c.draw_text_centered("粘贴至此", px + paste_w * 0.5, y + c.dp(14.0), c.dp(11.5), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: px, y, w: paste_w, h: bar_h, action: Action::PasteFile });
+            let cx = px + paste_w + c.dp(6.0);
+            self.fill_surface(c, cx, y + c.dp(7.0), cancel_w, c.dp(30.0), c.dp(15.0), pal.card_alt);
+            c.draw_text_centered("取消", cx + cancel_w * 0.5, y + c.dp(14.0), c.dp(11.5), pal.text_secondary, false);
+            self.hitboxes.push(HitBox { x: cx, y, w: cancel_w, h: bar_h, action: Action::ClearClipboard });
+            y += bar_h + c.dp(8.0);
         }
 
-        let entries = backend.list_dir(&self.current_dir).unwrap_or_default();
+        // Multi-select batch action bar: Copy / Move / Delete
+        if self.file_multi_select {
+            let bh = c.dp(44.0);
+            self.fill_surface(c, pad, y, cw, bh, c.dp(18.0), pal.card);
+            c.draw_text(&format!("已选 {} 项", self.file_checked.len()), pad + c.dp(14.0), y + c.dp(14.0), c.dp(12.2), pal.text_primary, true);
+            let bw = c.dp(58.0);
+            let gap = c.dp(6.0);
+            let del_x = pad + cw - bw - c.dp(8.0);
+            let mv_x = del_x - bw - gap;
+            let cp_x = mv_x - bw - gap;
+            self.fill_surface(c, cp_x, y + c.dp(7.0), bw, c.dp(30.0), c.dp(15.0), pal.accent);
+            c.draw_text_centered("复制", cp_x + bw * 0.5, y + c.dp(14.0), c.dp(11.5), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: cp_x, y, w: bw, h: bh, action: Action::CopyCheckedFiles });
+
+            self.fill_surface(c, mv_x, y + c.dp(7.0), bw, c.dp(30.0), c.dp(15.0), Color::from_rgba8(14, 165, 233, 255));
+            c.draw_text_centered("移动", mv_x + bw * 0.5, y + c.dp(14.0), c.dp(11.5), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: mv_x, y, w: bw, h: bh, action: Action::MoveCheckedFiles });
+
+            self.fill_surface(c, del_x, y + c.dp(7.0), bw, c.dp(30.0), c.dp(15.0), pal.danger);
+            c.draw_text_centered("删除", del_x + bw * 0.5, y + c.dp(14.0), c.dp(11.5), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: del_x, y, w: bw, h: bh, action: Action::DeleteCheckedFiles });
+            y += bh + c.dp(8.0);
+        }
+
+        // Current path + entry count
+        let mut entries = backend.list_dir(&self.current_dir).unwrap_or_default();
+        entries.sort_by(|a, b| {
+            // Directories always listed before files
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                let ord = match self.file_sort {
+                    FileSortMode::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    FileSortMode::Size => a.size_bytes.cmp(&b.size_bytes),
+                    FileSortMode::Time => a.modified_secs.cmp(&b.modified_secs),
+                };
+                if self.file_sort_desc { ord.reverse() } else { ord }
+            })
+        });
+        c.draw_text(
+            &format!("{}（共 {} 项）", self.current_dir.display(), entries.len()),
+            pad + c.dp(6.0),
+            y,
+            c.dp(11.8),
+            pal.text_secondary,
+            false,
+        );
+        y += c.dp(22.0);
+
         let has_parent = self.current_dir != PathBuf::from("/");
-        let total_rows = entries.len().min(40) + usize::from(has_parent);
+        let total_rows = entries.len() + usize::from(has_parent);
         if total_rows == 0 {
-            c.fill_round_rect(pad, y, cw, c.dp(72.0), r, pal.card);
+            self.fill_surface(c, pad, y, cw, c.dp(72.0), r, pal.card);
             c.draw_text("目录为空或未挂载（USB-OTG 请先在「分区挂载」开启）", pad + c.dp(18.0), y + c.dp(26.0), c.dp(12.8), pal.text_secondary, false);
             self.render_sub_header_overlay(c, pal, "文件管理器");
             return;
         }
 
         let row_h = c.dp(62.0);
-        c.fill_round_rect(pad, y, cw, row_h * total_rows as f32, r, pal.card);
-        self.finish_scroll_bounds(c, y + row_h * total_rows as f32);
-        let mut row_idx = 0usize;
+        let list_h = row_h * total_rows as f32;
+        self.finish_scroll_bounds(c, y + list_h);
 
-        if has_parent {
-            let ry = y;
-            c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), pal.card_alt);
-            draw_icon(c, IconKind::Back, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(14.0), pal.text_primary);
-            c.draw_text("..（返回上一级）", pad + c.dp(56.0), ry + c.dp(21.0), c.dp(14.0), pal.text_primary, false);
-            self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::DirUp });
-            row_idx += 1;
+        // Viewport-culled card surface + row rendering (handles 1000+ entries smoothly!)
+        let vis_top = y.max(-c.dp(40.0));
+        let vis_bot = (y + list_h).min(screen_h + c.dp(40.0));
+        if vis_bot > vis_top {
+            self.fill_surface(c, pad, vis_top, cw, vis_bot - vis_top, r, pal.card);
         }
 
-        for f in entries.iter().take(40) {
+        let first_row = (((-y - row_h).max(0.0)) / row_h).floor() as usize;
+        let last_row = ((((screen_h - y).max(0.0)) / row_h).ceil() as usize + 1).min(total_rows);
+
+        for row_idx in first_row..last_row {
             let ry = y + row_idx as f32 * row_h;
-            if row_idx > 0 {
+            if ry + row_h < c.dp(70.0) || ry > screen_h {
+                continue;
+            }
+            if has_parent && row_idx == 0 {
+                c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), pal.card_alt);
+                draw_icon(c, IconKind::Back, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(14.0), pal.text_primary);
+                c.draw_text("..（返回上一级）", pad + c.dp(56.0), ry + c.dp(21.0), c.dp(14.0), pal.text_primary, false);
+                self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::DirUp });
+                continue;
+            }
+            let entry_idx = if has_parent { row_idx - 1 } else { row_idx };
+            let f = &entries[entry_idx];
+            if row_idx > 0 && !self.is_hyperos() {
                 c.fill_round_rect(pad + c.dp(56.0), ry, cw - c.dp(74.0), 1.0, 0.0, pal.divider);
             }
             let ic_col = if f.is_dir {
@@ -4121,7 +4862,7 @@ impl App {
                 c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), ic_col);
                 draw_icon(c, if f.is_dir { IconKind::Files } else { IconKind::Install }, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(15.0), Color::WHITE);
             }
-            let dname: String = f.name.chars().take(24).collect();
+            let dname = Self::truncate_with_ellipsis(c, &f.name, cw - c.dp(110.0), c.dp(14.0), false);
             c.draw_text(&dname, pad + c.dp(56.0), ry + c.dp(12.0), c.dp(14.0), pal.text_primary, false);
             let meta = if self.file_multi_select {
                 if checked { "已勾选".into() } else { "点击勾选".into() }
@@ -4146,7 +4887,7 @@ impl App {
             // Quick delete pill on right
             let dx = pad + cw - c.dp(44.0);
             let dy = ry + (row_h - c.dp(28.0)) * 0.5;
-            c.fill_round_rect(dx, dy, c.dp(30.0), c.dp(28.0), c.dp(14.0), pal.card_alt);
+            self.fill_surface(c, dx, dy, c.dp(30.0), c.dp(28.0), c.dp(14.0), pal.card_alt);
             draw_icon(c, IconKind::Wipe, dx + c.dp(15.0), dy + c.dp(14.0), c.dp(13.0), pal.danger);
             self.hitboxes.push(HitBox {
                 x: dx - c.dp(4.0),
@@ -4155,7 +4896,6 @@ impl App {
                 h: row_h,
                 action: Action::DeleteFile(f.path.clone()),
             });
-            row_idx += 1;
         }
         self.render_sub_header_overlay(c, pal, "文件管理器");
     }
@@ -4267,20 +5007,26 @@ impl App {
                 };
                 c.fill_circle(pad + c.dp(30.0), ry + row_h * 0.5, c.dp(16.0), ic_col);
                 draw_icon(c, icon, pad + c.dp(30.0), ry + row_h * 0.5, c.dp(16.0), Color::WHITE);
-                let dname: String = f.name.chars().take(26).collect();
+                let is_zip = !f.is_dir && f.name.to_lowercase().ends_with(".zip");
+                let name_max_w = if is_zip { cw - c.dp(132.0) } else { cw - c.dp(74.0) };
+                let dname = Self::truncate_with_ellipsis(c, &f.name, name_max_w, c.dp(14.5), false);
                 c.draw_text(&dname, pad + c.dp(58.0), ry + c.dp(14.0), c.dp(14.5), pal.text_primary, false);
+                let is_img = !f.is_dir && f.name.to_lowercase().ends_with(".img");
                 let meta = if f.is_dir {
                     "文件夹 · 点击进入".to_string()
+                } else if is_img {
+                    format!("{:.1} MB · 点击选择分区刷入", f.size_bytes as f64 / 1_048_576.0)
                 } else {
                     format!("{:.1} MB · 点击刷入", f.size_bytes as f64 / 1_048_576.0)
                 };
                 c.draw_text(&meta, pad + c.dp(58.0), ry + c.dp(37.0), c.dp(12.0), pal.text_secondary, false);
                 let act = if f.is_dir {
                     Action::OpenDir(f.path.clone())
+                } else if is_img {
+                    Action::OpenImgPicker(f.path.clone())
                 } else {
                     Action::FlashFile(f.path.clone())
                 };
-                let is_zip = !f.is_dir && f.name.to_lowercase().ends_with(".zip");
                 let hit_w = if is_zip { cw - c.dp(72.0) } else { cw };
                 self.hitboxes.push(HitBox { x: pad, y: ry, w: hit_w, h: row_h, action: act });
                 if is_zip {
@@ -4317,6 +5063,188 @@ impl App {
         self.render_sub_header_overlay(c, pal, "安装刷机包");
     }
 
+    fn render_flash_console(&mut self, c: &mut Canvas, pal: &Palette) {
+        let w = c.pixmap.width() as f32;
+        let h = c.pixmap.height() as f32;
+        let pad = c.dp(16.0);
+        let cw = w - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+
+        let top_y = c.dp(92.0);
+        // 1. Progress & Elapsed Timer Status Card
+        let card_h = c.dp(106.0);
+        self.fill_surface(c, pad, top_y, cw, card_h, r, pal.card);
+
+        let title = if self.flash_title.is_empty() {
+            "刷机控制台"
+        } else {
+            &self.flash_title
+        };
+        let (badge_txt, badge_bg, badge_fg) = if self.flash_running {
+            if self.flash_is_sideload {
+                ("等待 Sideload", Color::from_rgba8(14, 165, 233, 36), Color::from_rgba8(14, 165, 233, 255))
+            } else {
+                ("正在刷入", Color::from_rgba8(59, 130, 246, 36), pal.accent)
+            }
+        } else if self.flash_finished_ok == Some(true) {
+            ("刷入完成", Color::from_rgba8(16, 185, 129, 36), Color::from_rgba8(16, 185, 129, 255))
+        } else {
+            ("已中止 / 失败", Color::from_rgba8(239, 68, 68, 36), pal.danger)
+        };
+        let bw = c.measure_text(badge_txt, c.dp(11.5), true) + c.dp(20.0);
+        let bx = pad + cw - bw - c.dp(16.0);
+        let by = top_y + c.dp(14.0);
+        let title_max_w = (bx - (pad + c.dp(18.0)) - c.dp(10.0)).max(c.dp(80.0));
+        let short_title = Self::truncate_with_ellipsis(c, title, title_max_w, c.dp(16.0), true);
+        c.draw_text(&short_title, pad + c.dp(18.0), top_y + c.dp(16.0), c.dp(16.0), pal.text_primary, true);
+        c.fill_round_rect(bx, by, bw, c.dp(24.0), c.dp(12.0), badge_bg);
+        c.draw_text_centered(badge_txt, bx + bw * 0.5, by + c.dp(5.0), c.dp(11.5), badge_fg, true);
+
+        // Elapsed timer + progress percentage
+        let mins = self.flash_elapsed_secs / 60;
+        let secs = self.flash_elapsed_secs % 60;
+        let pct_str = match self.flash_progress {
+            Some(p) => format!("{:.0}%", (p.clamp(0.0, 1.0) * 100.0)),
+            None => "等待传输...".to_string(),
+        };
+        c.draw_text(
+            &format!("已耗时 {:02}:{:02}", mins, secs),
+            pad + c.dp(18.0),
+            top_y + c.dp(46.0),
+            c.dp(12.5),
+            pal.text_secondary,
+            false,
+        );
+        c.draw_text_right(
+            &pct_str,
+            pad + cw - c.dp(18.0),
+            top_y + c.dp(46.0),
+            c.dp(12.5),
+            pal.text_primary,
+            true,
+        );
+
+        // Progress bar track + fill (determinate or animated indeterminate)
+        let bar_x = pad + c.dp(18.0);
+        let bar_y = top_y + c.dp(74.0);
+        let bar_w = cw - c.dp(36.0);
+        let bar_h = c.dp(10.0);
+        c.fill_round_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, pal.card_alt);
+        let fill_col = if self.flash_finished_ok == Some(false) {
+            pal.danger
+        } else if self.flash_finished_ok == Some(true) {
+            Color::from_rgba8(16, 185, 129, 255)
+        } else {
+            pal.accent
+        };
+        if let Some(p) = self.flash_progress {
+            let fw = (bar_w * p.clamp(0.0, 1.0)).max(if p > 0.0 { bar_h } else { 0.0 });
+            if fw > 0.5 {
+                c.fill_round_rect(bar_x, bar_y, fw, bar_h, bar_h * 0.5, fill_col);
+            }
+        } else {
+            let seg_w = bar_w * 0.34;
+            let travel = bar_w - seg_w;
+            let sx = bar_x + travel * self.flash_anim_phase;
+            c.fill_round_rect(sx, bar_y, seg_w, bar_h, bar_h * 0.5, fill_col);
+        }
+
+        // 2. Bottom Action Controls
+        let bot_bar_h = c.dp(50.0);
+        let bot_y = h - bot_bar_h - c.dp(24.0);
+
+        // 3. Scrollable Dark Log Stream Console
+        let log_y = top_y + card_h + c.dp(12.0);
+        let log_h = (bot_y - log_y - c.dp(14.0)).max(c.dp(160.0));
+        self.fill_surface(c, pad, log_y, cw, log_h, r, Color::from_rgba8(15, 17, 22, 255));
+
+        let text_size = c.dp(11.6);
+        let line_h = c.dp(17.5);
+        let text_pad_x = c.dp(14.0);
+        let text_max_w = cw - text_pad_x * 2.0 - c.dp(6.0);
+        let view_top = log_y + c.dp(12.0);
+        let view_h = (log_h - c.dp(24.0)).max(line_h);
+
+        let mut wrapped: Vec<String> = Vec::with_capacity(self.flash_logs.len() * 2);
+        for raw in &self.flash_logs {
+            for seg in c.wrap_text(raw, text_max_w, text_size, false) {
+                wrapped.push(seg);
+            }
+        }
+        let total_h = wrapped.len() as f32 * line_h;
+        self.flash_log_max_scroll = (total_h - view_h).max(0.0);
+        self.flash_log_scroll_offset = self.flash_log_scroll_offset.clamp(0.0, self.flash_log_max_scroll);
+
+        let top_px = (total_h - view_h - self.flash_log_scroll_offset).max(0.0);
+        let first_idx = (top_px / line_h).floor() as usize;
+        let max_vis = (view_h / line_h).ceil() as usize + 1;
+        let end_idx = (first_idx + max_vis).min(wrapped.len());
+
+        for idx in first_idx..end_idx {
+            let ly = view_top + (idx as f32 * line_h - top_px);
+            if ly < view_top - c.dp(2.0) || ly + line_h > view_top + view_h + c.dp(4.0) {
+                continue;
+            }
+            let line = &wrapped[idx];
+            let col = if line.contains("错误") || line.starts_with("STDERR:") || line.starts_with('!') {
+                Color::from_rgba8(248, 113, 113, 255)
+            } else if line.contains("完成") || line.contains("成功") {
+                Color::from_rgba8(74, 222, 128, 255)
+            } else if line.starts_with("[进度]") || line.starts_with("[Sideload]") {
+                Color::from_rgba8(125, 211, 252, 255)
+            } else {
+                Color::from_rgba8(224, 232, 242, 255)
+            };
+            c.draw_text(line, pad + text_pad_x, ly, text_size, col, false);
+        }
+
+        if self.flash_log_max_scroll > 1.0 {
+            let thumb_h = ((view_h / total_h) * view_h).clamp(c.dp(24.0), view_h);
+            let frac = 1.0 - (self.flash_log_scroll_offset / self.flash_log_max_scroll);
+            let thumb_y = view_top + frac * (view_h - thumb_h);
+            c.fill_round_rect(
+                pad + cw - c.dp(6.0),
+                thumb_y,
+                c.dp(3.0),
+                thumb_h,
+                c.dp(1.5),
+                Color::from_rgba8(148, 163, 184, 160),
+            );
+        }
+
+        // Paint Bottom Buttons
+        let btn_r = if self.is_hyperos() { c.dp(16.0) } else { bot_bar_h * 0.5 };
+        if self.flash_running {
+            if self.flash_is_sideload {
+                self.fill_surface(c, pad, bot_y, cw, bot_bar_h, btn_r, pal.danger);
+                c.draw_text_centered("取消 ADB Sideload", pad + cw * 0.5, bot_y + c.dp(15.0), c.dp(15.0), Color::WHITE, true);
+                self.hitboxes.push(HitBox { x: pad, y: bot_y, w: cw, h: bot_bar_h, action: Action::CancelSideload });
+            } else {
+                self.fill_surface(c, pad, bot_y, cw, bot_bar_h, btn_r, pal.card);
+                c.draw_text_centered("正在刷入底层分区，请勿断电或重启…", pad + cw * 0.5, bot_y + c.dp(15.5), c.dp(13.5), pal.text_secondary, false);
+            }
+        } else {
+            let gap = c.dp(8.0);
+            let bw = (cw - gap * 2.0) / 3.0;
+            let b0 = pad;
+            let b1 = b0 + bw + gap;
+            let b2 = b1 + bw + gap;
+            self.fill_surface(c, b0, bot_y, bw, bot_bar_h, btn_r, pal.card);
+            c.draw_text_centered("清除 Cache", b0 + bw * 0.5, bot_y + c.dp(15.5), c.dp(13.5), pal.text_primary, true);
+            self.hitboxes.push(HitBox { x: b0, y: bot_y, w: bw, h: bot_bar_h, action: Action::Wipe("Dalvik / Cache".into()) });
+
+            self.fill_surface(c, b1, bot_y, bw, bot_bar_h, btn_r, pal.accent);
+            c.draw_text_centered("重启系统", b1 + bw * 0.5, bot_y + c.dp(15.5), c.dp(13.5), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: b1, y: bot_y, w: bw, h: bot_bar_h, action: Action::Reboot(RebootTarget::System) });
+
+            self.fill_surface(c, b2, bot_y, bw, bot_bar_h, btn_r, pal.card);
+            c.draw_text_centered("返回", b2 + bw * 0.5, bot_y + c.dp(15.5), c.dp(13.5), pal.text_primary, true);
+            self.hitboxes.push(HitBox { x: b2, y: bot_y, w: bw, h: bot_bar_h, action: Action::Back });
+        }
+
+        self.render_sub_header_overlay(c, pal, "刷机进度");
+    }
+
     fn render_wipe(&mut self, c: &mut Canvas, pal: &Palette) {
         let y = self.sub_content_y(c);
         let pad = c.dp(16.0);
@@ -4328,13 +5256,145 @@ impl App {
             y,
             cw,
             &[
-                (IconKind::Wipe, Color::from_rgba8(59, 130, 246, 255), "清除 Dalvik / Cache", "", Action::Wipe("Dalvik / Cache".into())),
-                (IconKind::Wipe, Color::from_rgba8(245, 158, 11, 255), "恢复出厂设置", "", Action::Wipe("恢复出厂设置".into())),
-                (IconKind::Wipe, Color::from_rgba8(239, 68, 68, 255), "格式化 Data", "", Action::Wipe("格式化 Data".into())),
+                (IconKind::Wipe, Color::from_rgba8(59, 130, 246, 255), "清除 Dalvik / Cache", "安全清理缓存", Action::Wipe("Dalvik / Cache".into())),
+                (IconKind::Tools, Color::from_rgba8(14, 165, 233, 255), "高级清除", "自定义勾选分区", Action::Navigate(Page::AdvancedWipe)),
+                (IconKind::Wipe, Color::from_rgba8(245, 158, 11, 255), "恢复出厂设置", "保留内置存储", Action::Wipe("恢复出厂设置".into())),
+                (IconKind::Wipe, Color::from_rgba8(239, 68, 68, 255), "格式化 Data", "需输入 yes 确认", Action::OpenFormatDataModal),
             ],
         );
         self.finish_scroll_bounds(c, end_y);
         self.render_sub_header_overlay(c, pal, "清除与格式化");
+    }
+
+    fn render_advanced_wipe(&mut self, c: &mut Canvas, pal: &Palette) {
+        let mut y = self.sub_content_y(c);
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+
+        let items: [(&str, &str, bool); 5] = [
+            ("Dalvik / Cache", "清理应用 ART/Dalvik 编译缓存与 /cache", false),
+            ("Cache", "仅清空 /cache 分区", false),
+            ("Data（保留内置存储）", "清空 /data 下应用与系统设置（保留 /data/media）", true),
+            ("Metadata", "清空 /metadata 分区加密与 OTA 元数据", true),
+            ("内置存储 /sdcard", "清空照片、下载与个人文件（谨慎勾选）", true),
+        ];
+
+        let row_h = c.dp(66.0);
+        self.fill_surface(c, pad, y, cw, row_h * items.len() as f32, r, pal.card);
+        for (i, (name, desc, danger)) in items.iter().enumerate() {
+            let ry = y + i as f32 * row_h;
+            if i > 0 && !self.is_hyperos() {
+                c.fill_round_rect(pad + c.dp(54.0), ry, cw - c.dp(72.0), 1.0, 0.0, pal.divider);
+            }
+            let checked = self.adv_wipe_selected.iter().any(|s| s == *name);
+            let cx = pad + c.dp(28.0);
+            let cy = ry + row_h * 0.5;
+            let fill = if checked {
+                if *danger { pal.danger } else { pal.accent }
+            } else {
+                pal.card_alt
+            };
+            c.fill_circle(cx, cy, c.dp(11.5), fill);
+            if checked {
+                // Crisp checkmark
+                c.stroke_line(cx - c.dp(4.5), cy + c.dp(0.5), cx - c.dp(1.2), cy + c.dp(3.8), c.dp(2.0), Color::WHITE);
+                c.stroke_line(cx - c.dp(1.2), cy + c.dp(3.8), cx + c.dp(5.0), cy - c.dp(3.5), c.dp(2.0), Color::WHITE);
+            }
+            c.draw_text(name, pad + c.dp(52.0), ry + c.dp(13.0), c.dp(15.0), if *danger { pal.danger } else { pal.text_primary }, true);
+            c.draw_text(desc, pad + c.dp(52.0), ry + c.dp(37.0), c.dp(11.6), pal.text_secondary, false);
+            self.hitboxes.push(HitBox {
+                x: pad,
+                y: ry,
+                w: cw,
+                h: row_h,
+                action: Action::ToggleAdvWipe((*name).into()),
+            });
+        }
+        y += row_h * items.len() as f32 + c.dp(18.0);
+
+        let btn_h = c.dp(50.0);
+        let btn_r = if self.is_hyperos() { c.dp(16.0) } else { btn_h * 0.5 };
+        let has_sel = !self.adv_wipe_selected.is_empty();
+        let bg = if has_sel { pal.danger } else { pal.card_alt };
+        let fg = if has_sel { Color::WHITE } else { pal.text_secondary };
+        self.fill_surface(c, pad, y, cw, btn_h, btn_r, bg);
+        c.draw_text_centered(
+            &format!("清除已选分区 ({})", self.adv_wipe_selected.len()),
+            pad + cw * 0.5,
+            y + c.dp(15.0),
+            c.dp(15.0),
+            fg,
+            true,
+        );
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: btn_h, action: Action::ExecuteAdvWipe });
+
+        self.finish_scroll_bounds(c, y + btn_h + c.dp(20.0));
+        self.render_sub_header_overlay(c, pal, "高级清除");
+    }
+
+    fn render_fsck(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
+        let mut y = self.sub_content_y(c);
+        let pad = c.dp(16.0);
+        let cw = c.pixmap.width() as f32 - pad * 2.0;
+        let r = c.dp(pal.card_radius_dp);
+
+        let parts = backend.partitions();
+        let targets = [
+            ("/data", "Data 分区 (userdata)", "fsck.f2fs / e2fsck"),
+            ("/cache", "Cache 分区 (cache)", "e2fsck / fsck.f2fs"),
+            ("/metadata", "Metadata 分区", "e2fsck / fsck.f2fs"),
+        ];
+
+        // Hint card
+        let hint_h = c.dp(54.0);
+        self.fill_surface(c, pad, y, cw, hint_h, r, pal.card);
+        c.draw_text("执行文件系统检查前，需先卸载对应分区以保证数据一致性。", pad + c.dp(16.0), y + c.dp(18.0), c.dp(12.2), pal.text_secondary, false);
+        y += hint_h + c.dp(12.0);
+
+        let row_h = c.dp(74.0);
+        self.fill_surface(c, pad, y, cw, row_h * targets.len() as f32, r, pal.card);
+        for (i, (mp, label, tool)) in targets.iter().enumerate() {
+            let ry = y + i as f32 * row_h;
+            if i > 0 && !self.is_hyperos() {
+                c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+            }
+            let mounted = parts.iter().find(|p| p.mount_point == *mp).map(|p| p.mounted).unwrap_or(false);
+            c.draw_text(label, pad + c.dp(18.0), ry + c.dp(14.0), c.dp(15.0), pal.text_primary, true);
+            let status_txt = format!("{} · {} · {}", mp, tool, if mounted { "已挂载" } else { "未挂载" });
+            c.draw_text(&status_txt, pad + c.dp(18.0), ry + c.dp(39.0), c.dp(11.8), pal.text_secondary, false);
+
+            let btn_w = c.dp(74.0);
+            let btn_h = c.dp(32.0);
+            let bx = pad + cw - btn_w - c.dp(14.0);
+            let by = ry + (row_h - btn_h) * 0.5;
+            if mounted {
+                self.fill_surface(c, bx, by, btn_w, btn_h, btn_h * 0.5, pal.card_alt);
+                c.draw_text_centered("先卸载", bx + btn_w * 0.5, by + c.dp(8.0), c.dp(11.8), pal.text_primary, true);
+                self.hitboxes.push(HitBox { x: bx, y: ry, w: btn_w + c.dp(14.0), h: row_h, action: Action::ToggleMount((*mp).into()) });
+            } else {
+                self.fill_surface(c, bx, by, btn_w, btn_h, btn_h * 0.5, pal.accent);
+                c.draw_text_centered("立即检查", bx + btn_w * 0.5, by + c.dp(8.0), c.dp(11.8), Color::WHITE, true);
+                self.hitboxes.push(HitBox { x: bx, y: ry, w: btn_w + c.dp(14.0), h: row_h, action: Action::FsckPartition((*mp).into()) });
+            }
+        }
+        y += row_h * targets.len() as f32 + c.dp(16.0);
+
+        if !self.fsck_results.is_empty() {
+            c.draw_text("检查输出记录", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
+            y += c.dp(22.0);
+            let lh = c.dp(20.0);
+            let rh = c.dp(24.0) + self.fsck_results.len() as f32 * lh;
+            self.fill_surface(c, pad, y, cw, rh, r, pal.card);
+            for (i, line) in self.fsck_results.iter().enumerate() {
+                let col = if line.starts_with("[ERR]") { pal.danger } else { Color::from_rgba8(16, 185, 129, 255) };
+                c.draw_text(line, pad + c.dp(16.0), y + c.dp(12.0) + i as f32 * lh, c.dp(12.0), col, false);
+            }
+            y += rh + c.dp(20.0);
+        }
+
+        self.finish_scroll_bounds(c, y);
+        self.render_sub_header_overlay(c, pal, "文件系统检测");
     }
 
     fn render_mount(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
@@ -4434,6 +5494,13 @@ impl App {
             y += card_h + c.dp(14.0);
         }
 
+        let is_samsung = self.skin == SkinStyle::OneUi && backend.is_samsung_device();
+        let (bl_label, bl_action) = if is_samsung {
+            ("Download 模式", Action::Reboot(RebootTarget::Download))
+        } else {
+            ("Bootloader (Fastboot)", Action::Reboot(RebootTarget::Bootloader))
+        };
+
         let end_y = self.render_settings_group(
             c,
             pal,
@@ -4443,7 +5510,7 @@ impl App {
             &[
                 (IconKind::Reboot, Color::from_rgba8(52, 184, 101, 255), "重启系统", "", Action::Reboot(RebootTarget::System)),
                 (IconKind::Reboot, Color::from_rgba8(59, 130, 246, 255), "重启至 Recovery", "", Action::Reboot(RebootTarget::Recovery)),
-                (IconKind::Reboot, Color::from_rgba8(24, 184, 153, 255), "Download 模式", "", Action::Reboot(RebootTarget::Download)),
+                (IconKind::Reboot, Color::from_rgba8(24, 184, 153, 255), bl_label, "", bl_action),
                 (IconKind::Tools, Color::from_rgba8(123, 97, 255, 255), "Fastbootd 模式", "", Action::EnterFastbootd),
                 (IconKind::Shield, Color::from_rgba8(245, 158, 11, 255), "EDL 9008 模式", "", Action::Reboot(RebootTarget::Edl)),
                 (IconKind::Reboot, Color::from_rgba8(239, 83, 80, 255), "关机", "", Action::Reboot(RebootTarget::PowerOff)),
@@ -4695,7 +5762,7 @@ impl App {
         self.finish_scroll_bounds(c, y);
         self.render_sub_header_overlay(c, pal, "Wi-Fi");
 
-        // Bottom-Docked One UI 9 Password Sheet + iOS-Shift Soft Keyboard Overlay
+        // Bottom-Docked Password Sheet + Unified Multi-Page Soft Keyboard Overlay
         if let Some(sel_ssid) = self.wifi_selected_ssid.clone() {
             // Dim background & prevent clicks from passing through to network list
             self.hitboxes.clear();
@@ -4708,35 +5775,20 @@ impl App {
                 action: Action::WifiCancelSelect,
             });
 
-            // Keyboard docked FLUSH to the bottom of the screen
-            let key_h = c.dp(42.0);
-            let gap = c.dp(5.0);
-            let kb_pad_x = c.dp(6.0);
-            let kb_pad_top = c.dp(10.0);
-            let kb_pad_bot = c.dp(22.0);
-            let kb_h = kb_pad_top + 4.0 * key_h + 3.0 * gap + kb_pad_bot;
-            let kb_top = screen_h - kb_h;
-            let kb_bg = if pal.is_dark {
-                Color::from_rgba8(24, 24, 28, 255)
-            } else {
-                Color::from_rgba8(226, 228, 234, 255)
-            };
-            let key_bg = if pal.is_dark {
-                Color::from_rgba8(54, 54, 62, 255)
-            } else {
-                Color::WHITE
-            };
-            let key_fn_bg = if pal.is_dark {
-                Color::from_rgba8(38, 38, 44, 255)
-            } else {
-                Color::from_rgba8(198, 202, 212, 255)
-            };
+            let kb_top = render_soft_keyboard(
+                c,
+                pal,
+                self.skin,
+                &self.kb,
+                "连接",
+                &mut self.hitboxes,
+                Action::WifiConnect,
+            );
 
-            // One UI 9 Password Sheet floating cleanly right above the bottom keyboard
+            // Password Sheet floating cleanly right above the bottom keyboard
             let sheet_h = c.dp(154.0);
             let sheet_y = kb_top - sheet_h - c.dp(10.0);
-            c.fill_round_rect(pad, sheet_y, cw, sheet_h, c.dp(24.0), pal.card);
-            // Eat clicks inside sheet so backdrop cancel doesn't fire
+            self.fill_surface(c, pad, sheet_y, cw, sheet_h, c.dp(24.0), pal.card);
             self.hitboxes.push(HitBox {
                 x: pad,
                 y: sheet_y,
@@ -4754,7 +5806,7 @@ impl App {
             );
             let box_y = sheet_y + c.dp(48.0);
             let box_h = c.dp(42.0);
-            c.fill_round_rect(pad + c.dp(18.0), box_y, cw - c.dp(36.0), box_h, c.dp(12.0), pal.card_alt);
+            self.fill_surface(c, pad + c.dp(18.0), box_y, cw - c.dp(36.0), box_h, c.dp(12.0), pal.card_alt);
             let shown = if self.wifi_password.is_empty() {
                 "输入密码".to_string()
             } else {
@@ -4771,7 +5823,8 @@ impl App {
             let btn_y = box_y + box_h + c.dp(12.0);
             let btn_h = c.dp(38.0);
             let half = (cw - c.dp(48.0)) * 0.5;
-            c.fill_round_rect(pad + c.dp(18.0), btn_y, half, btn_h, btn_h * 0.5, pal.card_alt);
+            let btn_r = if self.is_hyperos() { c.dp(14.0) } else { btn_h * 0.5 };
+            self.fill_surface(c, pad + c.dp(18.0), btn_y, half, btn_h, btn_r, pal.card_alt);
             c.draw_text_centered("取消", pad + c.dp(18.0) + half * 0.5, btn_y + c.dp(9.5), c.dp(14.0), pal.text_primary, false);
             self.hitboxes.push(HitBox {
                 x: pad + c.dp(18.0),
@@ -4781,7 +5834,7 @@ impl App {
                 action: Action::WifiCancelSelect,
             });
             let cx = pad + c.dp(30.0) + half;
-            c.fill_round_rect(cx, btn_y, half, btn_h, btn_h * 0.5, pal.accent);
+            self.fill_surface(c, cx, btn_y, half, btn_h, btn_r, pal.accent);
             c.draw_text_centered("连接", cx + half * 0.5, btn_y + c.dp(9.5), c.dp(14.0), Color::WHITE, true);
             self.hitboxes.push(HitBox {
                 x: cx,
@@ -4790,133 +5843,213 @@ impl App {
                 h: btn_h,
                 action: Action::WifiConnect,
             });
-
-            // Keyboard panel background (flush to bottom)
-            c.fill_round_rect(0.0, kb_top, screen_w, kb_h + c.dp(16.0), c.dp(18.0), kb_bg);
-            self.hitboxes.push(HitBox {
-                x: 0.0,
-                y: kb_top,
-                w: screen_w,
-                h: kb_h,
-                action: Action::Noop,
-            });
-
-            let upper = self.wifi_shift_mode > 0;
-            let row0: &[&str] = if self.wifi_kb_symbols {
-                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
-            } else if upper {
-                &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"]
-            } else {
-                &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"]
-            };
-            let row1: &[&str] = if self.wifi_kb_symbols {
-                &["-", "/", ":", ";", "(", ")", "$", "&", "@", "_"]
-            } else if upper {
-                &["A", "S", "D", "F", "G", "H", "J", "K", "L"]
-            } else {
-                &["a", "s", "d", "f", "g", "h", "j", "k", "l"]
-            };
-            let row2: &[&str] = if self.wifi_kb_symbols {
-                &["SYM", ".", ",", "?", "!", "'", "#", "*", "+", "DEL"]
-            } else if upper {
-                &["SHF", "Z", "X", "C", "V", "B", "N", "M", "DEL"]
-            } else {
-                &["SHF", "z", "x", "c", "v", "b", "n", "m", "DEL"]
-            };
-
-            let kb_w = screen_w - kb_pad_x * 2.0;
-            let draw_row = |ui: &mut App, c: &mut Canvas, r_idx: usize, row: &[&'static str], inset: f32| {
-                let ky = kb_top + kb_pad_top + r_idx as f32 * (key_h + gap);
-                let rw = kb_w - inset * 2.0;
-                let kw = (rw - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
-                for (c_idx, &key) in row.iter().enumerate() {
-                    let kx = kb_pad_x + inset + c_idx as f32 * (kw + gap);
-                    if key == "DEL" {
-                        c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), key_fn_bg);
-                        let cx = kx + kw * 0.5;
-                        let cy = ky + key_h * 0.5;
-                        let hw = c.dp(7.5);
-                        let hh = c.dp(5.2);
-                        let st = c.dp(1.6);
-                        let col = pal.text_primary;
-                        c.stroke_line(cx - hw, cy, cx - hw * 0.35, cy - hh, st, col);
-                        c.stroke_line(cx - hw * 0.35, cy - hh, cx + hw, cy - hh, st, col);
-                        c.stroke_line(cx + hw, cy - hh, cx + hw, cy + hh, st, col);
-                        c.stroke_line(cx + hw, cy + hh, cx - hw * 0.35, cy + hh, st, col);
-                        c.stroke_line(cx - hw * 0.35, cy + hh, cx - hw, cy, st, col);
-                        let xoff = c.dp(2.3);
-                        let xcx = cx + c.dp(1.8);
-                        c.stroke_line(xcx - xoff, cy - xoff, xcx + xoff, cy + xoff, st, col);
-                        c.stroke_line(xcx + xoff, cy - xoff, xcx - xoff, cy + xoff, st, col);
-                        ui.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: Action::WifiBackspace });
-                    } else if key == "SHF" {
-                        // iOS-style 3-state Shift: Off (neutral), Once (accent), CapsLock (accent + underline)
-                        let active = ui.wifi_shift_mode > 0;
-                        let bg = if active { pal.accent } else { key_fn_bg };
-                        let fg = if active { Color::WHITE } else { pal.text_primary };
-                        c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), bg);
-                        let cx = kx + kw * 0.5;
-                        let cy = ky + key_h * 0.5 - c.dp(1.0);
-                        let st = c.dp(1.8);
-                        // Crisp upward shift arrow
-                        c.stroke_line(cx, cy - c.dp(6.5), cx - c.dp(6.0), cy + c.dp(0.5), st, fg);
-                        c.stroke_line(cx, cy - c.dp(6.5), cx + c.dp(6.0), cy + c.dp(0.5), st, fg);
-                        c.stroke_line(cx, cy - c.dp(5.5), cx, cy + c.dp(5.5), st, fg);
-                        if ui.wifi_shift_mode == 2 {
-                            // Caps Lock underline indicator
-                            c.stroke_line(cx - c.dp(5.5), cy + c.dp(8.5), cx + c.dp(5.5), cy + c.dp(8.5), st, fg);
-                        }
-                        ui.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: Action::WifiToggleShift });
-                    } else if key == "SYM" {
-                        c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), key_fn_bg);
-                        c.draw_text_centered("%", kx + kw * 0.5, ky + c.dp(12.0), c.dp(14.0), pal.text_primary, false);
-                        ui.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: Action::WifiKey("%") });
-                    } else {
-                        c.fill_round_rect(kx, ky, kw, key_h, c.dp(8.0), key_bg);
-                        c.draw_text_centered(key, kx + kw * 0.5, ky + c.dp(11.5), c.dp(15.5), pal.text_primary, false);
-                        ui.hitboxes.push(HitBox { x: kx, y: ky, w: kw, h: key_h, action: Action::WifiKey(key) });
-                    }
-                }
-            };
-
-            draw_row(self, c, 0, row0, 0.0);
-            draw_row(self, c, 1, row1, if self.wifi_kb_symbols { 0.0 } else { c.dp(16.0) });
-            draw_row(self, c, 2, row2, 0.0);
-
-            // Row 3: [123/ABC]  [   空格   ]  [.]  [ 连接 ]
-            let r3_y = kb_top + kb_pad_top + 3.0 * (key_h + gap);
-            let sym_w = kb_w * 0.19;
-            let dot_w = kb_w * 0.11;
-            let go_w = kb_w * 0.22;
-            let sp_w = kb_w - sym_w - dot_w - go_w - gap * 3.0;
-
-            let x0 = kb_pad_x;
-            c.fill_round_rect(x0, r3_y, sym_w, key_h, c.dp(8.0), key_fn_bg);
-            c.draw_text_centered(
-                if self.wifi_kb_symbols { "ABC" } else { "123" },
-                x0 + sym_w * 0.5,
-                r3_y + c.dp(12.0),
-                c.dp(13.5),
-                pal.text_primary,
-                true,
-            );
-            self.hitboxes.push(HitBox { x: x0, y: r3_y, w: sym_w, h: key_h, action: Action::WifiToggleSymbols });
-
-            let x1 = x0 + sym_w + gap;
-            c.fill_round_rect(x1, r3_y, sp_w, key_h, c.dp(8.0), key_bg);
-            c.draw_text_centered("空格", x1 + sp_w * 0.5, r3_y + c.dp(12.0), c.dp(13.0), pal.text_secondary, false);
-            self.hitboxes.push(HitBox { x: x1, y: r3_y, w: sp_w, h: key_h, action: Action::WifiKey(" ") });
-
-            let x2 = x1 + sp_w + gap;
-            c.fill_round_rect(x2, r3_y, dot_w, key_h, c.dp(8.0), key_bg);
-            c.draw_text_centered(".", x2 + dot_w * 0.5, r3_y + c.dp(11.0), c.dp(16.0), pal.text_primary, true);
-            self.hitboxes.push(HitBox { x: x2, y: r3_y, w: dot_w, h: key_h, action: Action::WifiKey(".") });
-
-            let x3 = x2 + dot_w + gap;
-            c.fill_round_rect(x3, r3_y, go_w, key_h, c.dp(8.0), pal.accent);
-            c.draw_text_centered("连接", x3 + go_w * 0.5, r3_y + c.dp(12.0), c.dp(13.5), Color::WHITE, true);
-            self.hitboxes.push(HitBox { x: x3, y: r3_y, w: go_w, h: key_h, action: Action::WifiConnect });
         }
+    }
+
+    fn render_img_picker(&mut self, c: &mut Canvas, pal: &Palette, pk: &ImgPickerState, backend: &dyn PlatformBackend) {
+        let w = c.pixmap.width() as f32;
+        let h = c.pixmap.height() as f32;
+        self.hitboxes.clear();
+        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 145));
+        self.hitboxes.push(HitBox { x: 0.0, y: 0.0, w, h, action: Action::ImgPickerCancel });
+
+        let parts = backend.flashable_partitions();
+        let is_ab = backend.is_ab_device();
+        let sel_is_slotted = parts
+            .iter()
+            .find(|p| p.name == pk.selected_part)
+            .map(|p| p.is_slotted)
+            .unwrap_or(is_ab);
+        let show_slots = is_ab && sel_is_slotted;
+
+        let pad = c.dp(14.0);
+        let cw = w - pad * 2.0;
+        let cols = 2usize;
+        let rows = (parts.len().max(1) + 1) / cols;
+        let btn_h = c.dp(40.0);
+        let gap = c.dp(8.0);
+        let slot_h = if show_slots { c.dp(68.0) } else { 0.0 };
+        let sheet_h = (c.dp(146.0) + rows as f32 * (btn_h + gap) + slot_h).min(h - c.dp(80.0));
+        let sy = h - sheet_h - c.dp(18.0);
+        let r = c.dp(pal.card_radius_dp);
+
+        self.fill_surface(c, pad, sy, cw, sheet_h, r, pal.card);
+        self.hitboxes.push(HitBox { x: pad, y: sy, w: cw, h: sheet_h, action: Action::Noop });
+
+        let fname = pk.path.file_name().unwrap_or_default().to_string_lossy();
+        let short_name: String = fname.chars().take(28).collect();
+        c.draw_text("选择刷入目标分区", pad + c.dp(20.0), sy + c.dp(18.0), c.dp(17.0), pal.text_primary, true);
+        c.draw_text(&format!("镜像文件：{short_name}"), pad + c.dp(20.0), sy + c.dp(44.0), c.dp(12.0), pal.text_secondary, false);
+
+        let bw = (cw - c.dp(40.0) - gap) * 0.5;
+        let grid_y = sy + c.dp(70.0);
+        for (i, p) in parts.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let bx = pad + c.dp(20.0) + col as f32 * (bw + gap);
+            let by = grid_y + row as f32 * (btn_h + gap);
+            let selected = pk.selected_part == p.name;
+            let bg = if selected { pal.accent } else { pal.card_alt };
+            let fg = if selected { Color::WHITE } else { pal.text_primary };
+            self.fill_surface(c, bx, by, bw, btn_h, c.dp(12.0), bg);
+            c.draw_text_centered(&p.name, bx + bw * 0.5, by + c.dp(12.0), c.dp(13.0), fg, selected);
+            self.hitboxes.push(HitBox { x: bx, y: by, w: bw, h: btn_h, action: Action::ImgPickerSelectPart(p.name.clone()) });
+        }
+
+        let mut cur_y = grid_y + rows as f32 * (btn_h + gap) + c.dp(6.0);
+        if show_slots {
+            c.draw_text("A/B 目标槽位", pad + c.dp(20.0), cur_y, c.dp(12.2), pal.text_secondary, true);
+            cur_y += c.dp(22.0);
+            let slot_opts = [
+                ("当前槽位", "current"),
+                ("A 槽", "_a"),
+                ("B 槽", "_b"),
+                ("A+B 双槽", "both"),
+            ];
+            let sgap = c.dp(6.0);
+            let sw = (cw - c.dp(40.0) - sgap * 3.0) / 4.0;
+            let sh = c.dp(34.0);
+            for (i, (lbl, val)) in slot_opts.iter().enumerate() {
+                let sx = pad + c.dp(20.0) + i as f32 * (sw + sgap);
+                let active = pk.slot_mode == *val;
+                self.fill_surface(c, sx, cur_y, sw, sh, sh * 0.5, if active { pal.accent } else { pal.card_alt });
+                c.draw_text_centered(lbl, sx + sw * 0.5, cur_y + c.dp(9.0), c.dp(11.2), if active { Color::WHITE } else { pal.text_primary }, active);
+                self.hitboxes.push(HitBox { x: sx, y: cur_y, w: sw, h: sh, action: Action::ImgPickerSelectSlot((*val).into()) });
+            }
+        }
+
+        let act_y = sy + sheet_h - c.dp(58.0);
+        let act_h = c.dp(42.0);
+        let half = (cw - c.dp(40.0) - gap) * 0.5;
+        let ar = if self.is_hyperos() { c.dp(14.0) } else { act_h * 0.5 };
+        self.fill_surface(c, pad + c.dp(20.0), act_y, half, act_h, ar, pal.card_alt);
+        c.draw_text_centered("取消", pad + c.dp(20.0) + half * 0.5, act_y + c.dp(11.5), c.dp(14.5), pal.text_primary, false);
+        self.hitboxes.push(HitBox { x: pad + c.dp(20.0), y: act_y, w: half, h: act_h, action: Action::ImgPickerCancel });
+
+        let cx = pad + c.dp(20.0) + half + gap;
+        self.fill_surface(c, cx, act_y, half, act_h, ar, pal.accent);
+        c.draw_text_centered("下一步刷入", cx + half * 0.5, act_y + c.dp(11.5), c.dp(14.5), Color::WHITE, true);
+        self.hitboxes.push(HitBox { x: cx, y: act_y, w: half, h: act_h, action: Action::ImgPickerConfirm });
+    }
+
+    fn render_text_input_modal(&mut self, c: &mut Canvas, pal: &Palette, modal: &TextInputModal) {
+        let w = c.pixmap.width() as f32;
+        let h = c.pixmap.height() as f32;
+        self.hitboxes.clear();
+        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 140));
+        self.hitboxes.push(HitBox { x: 0.0, y: 0.0, w, h, action: Action::CancelTextModal });
+
+        let kb_top = render_soft_keyboard(
+            c,
+            pal,
+            self.skin,
+            &self.kb,
+            "完成",
+            &mut self.hitboxes,
+            Action::SubmitTextModal,
+        );
+
+        let pad = c.dp(14.0);
+        let cw = w - pad * 2.0;
+        let sub_lines = c.wrap_text(&modal.subtitle, cw - c.dp(40.0), c.dp(12.5), false);
+        let sub_h = (sub_lines.len().max(1) as f32) * c.dp(17.5);
+        let sheet_h = c.dp(142.0) + sub_h;
+        let sheet_y = kb_top - sheet_h - c.dp(10.0);
+
+        self.fill_surface(c, pad, sheet_y, cw, sheet_h, c.dp(24.0), pal.card);
+        self.hitboxes.push(HitBox { x: pad, y: sheet_y, w: cw, h: sheet_h, action: Action::Noop });
+
+        let title_col = if modal.destructive { pal.danger } else { pal.text_primary };
+        c.draw_text(&modal.title, pad + c.dp(20.0), sheet_y + c.dp(16.0), c.dp(17.0), title_col, true);
+        for (i, sl) in sub_lines.iter().enumerate() {
+            c.draw_text(sl, pad + c.dp(20.0), sheet_y + c.dp(42.0) + i as f32 * c.dp(17.5), c.dp(12.5), pal.text_secondary, false);
+        }
+
+        let box_y = sheet_y + c.dp(48.0) + sub_h;
+        let box_h = c.dp(42.0);
+        self.fill_surface(c, pad + c.dp(18.0), box_y, cw - c.dp(36.0), box_h, c.dp(12.0), pal.card_alt);
+        let shown = if modal.text.is_empty() {
+            modal.placeholder.clone()
+        } else {
+            format!("{}|", modal.text)
+        };
+        c.draw_text(
+            &shown,
+            pad + c.dp(30.0),
+            box_y + c.dp(11.5),
+            c.dp(14.5),
+            if modal.text.is_empty() { pal.text_muted } else { pal.text_primary },
+            false,
+        );
+
+        let btn_y = box_y + box_h + c.dp(12.0);
+        let btn_h = c.dp(38.0);
+        let half = (cw - c.dp(48.0)) * 0.5;
+        let btn_r = if self.is_hyperos() { c.dp(14.0) } else { btn_h * 0.5 };
+        self.fill_surface(c, pad + c.dp(18.0), btn_y, half, btn_h, btn_r, pal.card_alt);
+        c.draw_text_centered("取消", pad + c.dp(18.0) + half * 0.5, btn_y + c.dp(9.5), c.dp(14.0), pal.text_primary, false);
+        self.hitboxes.push(HitBox { x: pad + c.dp(18.0), y: btn_y, w: half, h: btn_h, action: Action::CancelTextModal });
+
+        let cx = pad + c.dp(30.0) + half;
+        let confirm_ready = match modal.kind {
+            TextModalKind::FormatDataConfirm => modal.text.trim().eq_ignore_ascii_case("yes"),
+            _ => !modal.text.trim().is_empty(),
+        };
+        let ok_bg = if !confirm_ready {
+            pal.card_alt
+        } else if modal.destructive {
+            pal.danger
+        } else {
+            pal.accent
+        };
+        let ok_fg = if confirm_ready { Color::WHITE } else { pal.text_muted };
+        self.fill_surface(c, cx, btn_y, half, btn_h, btn_r, ok_bg);
+        c.draw_text_centered(&modal.confirm_label, cx + half * 0.5, btn_y + c.dp(9.5), c.dp(14.0), ok_fg, true);
+        self.hitboxes.push(HitBox { x: cx, y: btn_y, w: half, h: btn_h, action: Action::SubmitTextModal });
+    }
+
+    fn render_info_dialog(&mut self, c: &mut Canvas, pal: &Palette, dlg: &InfoDialog) {
+        let w = c.pixmap.width() as f32;
+        let h = c.pixmap.height() as f32;
+        self.hitboxes.clear();
+        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 140));
+        self.hitboxes.push(HitBox { x: 0.0, y: 0.0, w, h, action: Action::CloseInfoDialog });
+
+        let pad = c.dp(16.0);
+        let cw = w - pad * 2.0;
+        let max_val_w = cw - c.dp(40.0);
+        let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
+        let mut body_h = 0.0f32;
+        for (k, v) in &dlg.rows {
+            let lines = c.wrap_text(v, max_val_w, c.dp(12.0), false);
+            body_h += c.dp(22.0) + lines.len() as f32 * c.dp(17.0) + c.dp(10.0);
+            blocks.push((k.clone(), lines));
+        }
+
+        let btn_h = c.dp(44.0);
+        let sheet_h = c.dp(74.0) + body_h + btn_h + c.dp(20.0);
+        let sy = h - sheet_h - c.dp(20.0);
+        self.fill_surface(c, pad, sy, cw, sheet_h, c.dp(24.0), pal.card);
+        self.hitboxes.push(HitBox { x: pad, y: sy, w: cw, h: sheet_h, action: Action::Noop });
+
+        let short_t: String = dlg.title.chars().take(28).collect();
+        c.draw_text(&short_t, pad + c.dp(20.0), sy + c.dp(20.0), c.dp(16.5), pal.text_primary, true);
+        let mut cy = sy + c.dp(54.0);
+        for (k, lines) in blocks {
+            c.draw_text(&k, pad + c.dp(20.0), cy, c.dp(12.2), pal.accent, true);
+            cy += c.dp(20.0);
+            for l in lines {
+                c.draw_text(&l, pad + c.dp(20.0), cy, c.dp(12.0), pal.text_primary, false);
+                cy += c.dp(17.0);
+            }
+            cy += c.dp(10.0);
+        }
+
+        let by = sy + sheet_h - btn_h - c.dp(16.0);
+        let br = if self.is_hyperos() { c.dp(14.0) } else { btn_h * 0.5 };
+        self.fill_surface(c, pad + c.dp(20.0), by, cw - c.dp(40.0), btn_h, br, pal.accent);
+        c.draw_text_centered("关闭", pad + cw * 0.5, by + c.dp(12.5), c.dp(14.5), Color::WHITE, true);
+        self.hitboxes.push(HitBox { x: pad + c.dp(20.0), y: by, w: cw - c.dp(40.0), h: btn_h, action: Action::CloseInfoDialog });
     }
 
     fn render_settings(&mut self, c: &mut Canvas, pal: &Palette, _info: &DeviceInfo) {
@@ -5395,5 +6528,98 @@ impl App {
         }
         self.finish_scroll_bounds(c, y);
         self.render_sub_header_overlay(c, pal, "备份与恢复");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_core::MockBackend;
+
+    #[test]
+    fn terminal_cd_pwd_history_and_tab_completion() {
+        let mut app = App::default();
+        let mut backend = MockBackend::default();
+        app.page = Page::Terminal;
+
+        // cd relative + parent + tilde
+        app.exec_terminal_command("cd Download", &mut backend);
+        assert_eq!(app.term_cwd, PathBuf::from("/sdcard/Download"));
+        app.exec_terminal_command("cd ..", &mut backend);
+        assert_eq!(app.term_cwd, PathBuf::from("/sdcard"));
+        app.exec_terminal_command("cd /", &mut backend);
+        assert_eq!(app.term_cwd, PathBuf::from("/"));
+        app.exec_terminal_command("cd ~", &mut backend);
+        assert_eq!(app.term_cwd, PathBuf::from("/sdcard"));
+
+        // Tab completion on MockBackend entry `KernelSU_Next_v3.3.1.zip` and `Download/`
+        app.term_input = "ls Ker".into();
+        app.term_tab_complete(&backend);
+        assert_eq!(app.term_input, "ls KernelSU_Next_v3.3.1.zip");
+
+        app.term_input = "cd Dow".into();
+        app.term_tab_complete(&backend);
+        assert_eq!(app.term_input, "cd Download/");
+
+        // History up/down navigation
+        app.term_input = "echo first".into();
+        app.execute_action(Action::TermExec, &mut backend);
+        app.term_input = "echo second".into();
+        app.execute_action(Action::TermExec, &mut backend);
+        app.execute_action(Action::TermHistoryPrev, &mut backend);
+        assert_eq!(app.term_input, "echo second");
+        app.execute_action(Action::TermHistoryPrev, &mut backend);
+        assert_eq!(app.term_input, "echo first");
+        app.execute_action(Action::TermHistoryNext, &mut backend);
+        assert_eq!(app.term_input, "echo second");
+        app.execute_action(Action::TermHistoryNext, &mut backend);
+        assert!(app.term_input.is_empty());
+    }
+
+    #[test]
+    fn format_data_modal_requires_exact_yes() {
+        let mut app = App::default();
+        let mut backend = MockBackend::default();
+        app.execute_action(Action::OpenFormatDataModal, &mut backend);
+        assert!(app.text_modal.is_some());
+
+        // Typing "no" must NOT close modal or wipe
+        app.execute_action(Action::KbChar("n"), &mut backend);
+        app.execute_action(Action::KbChar("o"), &mut backend);
+        app.execute_action(Action::SubmitTextModal, &mut backend);
+        assert!(app.text_modal.is_some());
+
+        // Backspace + type "yes" must succeed and close modal
+        app.execute_action(Action::KbBackspace, &mut backend);
+        app.execute_action(Action::KbBackspace, &mut backend);
+        app.execute_action(Action::KbChar("y"), &mut backend);
+        app.execute_action(Action::KbChar("e"), &mut backend);
+        app.execute_action(Action::KbChar("s"), &mut backend);
+        app.execute_action(Action::SubmitTextModal, &mut backend);
+        assert!(app.text_modal.is_none());
+        assert!(app.toast.as_deref().unwrap_or("").contains("格式化 Data"));
+    }
+
+    #[test]
+    fn file_manager_batch_copy_and_move() {
+        let mut app = App::default();
+        let mut backend = MockBackend::default();
+        app.execute_action(Action::ToggleFileMultiSelect, &mut backend);
+        app.execute_action(Action::ToggleFileChecked(PathBuf::from("/sdcard/a.zip")), &mut backend);
+        app.execute_action(Action::ToggleFileChecked(PathBuf::from("/sdcard/b.zip")), &mut backend);
+        app.execute_action(Action::CopyCheckedFiles, &mut backend);
+        assert_eq!(app.file_clipboard.len(), 2);
+        assert!(!app.file_clipboard_move);
+        assert!(!app.file_multi_select);
+
+        app.execute_action(Action::PasteFile, &mut backend);
+        assert_eq!(app.file_clipboard.len(), 2); // Copy retains clipboard
+
+        app.execute_action(Action::ToggleFileMultiSelect, &mut backend);
+        app.execute_action(Action::ToggleFileChecked(PathBuf::from("/sdcard/a.zip")), &mut backend);
+        app.execute_action(Action::MoveCheckedFiles, &mut backend);
+        assert!(app.file_clipboard_move);
+        app.execute_action(Action::PasteFile, &mut backend);
+        assert!(app.file_clipboard.is_empty()); // Move clears clipboard after paste
     }
 }

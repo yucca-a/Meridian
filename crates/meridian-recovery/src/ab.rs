@@ -88,6 +88,88 @@ pub fn resolve_partition_block(name: &str) -> Option<String> {
     None
 }
 
+/// Resolve one or two block devices for a partition given a slot mode:
+/// `"current"` (active slot or plain), `"_a"`, `"_b"`, or `"both"` (A + B).
+pub fn resolve_partition_block_for_slot(name: &str, slot_mode: &str) -> Vec<(String, String)> {
+    let mut targets = Vec::new();
+    match slot_mode {
+        "_a" | "_b" => {
+            let slotted = format!("/dev/block/by-name/{name}{slot_mode}");
+            if Path::new(&slotted).exists() {
+                targets.push((format!("{name}{slot_mode}"), slotted));
+            } else {
+                let plain = format!("/dev/block/by-name/{name}");
+                if Path::new(&plain).exists() {
+                    targets.push((name.to_string(), plain));
+                }
+            }
+        }
+        "both" => {
+            for suf in ["_a", "_b"] {
+                let slotted = format!("/dev/block/by-name/{name}{suf}");
+                if Path::new(&slotted).exists() {
+                    targets.push((format!("{name}{suf}"), slotted));
+                }
+            }
+            if targets.is_empty() {
+                let plain = format!("/dev/block/by-name/{name}");
+                if Path::new(&plain).exists() {
+                    targets.push((name.to_string(), plain));
+                }
+            }
+        }
+        _ => {
+            if let Some(dev) = resolve_partition_block(name) {
+                let disp = Path::new(&dev)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| name.to_string());
+                targets.push((disp, dev));
+            }
+        }
+    }
+    targets
+}
+
+/// Dynamically probe real flashable image partitions present under `/dev/block/by-name/`.
+pub fn probe_flashable_partitions() -> Vec<meridian_core::FlashablePartition> {
+    let candidates: &[(&str, &str)] = &[
+        ("boot", "Boot (内核)"),
+        ("init_boot", "Init Boot (Ramdisk)"),
+        ("recovery", "Recovery"),
+        ("vendor_boot", "Vendor Boot"),
+        ("vendor_kernel_boot", "Vendor Kernel Boot"),
+        ("dtbo", "DTBO"),
+        ("vbmeta", "VBMeta"),
+        ("vbmeta_system", "VBMeta System"),
+        ("vbmeta_vendor", "VBMeta Vendor"),
+        ("super", "Super (动态分区)"),
+        ("optics", "Optics"),
+        ("prism", "Prism"),
+        ("modem", "Modem"),
+    ];
+    let mut out = Vec::new();
+    for &(name, label) in candidates {
+        let a = format!("/dev/block/by-name/{name}_a");
+        let b = format!("/dev/block/by-name/{name}_b");
+        let plain = format!("/dev/block/by-name/{name}");
+        if Path::new(&a).exists() || Path::new(&b).exists() {
+            out.push(meridian_core::FlashablePartition {
+                name: name.into(),
+                label: label.into(),
+                is_slotted: true,
+            });
+        } else if Path::new(&plain).exists() {
+            out.push(meridian_core::FlashablePartition {
+                name: name.into(),
+                label: label.into(),
+                is_slotted: false,
+            });
+        }
+    }
+    out
+}
+
 /// Switch active A/B slot to `"_a"` or `"_b"` by updating AOSP `bootloader_control` in `/misc`
 /// (with `bootctl` fallback if present in ramdisk).
 pub fn set_active_slot(target: &str) -> Result<String> {
