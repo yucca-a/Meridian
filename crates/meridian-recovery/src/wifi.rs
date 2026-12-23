@@ -116,23 +116,35 @@ pub fn start_background_worker() {
                                 g.status.available = true;
                             }
                             dirty_bg.store(true, Ordering::Relaxed);
+                            let mut boot_msg = String::new();
                             if find_wlan_iface().is_none() {
-                                let _ = bootstrap_wifi_driver();
+                                boot_msg = bootstrap_wifi_driver();
                             }
                             if let Some(iface) = find_wlan_iface() {
                                 let _ = iface_up(&iface);
                                 let _ = ensure_wpa_supplicant(&iface);
-                            }
-                            let res = scan_networks_sync();
-                            let st = query_wifi_status_sync();
-                            if let Ok(mut g) = cache_bg.lock() {
-                                if g.enabled {
-                                    g.status = st;
-                                    if let Ok(list) = res {
-                                        g.networks = list;
+                                let res = scan_networks_sync();
+                                let st = query_wifi_status_sync();
+                                if let Ok(mut g) = cache_bg.lock() {
+                                    if g.enabled {
+                                        g.status = st;
+                                        if let Ok(list) = res {
+                                            g.networks = list;
+                                        }
+                                        g.busy_label = None;
                                     }
-                                    g.busy_label = None;
                                 }
+                            } else if let Ok(mut g) = cache_bg.lock() {
+                                g.enabled = false;
+                                g.networks.clear();
+                                g.busy_label = None;
+                                g.status = WifiStatus {
+                                    available: false,
+                                    connected: false,
+                                    ssid: String::new(),
+                                    ip: String::new(),
+                                    detail: if boot_msg.is_empty() { "未检测到 Wi-Fi 设备".into() } else { boot_msg },
+                                };
                             }
                             dirty_bg.store(true, Ordering::Relaxed);
                         }
@@ -861,12 +873,20 @@ pub fn bootstrap_wifi_driver() -> String {
         &["ext4", "f2fs"],
     );
 
-    // 2. Point kernel firmware loader to /vendor/firmware if Wi-Fi firmware lives there
-    // (Critical on Snapdragon 8 Gen 2/3/Elite: kiwi/amss20.bin lives in /vendor/firmware/kiwi/)
+    // 2. Point kernel firmware loader to the REAL Wi-Fi firmware directory.
+    // On Qualcomm WCN785x (peach / SM8850), amss20.bin lives in /vendor/firmware_mnt/image/peach/,
+    // whereas on older Snapdragon 8 Gen 2/3 (kiwi/qca6490), it may live in /vendor/firmware/kiwi/.
+    // NEVER clobber firmware_class.path with /vendor/firmware when peach firmware is in firmware_mnt/image!
+    let peach_fw_in_mnt = Path::new("/vendor/firmware_mnt/image/peach/amss20.bin").is_file()
+        || Path::new("/vendor/firmware_mnt/image/kiwi/amss20.bin").is_file();
     let vendor_fw_present = Path::new("/vendor/firmware/kiwi").is_dir()
         || Path::new("/vendor/firmware/wlan").is_dir()
         || Path::new("/vendor/firmware/qca6490").is_dir();
-    if vendor_fw_present {
+    if peach_fw_in_mnt {
+        if std::fs::write("/sys/module/firmware_class/parameters/path", "/vendor/firmware_mnt/image").is_ok() {
+            wifi_log("set firmware_class.path = /vendor/firmware_mnt/image");
+        }
+    } else if vendor_fw_present {
         if std::fs::write("/sys/module/firmware_class/parameters/path", "/vendor/firmware").is_ok() {
             wifi_log("set firmware_class.path = /vendor/firmware");
         }
@@ -885,6 +905,30 @@ pub fn bootstrap_wifi_driver() -> String {
         "partitions: vendor_dlkm={dlkm_ok}, vendor={vendor_ok}, firmware_mnt={fw_ok}, total_ko={}",
         kos.len()
     ));
+
+    // 3.2. CRITICAL CRASH GUARD for Qualcomm WCN785x PCIe MHI (cnss-peach / SM8850):
+    // Loading cnss2.ko without BOTH (a) /vendor/firmware_mnt/image/peach/amss20.bin AND
+    // (b) a runnable qrtr-ns + cnss-daemon causes deterministic `mhi_110e SYS ERROR` SSR kernel panic
+    // and immediately reboots the device back into Android!
+    let is_cnss_peach = Path::new("/sys/devices/platform/soc/b0000000.qcom,cnss-peach").exists()
+        || kos.iter().any(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().contains("peach"))
+                .unwrap_or(false)
+        });
+    if is_cnss_peach {
+        let has_vndk = Path::new("/system/lib64/libvndksupport.so").is_file()
+            || Path::new("/vendor/lib64/libvndksupport.so").is_file();
+        if !peach_fw_in_mnt || !has_vndk {
+            let reason = if !peach_fw_in_mnt {
+                "WCN785x 固件未挂载（已安全拦截以防内核重启）"
+            } else {
+                "WCN785x Wi-Fi 7 需运行 cnss-daemon（当前恢复环境暂未启用，已防重启）"
+            };
+            wifi_log(&format!("GUARD: skipped cnss2/peach insmod: {reason} (fw={peach_fw_in_mnt}, vndk={has_vndk})"));
+            return reason.to_string();
+        }
+    }
 
     // 3.5. Self-heal USB ConfigFS/FunctionFS ADB on GKI 6.6+ devices (S25 Ultra / SM8750)
     ensure_adb_usb_gadget(&kos);

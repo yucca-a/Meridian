@@ -657,7 +657,9 @@ impl App {
                     self.wifi_password.clear();
                     self.wifi_shift_mode = 0;
                     self.wifi_kb_symbols = false;
-                    let _ = backend.wifi_scan();
+                    if backend.wifi_status().available {
+                        let _ = backend.wifi_scan();
+                    }
                 }
             }
             Action::Back => {
@@ -4572,8 +4574,12 @@ impl App {
         y += bar_h + c.dp(20.0);
 
         if !st.available {
+            if !st.detail.is_empty() && st.detail != "已关闭" {
+                c.draw_text(&st.detail, pad + c.dp(16.0), y, c.dp(13.0), pal.text_secondary, false);
+                y += c.dp(24.0);
+            }
             self.finish_scroll_bounds(c, y);
-            self.render_sub_header_overlay(c, pal, "Wi-Fi");
+            self.render_sub_header_overlay(c, pal, if self.is_hyperos() { "WLAN" } else { "Wi-Fi" });
             return;
         }
 
