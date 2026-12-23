@@ -3,6 +3,7 @@ use tiny_skia::Color;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkinStyle {
     OneUi,
+    HyperOs,
     OxygenOs,
 }
 
@@ -70,6 +71,40 @@ impl Palette {
                 danger: rgba(187, 51, 34, 255),
                 switch_off: rgba(153, 153, 157, 255),   // #99999D sesl_switch_track_off
                 card_radius_dp: 26.0,                   // 26dp One UI 9 card radius
+                is_dark: false,
+            },
+            (SkinStyle::HyperOs, ColorMode::Dark) => Self {
+                bg: rgba(0, 0, 0, 255),                 // True AMOLED Black (HyperOS Dark)
+                card: rgba(31, 31, 31, 255),            // #1F1F1F Miuix dark surfaceContainer
+                card_alt: rgba(44, 44, 44, 255),        // #2C2C2C Miuix dark secondary surface
+                divider: rgba(51, 51, 51, 255),         // #333333 Miuix dark hairline
+                accent: rgba(39, 122, 247, 255),        // #277AF7 authentic HyperOS Dark Blue
+                accent_soft: rgba(39, 122, 247, 40),
+                text_primary: rgba(242, 242, 242, 255), // #F2F2F2 HyperOS dark primary
+                text_secondary: rgba(153, 153, 153, 255), // #999999 HyperOS dark summary
+                text_muted: rgba(112, 112, 112, 255),   // #707070 HyperOS dark muted
+                success: rgba(52, 199, 89, 255),
+                warning: rgba(255, 179, 64, 255),
+                danger: rgba(255, 69, 58, 255),
+                switch_off: rgba(68, 68, 68, 255),      // #444444 HyperOS dark switch track off
+                card_radius_dp: 16.0,                   // 16dp Miuix CardDefaults squircle radius
+                is_dark: true,
+            },
+            (SkinStyle::HyperOs, ColorMode::Light) => Self {
+                bg: rgba(247, 247, 247, 255),           // #F7F7F7 authentic HyperOS Light canvas
+                card: rgba(255, 255, 255, 255),         // #FFFFFF pure white squircle card
+                card_alt: rgba(239, 239, 239, 255),     // #EFEFEF Miuix light secondary surface
+                divider: rgba(230, 230, 230, 255),      // #E6E6E6 Miuix light hairline
+                accent: rgba(52, 130, 255, 255),        // #3482FF authentic HyperOS Light Blue
+                accent_soft: rgba(52, 130, 255, 28),
+                text_primary: rgba(0, 0, 0, 255),       // #000000 crisp HyperOS primary text
+                text_secondary: rgba(102, 102, 102, 255), // #666666 HyperOS summary text
+                text_muted: rgba(153, 153, 153, 255),   // #999999 HyperOS muted caption
+                success: rgba(40, 188, 92, 255),
+                warning: rgba(224, 134, 0, 255),
+                danger: rgba(230, 57, 46, 255),
+                switch_off: rgba(224, 224, 224, 255),   // #E0E0E0 HyperOS light switch track off
+                card_radius_dp: 16.0,                   // 16dp Miuix CardDefaults squircle radius
                 is_dark: false,
             },
             (SkinStyle::OxygenOs, ColorMode::Dark) => Self {

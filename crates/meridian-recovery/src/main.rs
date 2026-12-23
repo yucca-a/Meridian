@@ -1888,7 +1888,16 @@ fn detect_default_skin() -> SkinStyle {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
         .unwrap_or_default();
-    if brand.contains("oneplus") || brand.contains("oplus") || brand.contains("realme") {
+    let mfr = Command::new("getprop")
+        .arg("ro.product.manufacturer")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
+        .unwrap_or_default();
+    let combined = format!("{brand} {mfr}");
+    if combined.contains("xiaomi") || combined.contains("redmi") || combined.contains("poco") {
+        SkinStyle::HyperOs
+    } else if combined.contains("oneplus") || combined.contains("oplus") || combined.contains("realme") {
         SkinStyle::OxygenOs
     } else {
         SkinStyle::OneUi

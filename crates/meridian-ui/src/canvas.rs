@@ -115,6 +115,18 @@ impl<'a> Canvas<'a> {
         self.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
+    /// HyperOS / Miuix continuous-curvature squircle (smooth rounded corner).
+    pub fn fill_squircle(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let Some(path) = squircle_rect_path(x, y, w, h, r) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        self.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
     pub fn stroke_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, color: Color) {
         let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
         let Some(path) = rounded_rect_path(x, y, w, h, r) else {
@@ -292,6 +304,27 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
     pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
     pb.line_to(x, y + r);
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+/// G2-like smooth superellipse squircle path (extended tangent shoulder for HyperOS / Miuix feel).
+fn squircle_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if r <= 0.5 {
+        return rounded_rect_path(x, y, w, h, r);
+    }
+    let s = (r * 1.24).min(w * 0.5).min(h * 0.5);
+    let c = s * 0.54;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + s, y);
+    pb.line_to(x + w - s, y);
+    pb.cubic_to(x + w - c, y, x + w, y + c, x + w, y + s);
+    pb.line_to(x + w, y + h - s);
+    pb.cubic_to(x + w, y + h - c, x + w - c, y + h, x + w - s, y + h);
+    pb.line_to(x + s, y + h);
+    pb.cubic_to(x + c, y + h, x, y + h - c, x, y + h - s);
+    pb.line_to(x, y + s);
+    pb.cubic_to(x, y + c, x + c, y, x + s, y);
     pb.close();
     pb.finish()
 }
