@@ -199,6 +199,13 @@ jobs:
           fi
           ls -lh dist/
 
+      - name: Upload standalone aarch64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: meridian-recovery-aarch64
+          path: target/aarch64-unknown-linux-musl/release/meridian-recovery
+          retention-days: 14
+
       - name: Upload Odin package artifact
         uses: actions/upload-artifact@v4
         with:
