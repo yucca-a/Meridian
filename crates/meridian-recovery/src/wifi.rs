@@ -849,24 +849,39 @@ pub fn bootstrap_wifi_driver() -> String {
     }
     wifi_log("bootstrapping universal dynamic Wi-Fi driver...");
 
-    // 1. Map & mount read-only vendor_dlkm, vendor, firmware_mnt, persist
+    // 1. Map & mount read-only system_dlkm, vendor_dlkm, vendor, firmware_mnt, persist
+    let sys_dlkm_ok = map_and_mount_logical("system_dlkm", "/system_dlkm");
     let dlkm_ok = map_and_mount_logical("vendor_dlkm", "/vendor_dlkm");
     let vendor_ok = map_and_mount_logical("vendor", "/vendor");
 
+    let slot = Command::new("getprop")
+        .arg("ro.boot.slot_suffix")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
     let mut fw_ok = is_mounted("/vendor/firmware_mnt");
     if !fw_ok {
-        for dev in [
-            "/dev/block/by-name/apnhlos",
-            "/dev/block/by-name/modem",
-            "/dev/block/by-name/modem_a",
-            "/dev/block/by-name/modem_b",
-        ] {
+        let mut fw_devs: Vec<String> = Vec::new();
+        if !slot.is_empty() {
+            fw_devs.push(format!("/dev/block/by-name/modem{slot}"));
+        }
+        fw_devs.extend([
+            "/dev/block/by-name/apnhlos".to_string(),
+            "/dev/block/by-name/modem".to_string(),
+            "/dev/block/by-name/modem_a".to_string(),
+            "/dev/block/by-name/modem_b".to_string(),
+        ]);
+        for dev in &fw_devs {
             if mount_ro_any(dev, "/vendor/firmware_mnt", &["vfat", "ext4", "erofs"]) {
                 fw_ok = true;
                 break;
             }
         }
     }
+    let _ = std::fs::create_dir_all("/mnt/vendor/persist");
+    let _ = std::fs::create_dir_all("/data/vendor/wlan_logs");
     let _ = mount_ro_any(
         "/dev/block/by-name/persist",
         "/mnt/vendor/persist",
@@ -876,7 +891,6 @@ pub fn bootstrap_wifi_driver() -> String {
     // 2. Point kernel firmware loader to the REAL Wi-Fi firmware directory.
     // On Qualcomm WCN785x (peach / SM8850), amss20.bin lives in /vendor/firmware_mnt/image/peach/,
     // whereas on older Snapdragon 8 Gen 2/3 (kiwi/qca6490), it may live in /vendor/firmware/kiwi/.
-    // NEVER clobber firmware_class.path with /vendor/firmware when peach firmware is in firmware_mnt/image!
     let peach_fw_in_mnt = Path::new("/vendor/firmware_mnt/image/peach/amss20.bin").is_file()
         || Path::new("/vendor/firmware_mnt/image/kiwi/amss20.bin").is_file();
     let vendor_fw_present = Path::new("/vendor/firmware/kiwi").is_dir()
@@ -892,86 +906,152 @@ pub fn bootstrap_wifi_driver() -> String {
         }
     }
 
-    // 3. Collect .ko modules from mounted vendor_dlkm / vendor / ramdisk
+    // 3. Collect .ko modules from mounted system_dlkm / vendor_dlkm / vendor / ramdisk
     let mut kos = Vec::new();
-    for root in [
-        "/vendor_dlkm/lib/modules",
-        "/vendor/lib/modules",
-        "/lib/modules",
+    for (root, depth) in [
+        ("/system_dlkm/lib/modules", 6),
+        ("/vendor_dlkm/lib/modules", 4),
+        ("/vendor/lib/modules", 4),
+        ("/lib/modules", 4),
     ] {
-        collect_ko_files(Path::new(root), 3, &mut kos);
+        collect_ko_files(Path::new(root), depth, &mut kos);
     }
     wifi_log(&format!(
-        "partitions: vendor_dlkm={dlkm_ok}, vendor={vendor_ok}, firmware_mnt={fw_ok}, total_ko={}",
+        "partitions: system_dlkm={sys_dlkm_ok}, vendor_dlkm={dlkm_ok}, vendor={vendor_ok}, firmware_mnt={fw_ok}, total_ko={}",
         kos.len()
     ));
 
-    // 3.2. CRITICAL CRASH GUARD for Qualcomm WCN785x PCIe MHI (cnss-peach / SM8850):
-    // Loading cnss2.ko without BOTH (a) /vendor/firmware_mnt/image/peach/amss20.bin AND
-    // (b) a runnable qrtr-ns + cnss-daemon causes deterministic `mhi_110e SYS ERROR` SSR kernel panic
-    // and immediately reboots the device back into Android!
+    // 3.2. Detect Qualcomm PCIe MHI WCN785x (peach) / kiwi / wcn7750 platform
     let is_cnss_peach = Path::new("/sys/devices/platform/soc/b0000000.qcom,cnss-peach").exists()
-        || kos.iter().any(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().contains("peach"))
-                .unwrap_or(false)
-        });
-    if is_cnss_peach {
-        let has_vndk = Path::new("/system/lib64/libvndksupport.so").is_file()
-            || Path::new("/vendor/lib64/libvndksupport.so").is_file();
-        if !peach_fw_in_mnt || !has_vndk {
-            let reason = if !peach_fw_in_mnt {
-                "WCN785x 固件未挂载（已安全拦截以防内核重启）"
-            } else {
-                "WCN785x Wi-Fi 7 需运行 cnss-daemon（当前恢复环境暂未启用，已防重启）"
-            };
-            wifi_log(&format!("GUARD: skipped cnss2/peach insmod: {reason} (fw={peach_fw_in_mnt}, vndk={has_vndk})"));
-            return reason.to_string();
+        || std::fs::read_dir("/sys/devices/platform/soc")
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .any(|e| e.file_name().to_string_lossy().contains("cnss-peach"))
+            })
+            .unwrap_or(false);
+    let is_cnss_kiwi = std::fs::read_dir("/sys/devices/platform/soc")
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().contains("cnss-kiwi"))
+        })
+        .unwrap_or(false);
+
+    if is_cnss_peach && !peach_fw_in_mnt {
+        let reason = "WCN785x 固件未挂载（已安全拦截以防内核重启）";
+        wifi_log(&format!("GUARD: skipped cnss2/peach insmod: {reason}"));
+        return reason.to_string();
+    }
+
+    // 3.3. Start Qualcomm cnss-daemon BEFORE loading cnss2.ko so QMI WLFW handshake succeeds!
+    // Put /system/lib64 BEFORE /vendor/lib64 so stock recovery libutils.so is resolved cleanly
+    // without requiring full system_a VNDK libraries.
+    if (is_cnss_peach || is_cnss_kiwi) && Path::new("/vendor/bin/cnss-daemon").is_file() {
+        let already_running = Command::new("pidof")
+            .arg("cnss-daemon")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !already_running {
+            match Command::new("/vendor/bin/cnss-daemon")
+                .args(["-n", "-l"])
+                .env("LD_LIBRARY_PATH", "/system/lib64:/vendor/lib64")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(_) => {
+                    wifi_log("started /vendor/bin/cnss-daemon with LD_LIBRARY_PATH=/system/lib64:/vendor/lib64");
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+                Err(e) => {
+                    wifi_log(&format!("failed to start cnss-daemon: {e}"));
+                    if is_cnss_peach {
+                        return "无法启动 cnss-daemon（已安全拦截防重启）".to_string();
+                    }
+                }
+            }
         }
     }
 
     // 3.5. Self-heal USB ConfigFS/FunctionFS ADB on GKI 6.6+ devices (S25 Ultra / SM8750)
     ensure_adb_usb_gadget(&kos);
 
-    // 4. Load Wi-Fi dependency stack in order (with automatic modules.dep recursive resolution!)
-    let order = [
+    // 4. Load core Wi-Fi & CNSS platform dependency stack first
+    let base_order = [
+        "rfkill.ko",
+        "cfg80211.ko",
+        "smem-mailbox*",
         "smem_mailbox*",
         "qcom_smem*",
+        "qcom_ramdump.ko",
+        "qcom_va_minidump.ko",
+        "rmnet_mem.ko",
+        "gsim.ko",
+        "ipam.ko",
         "cnss_utils.ko",
         "cnss_prealloc.ko",
         "cnss_nl.ko",
         "wlan_firmware_service.ko",
         "cnss_plat_ipc_qmi_svc.ko",
         "cnss2.ko",
-        "qca_cld3_*",
-        "wlan.ko",
-        "bcmdhd*",
-        "dhd.ko",
-        "wmt_drv.ko",
-        "wlan_drv_*",
     ];
-    let loaded = insmod_if_match(&kos, &order);
+    let mut loaded = insmod_if_match(&kos, &base_order);
 
-    // 5. Trigger Qualcomm cnss2 fs_ready + /dev/wlan ON (ONLY when firmware directory is mounted!)
-    if find_wlan_iface().is_none() && (vendor_fw_present || fw_ok) {
+    // 4.5. Enable graceful WLAN SSR recovery (recovery=3 prevents kernel panic!) & signal fs_ready=1
+    if Path::new("/sys/kernel/cnss/recovery").exists() {
+        if std::fs::write("/sys/kernel/cnss/recovery", "3").is_ok() {
+            wifi_log("enabled graceful /sys/kernel/cnss/recovery = 3");
+        }
+    }
+    if vendor_fw_present || fw_ok {
+        let mut signaled = false;
+        if Path::new("/sys/kernel/cnss/fs_ready").exists() {
+            if std::fs::write("/sys/kernel/cnss/fs_ready", "1").is_ok() {
+                wifi_log("triggered /sys/kernel/cnss/fs_ready = 1");
+                signaled = true;
+            }
+        }
         if let Ok(entries) = std::fs::read_dir("/sys/devices/platform/soc") {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if name.contains("cnss") {
                     let fs_ready = e.path().join("fs_ready");
-                    if fs_ready.exists() {
-                        if std::fs::write(&fs_ready, "1").is_ok() {
-                            wifi_log(&format!("triggered {}", fs_ready.display()));
-                        }
+                    if fs_ready.exists() && std::fs::write(&fs_ready, "1").is_ok() {
+                        wifi_log(&format!("triggered {}", fs_ready.display()));
+                        signaled = true;
                     }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(600));
-        if find_wlan_iface().is_none() && Path::new("/dev/wlan").exists() {
-            if std::fs::write("/dev/wlan", "ON").is_ok() {
-                wifi_log("triggered /dev/wlan ON");
-            }
+        if signaled {
+            // Wait for WCN785x QMI WLFW firmware + REGDB + BDF download to finish (~0.8-1.5s)
+            std::thread::sleep(Duration::from_millis(1600));
+        }
+    }
+
+    // 5. Load chip-matched WLAN driver (NEVER load kiwi_v2 + peach_v2 + wcn7750 together!)
+    let wlan_order: Vec<&str> = if is_cnss_peach {
+        vec!["qca_cld3_peach*"]
+    } else if is_cnss_kiwi {
+        vec!["qca_cld3_kiwi*"]
+    } else {
+        vec![
+            "qca_cld3_*",
+            "wlan.ko",
+            "bcmdhd*",
+            "dhd.ko",
+            "wmt_drv.ko",
+            "wlan_drv_*",
+        ]
+    };
+    loaded.extend(insmod_if_match(&kos, &wlan_order));
+
+    // Trigger /dev/wlan ON if interface hasn't registered yet
+    if find_wlan_iface().is_none() && (vendor_fw_present || fw_ok) && Path::new("/dev/wlan").exists() {
+        if std::fs::write("/dev/wlan", "ON").is_ok() {
+            wifi_log("triggered /dev/wlan ON");
         }
     }
 

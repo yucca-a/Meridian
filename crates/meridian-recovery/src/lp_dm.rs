@@ -434,6 +434,7 @@ pub fn bootstrap_dynamic_hardware() {
         .unwrap_or_default();
 
     for (base, mp) in [
+        ("system_dlkm", "/system_dlkm"),
         ("vendor_dlkm", "/vendor_dlkm"),
         ("vendor", "/vendor"),
         ("odm", "/odm"),
