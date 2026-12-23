@@ -42,17 +42,26 @@ static WORKER: OnceLock<WifiWorker> = OnceLock::new();
 
 pub fn start_background_worker() {
     let _ = WORKER.get_or_init(|| {
+        let has_preloaded = find_wlan_iface().is_some();
         let initial = WifiCache {
-            enabled: true,
+            enabled: has_preloaded,
             status: WifiStatus {
-                available: find_wlan_iface().is_some(),
+                available: has_preloaded,
                 connected: false,
                 ssid: String::new(),
                 ip: String::new(),
-                detail: "正在后台准备 Wi-Fi...".into(),
+                detail: if has_preloaded {
+                    "正在初始化 Wi-Fi...".into()
+                } else {
+                    "点击开启或扫描以加载 Wi-Fi".into()
+                },
             },
             networks: Vec::new(),
-            busy_label: Some("正在初始化 Wi-Fi...".into()),
+            busy_label: if has_preloaded {
+                Some("正在初始化 Wi-Fi...".into())
+            } else {
+                None
+            },
         };
         let cache = Arc::new(Mutex::new(initial));
         let ui_dirty = Arc::new(AtomicBool::new(false));
@@ -61,23 +70,21 @@ pub fn start_background_worker() {
         let cache_bg = Arc::clone(&cache);
         let dirty_bg = Arc::clone(&ui_dirty);
         std::thread::spawn(move || {
-            // 1. Fast path if wlan0 already pre-loaded by ramdisk/device init; otherwise silent background bootstrap
-            if find_wlan_iface().is_none() {
-                let _ = bootstrap_wifi_driver();
-            }
+            // Only auto-scan on boot if wlan0 was already brought up by ramdisk/init;
+            // otherwise stay lazy until the user opens/toggles Wi-Fi (saves power & prevents
+            // uninitialized MHI PCIe Wi-Fi chips from tripping watchdog resets at boot).
             if let Some(iface) = find_wlan_iface() {
                 let _ = iface_up(&iface);
                 let _ = ensure_wpa_supplicant(&iface);
+                let nets = scan_networks_sync().unwrap_or_default();
+                let st = query_wifi_status_sync();
+                if let Ok(mut g) = cache_bg.lock() {
+                    g.status = st;
+                    g.networks = nets;
+                    g.busy_label = None;
+                }
+                dirty_bg.store(true, Ordering::Relaxed);
             }
-            // 2. Initial background scan so SSIDs are ready immediately when user opens Wi-Fi page
-            let nets = scan_networks_sync().unwrap_or_default();
-            let st = query_wifi_status_sync();
-            if let Ok(mut g) = cache_bg.lock() {
-                g.status = st;
-                g.networks = nets;
-                g.busy_label = None;
-            }
-            dirty_bg.store(true, Ordering::Relaxed);
 
             // 3. Command loop + periodic passive status refresh every 3s
             loop {
