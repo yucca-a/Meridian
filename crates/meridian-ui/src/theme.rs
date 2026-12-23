@@ -74,37 +74,37 @@ impl Palette {
                 is_dark: false,
             },
             (SkinStyle::HyperOs, ColorMode::Dark) => Self {
-                bg: rgba(0, 0, 0, 255),                 // True AMOLED Black (HyperOS Dark)
-                card: rgba(31, 31, 31, 255),            // #1F1F1F Miuix dark surfaceContainer
-                card_alt: rgba(44, 44, 44, 255),        // #2C2C2C Miuix dark secondary surface
-                divider: rgba(51, 51, 51, 255),         // #333333 Miuix dark hairline
-                accent: rgba(39, 122, 247, 255),        // #277AF7 authentic HyperOS Dark Blue
-                accent_soft: rgba(39, 122, 247, 40),
-                text_primary: rgba(242, 242, 242, 255), // #F2F2F2 HyperOS dark primary
-                text_secondary: rgba(153, 153, 153, 255), // #999999 HyperOS dark summary
-                text_muted: rgba(112, 112, 112, 255),   // #707070 HyperOS dark muted
-                success: rgba(52, 199, 89, 255),
-                warning: rgba(255, 179, 64, 255),
-                danger: rgba(255, 69, 58, 255),
-                switch_off: rgba(68, 68, 68, 255),      // #444444 HyperOS dark switch track off
-                card_radius_dp: 16.0,                   // 16dp Miuix CardDefaults squircle radius
+                bg: rgba(0, 0, 0, 255),                 // #000000 Pure OLED True Black (HyperOS Dark)
+                card: rgba(28, 28, 28, 255),            // #1C1C1C flat dark charcoal (zero border/shadow)
+                card_alt: rgba(46, 46, 46, 255),        // #2E2E2E capsule slider track / secondary fill
+                divider: rgba(46, 46, 46, 255),         // unused inside HyperOS grouped cards
+                accent: rgba(84, 136, 248, 255),        // #5488F8 authentic HyperOS Dark Blue
+                accent_soft: rgba(84, 136, 248, 36),
+                text_primary: rgba(251, 251, 251, 255), // #FBFBFB crisp HyperOS dark primary
+                text_secondary: rgba(141, 141, 141, 255), // #8D8D8D HyperOS dark summary / values
+                text_muted: rgba(86, 86, 86, 255),      // #565656 feather-thin dark chevron
+                success: rgba(29, 205, 58, 255),        // #1DCD3A HyperOS charging battery green
+                warning: rgba(255, 146, 46, 255),       // #FF922E HyperOS warm orange
+                danger: rgba(242, 83, 75, 255),         // #F2534B HyperOS coral red
+                switch_off: rgba(58, 58, 60, 255),      // #3A3A3C HyperOS dark switch track off
+                card_radius_dp: 14.5,                   // crisp 14.5dp (16.2dp smooth shoulder) HyperOS card
                 is_dark: true,
             },
             (SkinStyle::HyperOs, ColorMode::Light) => Self {
-                bg: rgba(247, 247, 247, 255),           // #F7F7F7 authentic HyperOS Light canvas
-                card: rgba(255, 255, 255, 255),         // #FFFFFF pure white squircle card
-                card_alt: rgba(239, 239, 239, 255),     // #EFEFEF Miuix light secondary surface
-                divider: rgba(230, 230, 230, 255),      // #E6E6E6 Miuix light hairline
-                accent: rgba(52, 130, 255, 255),        // #3482FF authentic HyperOS Light Blue
-                accent_soft: rgba(52, 130, 255, 28),
-                text_primary: rgba(0, 0, 0, 255),       // #000000 crisp HyperOS primary text
-                text_secondary: rgba(102, 102, 102, 255), // #666666 HyperOS summary text
-                text_muted: rgba(153, 153, 153, 255),   // #999999 HyperOS muted caption
-                success: rgba(40, 188, 92, 255),
-                warning: rgba(224, 134, 0, 255),
-                danger: rgba(230, 57, 46, 255),
+                bg: rgba(243, 243, 243, 255),           // #F3F3F3 authentic HyperOS Light canvas
+                card: rgba(255, 255, 255, 255),         // #FFFFFF pure white flat card (zero shadow)
+                card_alt: rgba(229, 229, 229, 255),     // #E5E5E5 search pill / slider track
+                divider: rgba(230, 230, 230, 255),      // unused inside HyperOS grouped cards
+                accent: rgba(74, 128, 247, 255),        // #4A80F7 authentic HyperOS Light Blue
+                accent_soft: rgba(74, 128, 247, 28),
+                text_primary: rgba(0, 0, 0, 255),       // #000000 pure HyperOS black
+                text_secondary: rgba(96, 96, 96, 255),  // #606060 crisp readable HyperOS light subtitle
+                text_muted: rgba(163, 163, 163, 255),   // #A3A3A3 feather-thin light chevron
+                success: rgba(29, 205, 58, 255),        // #1DCD3A HyperOS charging battery green
+                warning: rgba(255, 146, 46, 255),       // #FF922E HyperOS warm orange
+                danger: rgba(242, 83, 75, 255),         // #F2534B HyperOS coral red
                 switch_off: rgba(224, 224, 224, 255),   // #E0E0E0 HyperOS light switch track off
-                card_radius_dp: 16.0,                   // 16dp Miuix CardDefaults squircle radius
+                card_radius_dp: 14.5,                   // crisp 14.5dp (16.2dp smooth shoulder) HyperOS card
                 is_dark: false,
             },
             (SkinStyle::OxygenOs, ColorMode::Dark) => Self {

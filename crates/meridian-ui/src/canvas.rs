@@ -32,8 +32,9 @@ impl FontPack {
             "/res/fonts/meridian.ttc",
             "/system/fonts/NotoSansCJK-Regular.ttc",
             "/twres/fonts/DroidSansFallback.ttf",
-            "/mnt/c/Windows/Fonts/NotoSansSC-VF.ttf",
+            "/mnt/c/Windows/Fonts/msyh.ttc",
             "/mnt/c/Windows/Fonts/Deng.ttf",
+            "/mnt/c/Windows/Fonts/NotoSansSC-VF.ttf",
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -42,6 +43,7 @@ impl FontPack {
             "/res/fonts/meridian-bold.ttf",
             "/res/fonts/meridian.ttf",
             "/res/fonts/meridian.ttc",
+            "/mnt/c/Windows/Fonts/msyhbd.ttc",
             "/mnt/c/Windows/Fonts/Dengb.ttf",
             "/mnt/c/Windows/Fonts/NotoSansSC-VF.ttf",
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
@@ -123,6 +125,76 @@ impl<'a> Canvas<'a> {
         };
         let mut paint = Paint::default();
         paint.set_color(color);
+        paint.anti_alias = true;
+        self.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    pub fn stroke_squircle(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, color: Color) {
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let Some(path) = squircle_rect_path(x, y, w, h, r) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke { width, ..Stroke::default() };
+        self.pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// Filled rectangle with independent top and bottom corner radii (for selected first/last rows inside a card).
+    pub fn fill_card_row(&mut self, x: f32, y: f32, w: f32, h: f32, r_top: f32, r_bot: f32, color: Color) {
+        let rt = r_top.min(w * 0.5).min(h * 0.5).max(0.0);
+        let rb = r_bot.min(w * 0.5).min(h * 0.5).max(0.0);
+        let st = (rt * 1.12).min(w * 0.5).min(h * 0.5);
+        let sb = (rb * 1.12).min(w * 0.5).min(h * 0.5);
+        let ct = st * 0.54;
+        let cb = sb * 0.54;
+        let mut pb = PathBuilder::new();
+        pb.move_to(x + st, y);
+        pb.line_to(x + w - st, y);
+        if st > 0.5 {
+            pb.cubic_to(x + w - ct, y, x + w, y + ct, x + w, y + st);
+        }
+        pb.line_to(x + w, y + h - sb);
+        if sb > 0.5 {
+            pb.cubic_to(x + w, y + h - cb, x + w - cb, y + h, x + w - sb, y + h);
+        }
+        pb.line_to(x + sb, y + h);
+        if sb > 0.5 {
+            pb.cubic_to(x + cb, y + h, x, y + h - cb, x, y + h - sb);
+        }
+        pb.line_to(x, y + st);
+        if st > 0.5 {
+            pb.cubic_to(x, y + ct, x + ct, y, x + st, y);
+        }
+        pb.close();
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        self.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    /// Vertical linear-gradient filled squircle (used for HyperOS theme preview cards).
+    pub fn fill_squircle_vgrad(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, top: Color, bottom: Color) {
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let Some(path) = squircle_rect_path(x, y, w, h, r) else {
+            return;
+        };
+        let Some(shader) = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(x, y),
+            tiny_skia::Point::from_xy(x, y + h),
+            vec![
+                tiny_skia::GradientStop::new(0.0, top),
+                tiny_skia::GradientStop::new(1.0, bottom),
+            ],
+            tiny_skia::SpreadMode::Pad,
+            Transform::identity(),
+        ) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.shader = shader;
         paint.anti_alias = true;
         self.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
@@ -308,12 +380,12 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
     pb.finish()
 }
 
-/// G2-like smooth superellipse squircle path (extended tangent shoulder for HyperOS / Miuix feel).
+/// G2-like smooth superellipse squircle path (crisp HyperOS / Miuix continuous curvature).
 fn squircle_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     if r <= 0.5 {
         return rounded_rect_path(x, y, w, h, r);
     }
-    let s = (r * 1.24).min(w * 0.5).min(h * 0.5);
+    let s = (r * 1.12).min(w * 0.5).min(h * 0.5);
     let c = s * 0.54;
     let mut pb = PathBuilder::new();
     pb.move_to(x + s, y);

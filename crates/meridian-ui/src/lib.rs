@@ -41,6 +41,7 @@ pub enum Action {
     Wipe(String),
     Reboot(RebootTarget),
     ToggleColorMode,
+    SetColorMode(ColorMode),
     ToggleSkinStyle,
     CycleTimezone,
     SetTimezone(i32),
@@ -374,13 +375,14 @@ impl App {
             self.page = Page::Home;
             return true;
         }
-        // Check sliders inside Quick Panel first for instant tap-to-set
-        if self.quick_panel_open {
+        // Check sliders inside Quick Panel OR HyperOS Settings page for instant tap-to-set
+        if self.quick_panel_open || (self.is_hyperos() && self.page == Page::Settings) {
             let dp = (self.last_screen_w / 360.0).max(1.0);
+            let has_auto_btn = self.quick_panel_open;
             if let Some(s) = self.brightness_slider {
                 if x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h {
-                    // Rightmost 42dp circle is the dedicated 'A' (Auto-Brightness) toggle button
-                    if x >= s.x + s.w - dp * 42.0 {
+                    // Rightmost 42dp circle in Quick Panel is the dedicated 'A' (Auto-Brightness) toggle button
+                    if has_auto_btn && x >= s.x + s.w - dp * 42.0 {
                         self.auto_brightness = !self.auto_brightness;
                         self.settings_dirty = true;
                         self.toast = Some(if self.auto_brightness {
@@ -393,7 +395,7 @@ impl App {
                         }
                         return true;
                     }
-                    let usable_w = (s.w - dp * 42.0).max(1.0);
+                    let usable_w = if has_auto_btn { (s.w - dp * 42.0).max(1.0) } else { s.w.max(1.0) };
                     let pct = (((x - s.x) / usable_w).clamp(0.01, 1.0) * 100.0).round().max(1.0) as u8;
                     self.brightness_pct = pct.clamp(1, 100);
                     self.brightness_user_adjusted = true;
@@ -410,6 +412,7 @@ impl App {
                     let pct = (((x - s.x) / s.w.max(1.0)).clamp(0.0, 1.0) * 100.0).round() as u8;
                     self.haptic_pct = pct.clamp(0, 100);
                     self.haptic_enabled = self.haptic_pct > 0;
+                    self.settings_dirty = true;
                     backend.vibrate(self.haptic_pct, 25);
                     return true;
                 }
@@ -1071,6 +1074,14 @@ impl App {
                 self.qp_backdrop_prewarm = None;
                 self.settings_dirty = true;
             }
+            Action::SetColorMode(target_mode) => {
+                if self.mode != target_mode {
+                    self.mode = target_mode;
+                    self.qp_backdrop = None;
+                    self.qp_backdrop_prewarm = None;
+                    self.settings_dirty = true;
+                }
+            }
             Action::ToggleSkinStyle => {
                 // UI style is locked automatically by device brand to avoid shallow recoloring
                 self.toast = Some("界面风格已按设备品牌自动锁定".into());
@@ -1241,10 +1252,11 @@ impl App {
             return false;
         }
 
-        if self.quick_panel_open {
-            // Live brightness slider drag (excludes the right-side 'A' Auto toggle button)
+        if self.quick_panel_open || (self.is_hyperos() && self.page == Page::Settings) {
+            let has_auto_btn = self.quick_panel_open;
+            // Live brightness slider drag (excludes right-side 'A' Auto toggle button in Quick Panel)
             if let Some(s) = self.brightness_slider {
-                let usable_w = (s.w - dp * 42.0).max(1.0);
+                let usable_w = if has_auto_btn { (s.w - dp * 42.0).max(1.0) } else { s.w.max(1.0) };
                 if start_x >= s.x - 16.0
                     && start_x <= s.x + usable_w
                     && start_y >= s.y - 16.0
@@ -1279,14 +1291,16 @@ impl App {
                     return false;
                 }
             }
-            // Real-time 1:1 upward drag to close Quick Panel
-            if start_y - y > dp * 12.0 {
-                let sheet_h = dp * 468.0;
-                self.qp_dragging = true;
-                self.qp_anim = (1.0 - (start_y - y) / sheet_h).clamp(0.0, 1.0);
-                return true;
+            if self.quick_panel_open {
+                // Real-time 1:1 upward drag to close Quick Panel
+                if start_y - y > dp * 12.0 {
+                    let sheet_h = dp * 468.0;
+                    self.qp_dragging = true;
+                    self.qp_anim = (1.0 - (start_y - y) / sheet_h).clamp(0.0, 1.0);
+                    return true;
+                }
+                return false;
             }
-            return false;
         }
 
         // Full-screen gesture 1: Real-time 1:1 pull down from top status bar -> Quick Panel
@@ -2151,7 +2165,7 @@ impl App {
             // Layer 1: Page content + opaque top app bar
             match self.page {
                 Page::Splash => unreachable!(),
-                Page::Home => self.render_home(&mut c, &pal, &info),
+                Page::Home => self.render_home(&mut c, &pal, &info, backend),
                 Page::Install => self.render_install(&mut c, &pal, backend),
                 Page::Files => self.render_files(&mut c, &pal, backend),
                 Page::TextViewer => self.render_text_viewer(&mut c, &pal),
@@ -2171,14 +2185,7 @@ impl App {
                 Page::Timezone => self.render_timezone(&mut c, &pal),
             }
             // Layer 2: Status Bar ALWAYS painted on top of page content & header
-            self.render_status_bar(&mut c, &pal, &clock, info.battery_pct, info.charging);
-
-            // HyperOS Floating Capsule Bottom Navigation Bar on top-level hub pages
-            if self.is_hyperos()
-                && matches!(self.page, Page::Home | Page::Install | Page::Files | Page::Tools | Page::Settings)
-            {
-                self.render_hyperos_bottom_nav(&mut c, &pal);
-            }
+            self.render_status_bar(&mut c, &pal, &info, &clock);
 
             if qp_active {
                 self.qp_backdrop = Some(c.pixmap.data().to_vec());
@@ -2222,8 +2229,8 @@ impl App {
         }
 
         let mut c = Canvas::new(pixmap, fonts);
-        if !qp_active {
-            // Subtle One UI 9 bottom full-screen gesture hint pill
+        if !qp_active && !self.is_hyperos() {
+            // Subtle One UI 9 bottom full-screen gesture hint pill (HyperOS omits bottom bar for zero collision)
             let w = c.pixmap.width() as f32;
             let h = c.pixmap.height() as f32;
             let pw = c.dp(116.0);
@@ -2466,18 +2473,17 @@ impl App {
         });
     }
 
-    /// Brand-native switch pill: HyperOS / Miuix chunky 50x28dp switch vs One UI 9 46x26dp SeslSwitch.
+    /// Brand-native switch pill: HyperOS / Miuix chunky 50x30dp switch (23dp embedded thumb) vs One UI 9 46x26dp.
     fn draw_oneui_switch(&self, c: &mut Canvas, pal: &Palette, right_x: f32, cy: f32, on: bool) {
         if self.is_hyperos() {
             let sw = c.dp(50.0);
-            let sh = c.dp(28.0);
+            let sh = c.dp(30.0);
             let sx = right_x - sw;
             let sy = cy - sh * 0.5;
             let track = if on { pal.accent } else { pal.switch_off };
             c.fill_round_rect(sx, sy, sw, sh, sh * 0.5, track);
-            let knob_r = c.dp(11.0);
+            let knob_r = c.dp(10.8);
             let knob_x = if on { sx + sw - sh * 0.5 } else { sx + sh * 0.5 };
-            c.fill_circle(knob_x, cy + c.dp(0.6), knob_r + c.dp(0.7), Color::from_rgba8(0, 0, 0, 26));
             c.fill_circle(knob_x, cy, knob_r, Color::WHITE);
             return;
         }
@@ -2607,38 +2613,108 @@ impl App {
         &mut self,
         c: &mut Canvas,
         pal: &Palette,
+        info: &DeviceInfo,
         clock: &str,
-        batt: u8,
-        charging: bool,
     ) {
         let w = c.pixmap.width() as f32;
-        c.draw_text(clock, c.dp(22.0), c.dp(14.0), c.dp(13.5), pal.text_primary, true);
+        let batt = info.battery_pct;
+        let charging = info.charging;
 
-        // Crisp vector battery pill + charging indicator (replaces missing emoji glyph)
-        let pct_text = format!("{batt}%");
-        let bw = c.dp(22.0);
-        let bh = c.dp(11.0);
-        let bx = w - c.dp(22.0) - bw;
-        let by = c.dp(15.5);
-        c.stroke_round_rect(bx, by, bw, bh, c.dp(3.0), c.dp(1.2), pal.text_primary);
-        c.fill_round_rect(bx + bw + c.dp(1.0), by + c.dp(3.0), c.dp(2.0), c.dp(5.0), c.dp(1.0), pal.text_primary);
-        let fill_w = ((bw - c.dp(4.0)) * (batt.min(100) as f32 / 100.0)).max(c.dp(2.0));
-        let fill_col = if charging {
-            pal.success
-        } else if batt <= 15 {
-            pal.danger
+        if self.is_hyperos() {
+            // Authentic HyperOS status bar: generous 30dp corner inset, clock left,
+            // compact temp + slot badge + padlock + iconic solid battery capsule with embedded number!
+            let inset_x = c.dp(30.0);
+            let cy = c.dp(21.0);
+            c.draw_text(clock, inset_x, cy - c.dp(7.0), c.dp(13.8), pal.text_primary, true);
+
+            // Rightmost: solid battery capsule (green #1DCD3A when charging, ink when discharging)
+            let cap_w = c.dp(24.0);
+            let cap_h = c.dp(13.0);
+            let cap_x = w - inset_x - cap_w;
+            let cap_y = cy - cap_h * 0.5;
+            let cap_col = if charging {
+                pal.success
+            } else if batt <= 15 {
+                pal.danger
+            } else {
+                pal.text_primary
+            };
+            let cap_fg = if charging || batt <= 15 || !pal.is_dark {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            };
+            c.fill_round_rect(cap_x, cap_y, cap_w, cap_h, c.dp(4.5), cap_col);
+            c.draw_text_centered(&format!("{batt}"), cap_x + cap_w * 0.5, cap_y + c.dp(2.0), c.dp(9.2), cap_fg, true);
+
+            // Lock/encryption padlock left of battery
+            let mut rx = cap_x - c.dp(8.0);
+            let lock_col = if info.data_decrypted { pal.text_secondary } else { pal.text_primary };
+            draw_icon(c, IconKind::Lock, rx - c.dp(5.0), cy, c.dp(11.5), lock_col);
+            rx -= c.dp(16.0);
+
+            // Tiny filled A/B slot badge when A/B device
+            let slot_ch = if info.slot_info.contains("Slot A") {
+                Some("A")
+            } else if info.slot_info.contains("Slot B") {
+                Some("B")
+            } else {
+                None
+            };
+            if let Some(ch) = slot_ch {
+                let ssz = c.dp(13.0);
+                let sx = rx - ssz;
+                let sy = cy - ssz * 0.5;
+                c.fill_round_rect(sx, sy, ssz, ssz, c.dp(3.0), pal.text_primary);
+                c.draw_text_centered(
+                    ch,
+                    sx + ssz * 0.5,
+                    sy + c.dp(1.8),
+                    c.dp(9.0),
+                    if pal.is_dark { Color::BLACK } else { Color::WHITE },
+                    true,
+                );
+                rx = sx - c.dp(7.0);
+            }
+
+            // Compact temperature readout (matched crisp weight)
+            c.draw_text_right(
+                &format!("{:.1}°C", info.temp_celsius),
+                rx,
+                cy - c.dp(5.5),
+                c.dp(11.0),
+                pal.text_primary,
+                true,
+            );
         } else {
-            pal.text_primary
-        };
-        c.fill_round_rect(bx + c.dp(2.0), by + c.dp(2.0), fill_w, bh - c.dp(4.0), c.dp(1.5), fill_col);
-        c.draw_text_right(&pct_text, bx - c.dp(6.0), c.dp(14.0), c.dp(12.5), pal.text_primary, false);
+            c.draw_text(clock, c.dp(22.0), c.dp(14.0), c.dp(13.5), pal.text_primary, true);
+
+            // Crisp vector battery pill + charging indicator (replaces missing emoji glyph)
+            let pct_text = format!("{batt}%");
+            let bw = c.dp(22.0);
+            let bh = c.dp(11.0);
+            let bx = w - c.dp(22.0) - bw;
+            let by = c.dp(15.5);
+            c.stroke_round_rect(bx, by, bw, bh, c.dp(3.0), c.dp(1.2), pal.text_primary);
+            c.fill_round_rect(bx + bw + c.dp(1.0), by + c.dp(3.0), c.dp(2.0), c.dp(5.0), c.dp(1.0), pal.text_primary);
+            let fill_w = ((bw - c.dp(4.0)) * (batt.min(100) as f32 / 100.0)).max(c.dp(2.0));
+            let fill_col = if charging {
+                pal.success
+            } else if batt <= 15 {
+                pal.danger
+            } else {
+                pal.text_primary
+            };
+            c.fill_round_rect(bx + c.dp(2.0), by + c.dp(2.0), fill_w, bh - c.dp(4.0), c.dp(1.5), fill_col);
+            c.draw_text_right(&pct_text, bx - c.dp(6.0), c.dp(14.0), c.dp(12.5), pal.text_primary, false);
+        }
 
         // Tapping status bar also opens Quick Panel
         self.hitboxes.push(HitBox {
             x: 0.0,
             y: 0.0,
             w,
-            h: c.dp(40.0),
+            h: c.dp(42.0),
             action: Action::OpenQuickPanel,
         });
     }
@@ -3059,280 +3135,66 @@ impl App {
     fn finish_scroll_bounds(&mut self, c: &Canvas, content_end_y: f32) {
         let unscrolled_end = content_end_y + self.scroll_y;
         let view_h = c.pixmap.height() as f32;
-        let extra = if self.is_hyperos()
-            && matches!(self.page, Page::Home | Page::Install | Page::Files | Page::Tools | Page::Settings)
-        {
-            c.dp(106.0)
-        } else {
-            c.dp(36.0)
-        };
-        self.max_scroll_y = (unscrolled_end - view_h + extra).max(0.0);
+        self.max_scroll_y = (unscrolled_end - view_h + c.dp(36.0)).max(0.0);
         if self.scroll_y > self.max_scroll_y {
             self.scroll_y = self.max_scroll_y;
         }
     }
 
-    /// HyperOS / Miuix Floating Capsule Bottom Navigation Bar (4 primary recovery hubs).
-    fn render_hyperos_bottom_nav(&mut self, c: &mut Canvas, pal: &Palette) {
-        let w = c.pixmap.width() as f32;
-        let h = c.pixmap.height() as f32;
-        let nav_w = w - c.dp(36.0);
-        let nav_h = c.dp(60.0);
-        let nav_x = (w - nav_w) * 0.5;
-        let nav_y = h - nav_h - c.dp(22.0);
-        let nav_r = nav_h * 0.5;
-
-        // Soft floating elevation halo
-        c.fill_round_rect(
-            nav_x - c.dp(1.0),
-            nav_y + c.dp(4.0),
-            nav_w + c.dp(2.0),
-            nav_h,
-            nav_r,
-            Color::from_rgba8(0, 0, 0, if pal.is_dark { 96 } else { 22 }),
-        );
-        let bar_bg = if pal.is_dark {
-            Color::from_rgba8(30, 30, 32, 246)
-        } else {
-            Color::from_rgba8(255, 255, 255, 248)
-        };
-        c.fill_round_rect(nav_x, nav_y, nav_w, nav_h, nav_r, bar_bg);
-        c.stroke_round_rect(
-            nav_x,
-            nav_y,
-            nav_w,
-            nav_h,
-            nav_r,
-            c.dp(0.8),
-            if pal.is_dark { Color::from_rgba8(255, 255, 255, 22) } else { Color::from_rgba8(0, 0, 0, 14) },
-        );
-
-        let tabs = [
-            (Page::Home, IconKind::Phone, "主页"),
-            (Page::Install, IconKind::Install, "安装"),
-            (Page::Files, IconKind::Files, "文件"),
-            (Page::Settings, IconKind::Settings, "设置"),
-        ];
-        let seg_w = (nav_w - c.dp(12.0)) / tabs.len() as f32;
-        for (i, (page, icon, label)) in tabs.iter().enumerate() {
-            let tx = nav_x + c.dp(6.0) + i as f32 * seg_w;
-            let cx = tx + seg_w * 0.5;
-            let active = self.page == *page;
-            if active {
-                c.fill_round_rect(
-                    tx + c.dp(3.0),
-                    nav_y + c.dp(5.0),
-                    seg_w - c.dp(6.0),
-                    nav_h - c.dp(10.0),
-                    (nav_h - c.dp(10.0)) * 0.5,
-                    pal.accent_soft,
-                );
-            }
-            let fg = if active { pal.accent } else { pal.text_secondary };
-            draw_icon(c, *icon, cx, nav_y + c.dp(22.0), c.dp(18.5), fg);
-            c.draw_text_centered(label, cx, nav_y + c.dp(37.5), c.dp(10.5), fg, active);
-            self.hitboxes.push(HitBox {
-                x: tx,
-                y: nav_y,
-                w: seg_w,
-                h: nav_h,
-                action: Action::Navigate(page.clone()),
-            });
-        }
+    /// HyperOS / Miuix `31dp` chunky capsule slider with a `23dp` pure-white circular thumb
+    /// nested completely inside the filled blue capsule with a clean 4dp halo.
+    fn draw_hyperos_capsule_slider(&self, c: &mut Canvas, pal: &Palette, x: f32, y: f32, w: f32, h: f32, pct: u8) {
+        let r = h * 0.5;
+        c.fill_round_rect(x, y, w, h, r, pal.card_alt);
+        let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+        let fill_w = (h + (w - h) * frac).clamp(h, w);
+        c.fill_round_rect(x, y, fill_w, h, r, pal.accent);
+        let thumb_r = (h - c.dp(8.0)) * 0.5;
+        let thumb_cx = x + fill_w - r;
+        let thumb_cy = y + r;
+        c.fill_circle(thumb_cx, thumb_cy, thumb_r, Color::WHITE);
     }
 
-    fn render_home(&mut self, c: &mut Canvas, pal: &Palette, info: &DeviceInfo) {
+    fn render_home(&mut self, c: &mut Canvas, pal: &Palette, info: &DeviceInfo, backend: &dyn PlatformBackend) {
         let w = c.pixmap.width() as f32;
         let is_hyper = self.is_hyperos();
         let pad = c.dp(if is_hyper { 12.0 } else { 16.0 });
         let cw = w - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
-        // Collapsible TopAppBar (HyperOS Miuix LargeTopAppBar vs One UI 9 Extended AppBar)
-        let collapse = (self.scroll_y / c.dp(if is_hyper { 78.0 } else { 92.0 })).clamp(0.0, 1.0);
-        let header_h = if is_hyper {
-            c.dp(132.0 - 48.0 * collapse)
-        } else {
-            c.dp(156.0 - 66.0 * collapse)
-        };
-        let mut y = c.dp(if is_hyper { 138.0 } else { 162.0 }) - self.scroll_y * 0.85;
-
         if is_hyper {
-            // 1. HyperOS Aura Hero Card ("我的设备" + Live Telemetry + Storage)
-            let hero_h = c.dp(136.0);
-            let hero_r = c.dp(20.0);
-            let aura_bg = if pal.is_dark {
-                Color::from_rgba8(24, 30, 42, 255)
+            // Authentic HyperOS / Miuix Home Screen:
+            // Radical restraint — generous airy top band above Regular-weight Large Title,
+            // zero bottom nav bar, zero borders/shadows, zero dividers inside grouped cards,
+            // uniform 28dp crisp squircles aligned on one razor-sharp vertical text column!
+            let collapse = (self.scroll_y / c.dp(68.0)).clamp(0.0, 1.0);
+            let header_h = c.dp(136.0 - 52.0 * collapse);
+            let mut y = c.dp(142.0) - self.scroll_y * 0.85;
+
+            // 1. Standalone Hero Device Card (70dp, neutral light-gray circle + white phone glyph)
+            let dev_h = c.dp(70.0);
+            c.fill_squircle(pad, y, cw, dev_h, r, pal.card);
+            let icon_cx = pad + c.dp(32.0);
+            let icon_cy = y + dev_h * 0.5;
+            let circle_bg = if pal.is_dark {
+                Color::from_rgba8(46, 46, 48, 255)
             } else {
-                Color::from_rgba8(239, 245, 255, 255)
+                Color::from_rgba8(221, 223, 226, 255)
             };
-            c.fill_squircle(pad, y, cw, hero_h, hero_r, pal.card);
-            // Subtle HyperOS sky-blue aura top wash
-            c.fill_squircle(pad, y, cw, c.dp(82.0), hero_r, aura_bg);
-            c.fill_round_rect(pad, y + c.dp(60.0), cw, c.dp(22.0), 0.0, pal.card);
+            c.fill_circle(icon_cx, icon_cy, c.dp(17.0), circle_bg);
+            draw_icon(c, IconKind::Phone, icon_cx, icon_cy, c.dp(18.0), Color::WHITE);
 
-            let badge_sz = c.dp(42.0);
-            let bx = pad + c.dp(16.0);
-            let by = y + c.dp(16.0);
-            c.fill_squircle(bx, by, badge_sz, badge_sz, c.dp(12.0), pal.accent);
-            draw_icon(c, IconKind::Phone, bx + badge_sz * 0.5, by + badge_sz * 0.5, c.dp(22.0), Color::WHITE);
-
-            let tx = bx + badge_sz + c.dp(13.0);
-            c.draw_text(&info.marketing_name, tx, y + c.dp(15.0), c.dp(18.0), pal.text_primary, true);
-
-            let slot_tag = if info.slot_info.contains("Slot A") {
-                "Slot A"
-            } else if info.slot_info.contains("Slot B") {
-                "Slot B"
-            } else {
-                "HyperOS"
-            };
-            let tag_w = c.dp(56.0);
-            let tag_h = c.dp(21.0);
-            let tag_x = pad + cw - tag_w - c.dp(14.0);
-            let tag_y = y + c.dp(16.0);
-            c.fill_squircle(tag_x, tag_y, tag_w, tag_h, c.dp(8.0), pal.accent_soft);
-            c.draw_text_centered(slot_tag, tag_x + tag_w * 0.5, tag_y + c.dp(4.0), c.dp(10.8), pal.accent, true);
-
-            let dec_label = if info.data_decrypted { "已解密" } else { "已加密" };
+            let text_x = pad + c.dp(62.0);
+            c.draw_text(&info.marketing_name, text_x, y + c.dp(14.0), c.dp(16.8), pal.text_primary, false);
             c.draw_text(
-                &format!("{}  ·  {}  ·  {:.1}°C", info.os_name, dec_label, info.temp_celsius),
-                tx,
-                y + c.dp(41.0),
-                c.dp(11.8),
-                pal.text_secondary,
-                false,
-            );
-
-            // Clean HyperOS storage bar + capacity row
-            let bar_x = pad + c.dp(16.0);
-            let bar_w = cw - c.dp(32.0);
-            let bar_y = y + c.dp(86.0);
-            let ratio = if info.storage_total_gb > 0.0 {
-                (info.storage_used_gb / info.storage_total_gb).clamp(0.04, 1.0)
-            } else {
-                0.35
-            };
-            c.draw_text("内置存储", bar_x, bar_y - c.dp(17.0), c.dp(11.5), pal.text_secondary, false);
-            c.draw_text_right(
-                &format!("{:.1} GB / {:.0} GB", info.storage_used_gb, info.storage_total_gb),
-                bar_x + bar_w,
-                bar_y - c.dp(17.0),
-                c.dp(11.5),
-                pal.text_primary,
-                true,
-            );
-            c.fill_round_rect(bar_x, bar_y, bar_w, c.dp(6.5), c.dp(3.25), pal.card_alt);
-            c.fill_round_rect(bar_x, bar_y, bar_w * ratio, c.dp(6.5), c.dp(3.25), pal.accent);
-            c.draw_text(
-                &format!("电量 {}%  ·  点击查看设备详情", info.battery_pct),
-                bar_x,
-                bar_y + c.dp(13.0),
-                c.dp(10.8),
-                pal.text_muted,
-                false,
-            );
-
-            self.hitboxes.push(HitBox {
-                x: pad,
-                y,
-                w: cw,
-                h: hero_h,
-                action: Action::Navigate(Page::About),
-            });
-            y += hero_h + c.dp(18.0);
-
-            // 2. Miuix SmallTitle + 2x2 HyperOS Bento Action Grid
-            c.draw_text("核心功能", pad + c.dp(8.0), y, c.dp(12.5), pal.text_secondary, true);
-            y += c.dp(22.0);
-
-            let bento_gap = c.dp(10.0);
-            let bento_w = (cw - bento_gap) * 0.5;
-            let bento_h = c.dp(84.0);
-            let bento_items = [
-                (IconKind::Install, Color::from_rgba8(52, 130, 255, 255), "安装刷机包", Action::Navigate(Page::Install)),
-                (IconKind::Shield, Color::from_rgba8(99, 102, 241, 255), "备份与恢复", Action::Navigate(Page::Backup)),
-                (IconKind::Wipe, Color::from_rgba8(245, 136, 36, 255), "清除与格式化", Action::Navigate(Page::Wipe)),
-                (IconKind::Mount, Color::from_rgba8(24, 184, 153, 255), "分区挂载", Action::Navigate(Page::Mount)),
-            ];
-            for (idx, (icon, col, title, action)) in bento_items.iter().enumerate() {
-                let bcol = (idx % 2) as f32;
-                let brow = (idx / 2) as f32;
-                let bx0 = pad + bcol * (bento_w + bento_gap);
-                let by0 = y + brow * (bento_h + bento_gap);
-                c.fill_squircle(bx0, by0, bento_w, bento_h, r, pal.card);
-
-                let tint = Color::from_rgba8(
-                    (col.red() * 255.0) as u8,
-                    (col.green() * 255.0) as u8,
-                    (col.blue() * 255.0) as u8,
-                    if pal.is_dark { 46 } else { 30 },
-                );
-                let isz = c.dp(36.0);
-                c.fill_squircle(bx0 + c.dp(14.0), by0 + c.dp(14.0), isz, isz, c.dp(10.0), tint);
-                draw_icon(c, *icon, bx0 + c.dp(32.0), by0 + c.dp(32.0), c.dp(18.5), *col);
-                draw_icon(c, IconKind::ChevronRight, bx0 + bento_w - c.dp(18.0), by0 + c.dp(24.0), c.dp(12.0), pal.text_muted);
-
-                c.draw_text(title, bx0 + c.dp(14.0), by0 + c.dp(56.0), c.dp(14.8), pal.text_primary, true);
-                self.hitboxes.push(HitBox {
-                    x: bx0,
-                    y: by0,
-                    w: bento_w,
-                    h: bento_h,
-                    action: action.clone(),
-                });
-            }
-            y += bento_h * 2.0 + bento_gap + c.dp(18.0);
-
-            // 3. Miuix SmallTitle + Clean Grouped System Card
-            c.draw_text("系统与工具", pad + c.dp(8.0), y, c.dp(12.5), pal.text_secondary, true);
-            y += c.dp(22.0);
-            let end_y = self.render_settings_group(
-                c,
-                pal,
-                pad,
-                y,
-                cw,
-                &[
-                    (IconKind::Tools, Color::from_rgba8(123, 97, 255, 255), "高级工具", "", Action::Navigate(Page::Tools)),
-                    (IconKind::Info, Color::from_rgba8(52, 130, 255, 255), "关于设备", "", Action::Navigate(Page::About)),
-                    (IconKind::Settings, Color::from_rgba8(48, 186, 98, 255), "外观与设置", "", Action::Navigate(Page::Settings)),
-                    (IconKind::Reboot, Color::from_rgba8(239, 83, 80, 255), "电源与重启", "", Action::Navigate(Page::Reboot)),
-                ],
-            );
-            self.finish_scroll_bounds(c, end_y);
-        } else {
-            // Top Device Profile Card (just like One UI Settings top Samsung Account / Device card)
-            let dev_h = c.dp(86.0);
-            c.fill_round_rect(pad, y, cw, dev_h, r, pal.card);
-            let avatar_cx = pad + c.dp(34.0);
-            let avatar_cy = y + dev_h * 0.5;
-            c.fill_circle(avatar_cx, avatar_cy, c.dp(21.0), pal.accent_soft);
-            draw_icon(c, IconKind::Phone, avatar_cx, avatar_cy, c.dp(22.0), pal.accent);
-
-            let tx = pad + c.dp(66.0);
-            c.draw_text(&info.marketing_name, tx, y + c.dp(16.0), c.dp(16.5), pal.text_primary, true);
-            c.draw_text(
-                &format!("{}  ·  {}", info.model, info.os_name),
-                tx,
+                &format!("{} · {}", info.codename, info.os_name),
+                text_x,
                 y + c.dp(39.0),
-                c.dp(12.2),
+                c.dp(13.0),
                 pal.text_secondary,
                 false,
             );
-
-            // Slim storage bar inside top device card
-            let bar_y = y + c.dp(62.0);
-            let bar_w = cw - c.dp(106.0);
-            let ratio = if info.storage_total_gb > 0.0 {
-                (info.storage_used_gb / info.storage_total_gb).clamp(0.04, 1.0)
-            } else {
-                0.35
-            };
-            c.fill_round_rect(tx, bar_y, bar_w, c.dp(5.0), c.dp(2.5), pal.card_alt);
-            c.fill_round_rect(tx, bar_y, bar_w * ratio, c.dp(5.0), c.dp(2.5), pal.accent);
-            draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), avatar_cy, c.dp(14.0), pal.text_muted);
-
+            draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(20.0), icon_cy, c.dp(14.0), pal.text_muted);
             self.hitboxes.push(HitBox {
                 x: pad,
                 y,
@@ -3340,69 +3202,173 @@ impl App {
                 h: dev_h,
                 action: Action::Navigate(Page::About),
             });
-            y += dev_h + c.dp(14.0);
+            y += dev_h + c.dp(12.0);
 
-            // Group 1: Core Recovery Operations
-            y = self.render_settings_group(
+            // 2. Standalone WLAN Card (56dp, HyperOS Blue 28dp crisp squircle + live status)
+            let wlan_h = c.dp(56.0);
+            c.fill_squircle(pad, y, cw, wlan_h, r, pal.card);
+            let wcy = y + wlan_h * 0.5;
+            let sq = c.dp(28.0);
+            c.fill_squircle(icon_cx - sq * 0.5, wcy - sq * 0.5, sq, sq, c.dp(6.0), Color::from_rgba8(74, 128, 247, 255));
+            draw_icon(c, IconKind::Wifi, icon_cx, wcy, c.dp(15.5), Color::WHITE);
+            c.draw_text("WLAN", text_x, wcy - c.dp(9.2), c.dp(16.2), pal.text_primary, false);
+            let wifi_st = backend.wifi_status();
+            let wifi_val = if wifi_st.connected && !wifi_st.ssid.is_empty() {
+                wifi_st.ssid.as_str()
+            } else if wifi_st.available {
+                "已开启"
+            } else {
+                "已关闭"
+            };
+            let val_col = if pal.is_dark { pal.text_secondary } else { Color::from_rgba8(140, 140, 140, 255) };
+            c.draw_text_right(wifi_val, pad + cw - c.dp(32.0), wcy - c.dp(8.0), c.dp(14.2), val_col, false);
+            draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(20.0), wcy, c.dp(14.0), pal.text_muted);
+            self.hitboxes.push(HitBox {
+                x: pad,
+                y,
+                w: cw,
+                h: wlan_h,
+                action: Action::Navigate(Page::Wifi),
+            });
+            y += wlan_h + c.dp(12.0);
+
+            // 3. Core Recovery Actions Card (ZERO dividers, uniform 28dp HyperOS colored squircles)
+            let dec_status = if info.data_decrypted { "已解密" } else { "未解密" };
+            y = self.render_hyperos_group(
                 c,
                 pal,
                 pad,
                 y,
                 cw,
                 &[
-                    (IconKind::Install, Color::from_rgba8(52, 130, 255, 255), "安装刷机包", "", Action::Navigate(Page::Install)),
-                    (IconKind::Shield, Color::from_rgba8(99, 102, 241, 255), "备份与恢复", "", Action::Navigate(Page::Backup)),
-                    (IconKind::Wipe, Color::from_rgba8(245, 136, 36, 255), "清除与格式化", "", Action::Navigate(Page::Wipe)),
-                    (IconKind::Mount, Color::from_rgba8(24, 184, 153, 255), "分区挂载", "", Action::Navigate(Page::Mount)),
+                    (IconKind::Install, Color::from_rgba8(97, 202, 81, 255), "安装", "", Action::Navigate(Page::Install)),
+                    (IconKind::Shield, Color::from_rgba8(74, 128, 247, 255), "备份与恢复", "", Action::Navigate(Page::Backup)),
+                    (IconKind::Mount, Color::from_rgba8(143, 156, 174, 255), "挂载", dec_status, Action::Navigate(Page::Mount)),
+                    (IconKind::Wipe, Color::from_rgba8(242, 83, 75, 255), "清除数据", "", Action::Navigate(Page::Wipe)),
                 ],
             );
 
-            // Group 2: Advanced Tools & About Device
-            y = self.render_settings_group(
+            // 4. Maintenance, Settings & Power Card (ZERO dividers)
+            let end_y = self.render_hyperos_group(
                 c,
                 pal,
                 pad,
                 y,
                 cw,
                 &[
-                    (IconKind::Tools, Color::from_rgba8(123, 97, 255, 255), "高级工具", "", Action::Navigate(Page::Tools)),
-                    (IconKind::Info, Color::from_rgba8(52, 130, 255, 255), "关于设备", "", Action::Navigate(Page::About)),
-                ],
-            );
-
-            // Group 3: Appearance & Power
-            let end_y = self.render_settings_group(
-                c,
-                pal,
-                pad,
-                y,
-                cw,
-                &[
-                    (IconKind::Settings, Color::from_rgba8(48, 186, 98, 255), "外观与设置", "", Action::Navigate(Page::Settings)),
-                    (IconKind::Reboot, Color::from_rgba8(239, 83, 80, 255), "电源与重启", "", Action::Navigate(Page::Reboot)),
+                    (IconKind::Files, Color::from_rgba8(116, 104, 240, 255), "文件管理", "", Action::Navigate(Page::Files)),
+                    (IconKind::Tools, Color::from_rgba8(143, 156, 174, 255), "高级", "", Action::Navigate(Page::Tools)),
+                    (IconKind::Settings, Color::from_rgba8(143, 156, 174, 255), "设置", "", Action::Navigate(Page::Settings)),
+                    (IconKind::Reboot, Color::from_rgba8(255, 146, 46, 255), "重启", "系统", Action::Navigate(Page::Reboot)),
                 ],
             );
             self.finish_scroll_bounds(c, end_y);
+
+            // Airy HyperOS LargeTopAppBar: pure flat canvas mask + crisp Regular 38sp title aligned at x=26dp!
+            c.fill_round_rect(0.0, 0.0, w, header_h, 0.0, pal.bg);
+            let title_size = c.dp(38.0 - 15.0 * collapse);
+            let title_y = c.dp(74.0 - 26.0 * collapse);
+            c.draw_text("Meridian", c.dp(26.0), title_y, title_size, pal.text_primary, false);
+            return;
         }
+
+        // Authentic One UI 9 collapsible AppBar (SecSettings.apk: 56dp toolbar + ~105dp extended title)
+        let collapse = (self.scroll_y / c.dp(92.0)).clamp(0.0, 1.0);
+        let header_h = c.dp(156.0 - 66.0 * collapse);
+        let mut y = c.dp(162.0) - self.scroll_y * 0.85;
+
+        // Top Device Profile Card (just like One UI Settings top Samsung Account / Device card)
+        let dev_h = c.dp(86.0);
+        c.fill_round_rect(pad, y, cw, dev_h, r, pal.card);
+        let avatar_cx = pad + c.dp(34.0);
+        let avatar_cy = y + dev_h * 0.5;
+        c.fill_circle(avatar_cx, avatar_cy, c.dp(21.0), pal.accent_soft);
+        draw_icon(c, IconKind::Phone, avatar_cx, avatar_cy, c.dp(22.0), pal.accent);
+
+        let tx = pad + c.dp(66.0);
+        c.draw_text(&info.marketing_name, tx, y + c.dp(16.0), c.dp(16.5), pal.text_primary, true);
+        c.draw_text(
+            &format!("{}  ·  {}", info.model, info.os_name),
+            tx,
+            y + c.dp(39.0),
+            c.dp(12.2),
+            pal.text_secondary,
+            false,
+        );
+
+        // Slim storage bar inside top device card
+        let bar_y = y + c.dp(62.0);
+        let bar_w = cw - c.dp(106.0);
+        let ratio = if info.storage_total_gb > 0.0 {
+            (info.storage_used_gb / info.storage_total_gb).clamp(0.04, 1.0)
+        } else {
+            0.35
+        };
+        c.fill_round_rect(tx, bar_y, bar_w, c.dp(5.0), c.dp(2.5), pal.card_alt);
+        c.fill_round_rect(tx, bar_y, bar_w * ratio, c.dp(5.0), c.dp(2.5), pal.accent);
+        draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), avatar_cy, c.dp(14.0), pal.text_muted);
+
+        self.hitboxes.push(HitBox {
+            x: pad,
+            y,
+            w: cw,
+            h: dev_h,
+            action: Action::Navigate(Page::About),
+        });
+        y += dev_h + c.dp(14.0);
+
+        // Group 1: Core Recovery Operations
+        y = self.render_settings_group(
+            c,
+            pal,
+            pad,
+            y,
+            cw,
+            &[
+                (IconKind::Install, Color::from_rgba8(52, 130, 255, 255), "安装刷机包", "", Action::Navigate(Page::Install)),
+                (IconKind::Shield, Color::from_rgba8(99, 102, 241, 255), "备份与恢复", "", Action::Navigate(Page::Backup)),
+                (IconKind::Wipe, Color::from_rgba8(245, 136, 36, 255), "清除与格式化", "", Action::Navigate(Page::Wipe)),
+                (IconKind::Mount, Color::from_rgba8(24, 184, 153, 255), "分区挂载", "", Action::Navigate(Page::Mount)),
+            ],
+        );
+
+        // Group 2: Advanced Tools & About Device
+        y = self.render_settings_group(
+            c,
+            pal,
+            pad,
+            y,
+            cw,
+            &[
+                (IconKind::Tools, Color::from_rgba8(123, 97, 255, 255), "高级工具", "", Action::Navigate(Page::Tools)),
+                (IconKind::Info, Color::from_rgba8(52, 130, 255, 255), "关于设备", "", Action::Navigate(Page::About)),
+            ],
+        );
+
+        // Group 3: Appearance & Power
+        let end_y = self.render_settings_group(
+            c,
+            pal,
+            pad,
+            y,
+            cw,
+            &[
+                (IconKind::Settings, Color::from_rgba8(48, 186, 98, 255), "外观与设置", "", Action::Navigate(Page::Settings)),
+                (IconKind::Reboot, Color::from_rgba8(239, 83, 80, 255), "电源与重启", "", Action::Navigate(Page::Reboot)),
+            ],
+        );
+        self.finish_scroll_bounds(c, end_y);
 
         // Paint opaque collapsible top header mask OVER scrolled cards (zero bleed-through!)
         c.fill_round_rect(0.0, 0.0, w, header_h, 0.0, pal.bg);
         if collapse > 0.65 {
             c.fill_round_rect(0.0, header_h - 1.0, w, 1.0, 0.0, pal.divider);
         }
-        let title_size = if is_hyper {
-            c.dp(30.0 - 11.0 * collapse) // Miuix LargeTopAppBar: 30sp -> 19sp
-        } else {
-            c.dp(34.0 - 14.0 * collapse) // One UI 9: 34sp -> 20sp
-        };
-        let title_y = if is_hyper {
-            c.dp(72.0 - 24.0 * collapse)
-        } else {
-            c.dp(84.0 - 34.0 * collapse)
-        };
-        c.draw_text("Meridian", c.dp(if is_hyper { 18.0 } else { 24.0 }), title_y, title_size, pal.text_primary, true);
+        let title_size = c.dp(34.0 - 14.0 * collapse); // One UI 9: 34sp -> 20sp
+        let title_y = c.dp(84.0 - 34.0 * collapse);
+        c.draw_text("Meridian", c.dp(24.0), title_y, title_size, pal.text_primary, true);
 
-        let icon_cx = w - c.dp(if is_hyper { 28.0 } else { 34.0 });
+        let icon_cx = w - c.dp(34.0);
         let icon_cy = title_y + title_size * 0.55;
         let quick_icon = if pal.is_dark { IconKind::Sun } else { IconKind::Moon };
         draw_icon(c, quick_icon, icon_cx, icon_cy, c.dp(20.0), pal.text_primary);
@@ -3413,17 +3379,47 @@ impl App {
             h: c.dp(48.0),
             action: Action::ToggleColorMode,
         });
-        if is_hyper {
-            let pwr_cx = icon_cx - c.dp(40.0);
-            draw_icon(c, IconKind::Reboot, pwr_cx, icon_cy, c.dp(19.5), pal.text_primary);
+    }
+
+    /// HyperOS / Miuix flat grouped card: ZERO internal dividers, uniform 28dp filled squircles,
+    /// crisp Regular-weight labels aligned on one vertical column, optional muted right-side value.
+    fn render_hyperos_group(
+        &mut self,
+        c: &mut Canvas,
+        pal: &Palette,
+        x: f32,
+        y: f32,
+        w: f32,
+        rows: &[(IconKind, Color, &str, &str, Action)],
+    ) -> f32 {
+        let row_h = c.dp(56.0);
+        let total_h = row_h * rows.len() as f32;
+        let r = c.dp(pal.card_radius_dp);
+        c.fill_squircle(x, y, w, total_h, r, pal.card);
+
+        let sq = c.dp(28.0);
+        let icon_cx = x + c.dp(32.0);
+        let text_x = x + c.dp(62.0);
+        let val_col = if pal.is_dark { pal.text_secondary } else { Color::from_rgba8(140, 140, 140, 255) };
+        for (i, (icon, badge_color, title, right_val, action)) in rows.iter().enumerate() {
+            let ry = y + i as f32 * row_h;
+            let icy = ry + row_h * 0.5;
+            c.fill_squircle(icon_cx - sq * 0.5, icy - sq * 0.5, sq, sq, c.dp(6.0), *badge_color);
+            draw_icon(c, *icon, icon_cx, icy, c.dp(15.5), Color::WHITE);
+            c.draw_text(title, text_x, icy - c.dp(9.2), c.dp(16.2), pal.text_primary, false);
+            if !right_val.is_empty() {
+                c.draw_text_right(right_val, x + w - c.dp(32.0), icy - c.dp(8.0), c.dp(14.2), val_col, false);
+            }
+            draw_icon(c, IconKind::ChevronRight, x + w - c.dp(20.0), icy, c.dp(14.0), pal.text_muted);
             self.hitboxes.push(HitBox {
-                x: pwr_cx - c.dp(20.0),
-                y: icon_cy - c.dp(24.0),
-                w: c.dp(40.0),
-                h: c.dp(48.0),
-                action: Action::Navigate(Page::Reboot),
+                x,
+                y: ry,
+                w,
+                h: row_h,
+                action: action.clone(),
             });
         }
+        y + total_h + c.dp(12.0)
     }
 
     fn render_settings_group(
@@ -3437,35 +3433,23 @@ impl App {
     ) -> f32 {
         let is_hyper = self.is_hyperos();
         let has_any_sub = rows.iter().any(|(_, _, _, sub, _)| !sub.is_empty());
-        let row_h = if has_any_sub { c.dp(66.0) } else { c.dp(58.0) };
+        let row_h = if has_any_sub { c.dp(66.0) } else { c.dp(56.0) };
         let total_h = row_h * rows.len() as f32;
         let r = c.dp(pal.card_radius_dp);
         self.fill_surface(c, x, y, w, total_h, r, pal.card);
 
         for (i, (icon, badge_color, title, sub, action)) in rows.iter().enumerate() {
             let ry = y + i as f32 * row_h;
-            if i > 0 {
-                let inset = if is_hyper { c.dp(60.0) } else { c.dp(64.0) };
-                let div_col = if is_hyper {
-                    if pal.is_dark { Color::from_rgba8(255, 255, 255, 16) } else { Color::from_rgba8(0, 0, 0, 14) }
-                } else {
-                    pal.divider
-                };
-                c.fill_round_rect(x + inset, ry, w - inset - c.dp(16.0), 1.0, 0.0, div_col);
+            if i > 0 && !is_hyper {
+                c.fill_round_rect(x + c.dp(64.0), ry, w - c.dp(80.0), 1.0, 0.0, pal.divider);
             }
-            let icx = x + c.dp(if is_hyper { 30.0 } else { 32.0 });
+            let icx = x + c.dp(32.0);
             let icy = ry + row_h * 0.5;
             if is_hyper {
-                // HyperOS / Miuix signature pastel-tinted squircle icon tile
-                let tint = Color::from_rgba8(
-                    (badge_color.red() * 255.0) as u8,
-                    (badge_color.green() * 255.0) as u8,
-                    (badge_color.blue() * 255.0) as u8,
-                    if pal.is_dark { 46 } else { 30 },
-                );
-                let sz = c.dp(34.0);
-                c.fill_squircle(icx - sz * 0.5, icy - sz * 0.5, sz, sz, c.dp(10.0), tint);
-                draw_icon(c, *icon, icx, icy, c.dp(17.5), *badge_color);
+                // HyperOS uniform 28dp filled squircle with crisp white icon (zero dividers!)
+                let sz = c.dp(28.0);
+                c.fill_squircle(icx - sz * 0.5, icy - sz * 0.5, sz, sz, c.dp(7.5), *badge_color);
+                draw_icon(c, *icon, icx, icy, c.dp(15.5), Color::WHITE);
             } else {
                 c.fill_circle(icx, icy, c.dp(17.0), *badge_color);
                 draw_icon(c, *icon, icx, icy, c.dp(17.0), Color::WHITE);
@@ -3493,6 +3477,31 @@ impl App {
 
     fn render_sub_header_overlay(&mut self, c: &mut Canvas, pal: &Palette, title: &str) {
         let w = c.pixmap.width() as f32;
+        if self.is_hyperos() {
+            // Authentic HyperOS / Miuix sub-page header:
+            // Standalone crisp 22dp hairline '<' back chevron on upper row + Regular-weight 36sp Large Title below,
+            // collapsing cleanly into the compact top bar as you scroll!
+            let collapse = (self.scroll_y / c.dp(56.0)).clamp(0.0, 1.0);
+            let bar_h = c.dp(134.0 - 50.0 * collapse);
+            c.fill_round_rect(0.0, 0.0, w, bar_h, 0.0, pal.bg);
+
+            let bx = c.dp(24.0);
+            let by = c.dp(58.0);
+            draw_icon(c, IconKind::Back, bx, by, c.dp(23.0), pal.text_primary);
+            self.hitboxes.push(HitBox {
+                x: c.dp(4.0),
+                y: c.dp(36.0),
+                w: c.dp(54.0),
+                h: c.dp(46.0),
+                action: Action::Back,
+            });
+
+            let title_size = c.dp(36.0 - 14.5 * collapse);
+            let title_x = c.dp(26.0 + 22.0 * collapse);
+            let title_y = c.dp(82.0 - 36.0 * collapse);
+            c.draw_text(title, title_x, title_y, title_size, pal.text_primary, false);
+            return;
+        }
         let bar_h = c.dp(88.0);
         c.fill_round_rect(0.0, 0.0, w, bar_h, 0.0, pal.bg);
         if self.scroll_y > 6.0 {
@@ -3512,7 +3521,7 @@ impl App {
     }
 
     fn sub_content_y(&self, c: &Canvas) -> f32 {
-        c.dp(96.0) - self.scroll_y * 0.8
+        c.dp(if self.is_hyperos() { 142.0 } else { 96.0 }) - self.scroll_y * 0.8
     }
 
     fn render_sub_header(&mut self, c: &mut Canvas, pal: &Palette, title: &str) -> f32 {
@@ -4906,9 +4915,162 @@ impl App {
 
     fn render_settings(&mut self, c: &mut Canvas, pal: &Palette, _info: &DeviceInfo) {
         let mut y = self.sub_content_y(c);
+        let r = c.dp(pal.card_radius_dp);
+
+        if self.is_hyperos() {
+            // Authentic HyperOS / Miuix Settings Screen:
+            // 1. Side-by-side sky-blue gradient Light/Dark preview cards directly on canvas
+            // 2. Cool-slate SmallTitle headers outside flat zero-divider cards
+            // 3. 31dp chunky capsule sliders with embedded white thumb + 50x30dp HyperOS switches
+            let pad = c.dp(12.0);
+            let cw = c.pixmap.width() as f32 - pad * 2.0;
+            let section_col = if pal.is_dark {
+                Color::from_rgba8(129, 136, 161, 255) // #8188A1 cool periwinkle-slate
+            } else {
+                Color::from_rgba8(122, 128, 148, 255)
+            };
+
+            let tile_gap = c.dp(14.0);
+            let tile_w = (cw - tile_gap - c.dp(8.0)) * 0.5;
+            let tile_h = tile_w * 0.94;
+            let tx_l = pad + c.dp(4.0);
+            let tx_r = tx_l + tile_w + tile_gap;
+            let tile_r = c.dp(17.5);
+            let grad_top = Color::from_rgba8(79, 117, 246, 255); // #4F75F6
+            let grad_bot = Color::from_rgba8(113, 180, 249, 255); // #71B4F9
+
+            for (tx, is_dark_tile, label, mode_val) in [
+                (tx_l, false, "浅色模式", ColorMode::Light),
+                (tx_r, true, "深色模式", ColorMode::Dark),
+            ] {
+                let active = pal.is_dark == is_dark_tile;
+                if active {
+                    // Detached outer HyperOS blue selection ring with crisp 3dp canvas gap
+                    let ring_gap = c.dp(3.2);
+                    c.stroke_squircle(
+                        tx - ring_gap,
+                        y - ring_gap,
+                        tile_w + ring_gap * 2.0,
+                        tile_h + ring_gap * 2.0,
+                        tile_r + c.dp(3.0),
+                        c.dp(2.4),
+                        Color::from_rgba8(85, 137, 250, 255),
+                    );
+                }
+                c.fill_squircle_vgrad(tx, y, tile_w, tile_h, tile_r, grad_top, grad_bot);
+
+                // Delicate frosted translucent mini-card wireframes so the blue gradient glows softly through!
+                let mini_pad = c.dp(13.0);
+                let mw = tile_w - mini_pad * 2.0;
+                let mc_bg = if is_dark_tile {
+                    Color::from_rgba8(20, 38, 78, 86)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 92)
+                };
+                let bar_c1 = if is_dark_tile {
+                    Color::from_rgba8(210, 228, 255, 112)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 160)
+                };
+                let bar_c2 = if is_dark_tile {
+                    Color::from_rgba8(210, 228, 255, 58)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 95)
+                };
+
+                let m1_y = y + c.dp(22.0);
+                let m1_h = c.dp(44.0);
+                c.fill_squircle(tx + mini_pad, m1_y, mw, m1_h, c.dp(9.0), mc_bg);
+                c.fill_round_rect(tx + mini_pad + c.dp(10.0), m1_y + c.dp(12.0), mw * 0.46, c.dp(6.0), c.dp(3.0), bar_c1);
+                c.fill_round_rect(tx + mini_pad + c.dp(10.0), m1_y + c.dp(25.0), mw * 0.72, c.dp(5.0), c.dp(2.5), bar_c2);
+
+                let m2_y = m1_y + m1_h + c.dp(9.0);
+                let m2_h = c.dp(44.0);
+                c.fill_squircle(tx + mini_pad, m2_y, mw, m2_h, c.dp(9.0), mc_bg);
+                c.fill_round_rect(tx + mini_pad + c.dp(10.0), m2_y + c.dp(12.0), mw * 0.54, c.dp(6.0), c.dp(3.0), bar_c1);
+                c.fill_round_rect(tx + mini_pad + c.dp(10.0), m2_y + c.dp(25.0), mw * 0.36, c.dp(5.0), c.dp(2.5), bar_c2);
+
+                let lbl_col = if active {
+                    if pal.is_dark { Color::from_rgba8(103, 166, 255, 255) } else { pal.accent }
+                } else {
+                    pal.text_primary
+                };
+                c.draw_text_centered(label, tx + tile_w * 0.5, y + tile_h + c.dp(11.0), c.dp(14.5), lbl_col, false);
+                self.hitboxes.push(HitBox {
+                    x: tx - c.dp(4.0),
+                    y: y - c.dp(4.0),
+                    w: tile_w + c.dp(8.0),
+                    h: tile_h + c.dp(36.0),
+                    action: Action::SetColorMode(mode_val),
+                });
+            }
+            y += tile_h + c.dp(46.0);
+
+            // Section 1: 亮度 (Unified zero-divider card: capsule slider + 息屏时间)
+            c.draw_text("亮度", pad + c.dp(14.0), y, c.dp(13.5), section_col, false);
+            y += c.dp(22.0);
+            let card1_h = c.dp(144.0);
+            c.fill_squircle(pad, y, cw, card1_h, r, pal.card);
+            let icon_gray = Color::from_rgba8(119, 119, 119, 255);
+            draw_icon(c, IconKind::Sun, pad + c.dp(26.0), y + c.dp(26.0), c.dp(19.0), icon_gray);
+            c.draw_text("屏幕亮度", pad + c.dp(46.0), y + c.dp(16.5), c.dp(16.2), pal.text_primary, false);
+
+            let sl_x = pad + c.dp(16.0);
+            let sl_w = cw - c.dp(32.0);
+            let sl_h = c.dp(31.0);
+            let bsl_y = y + c.dp(48.0);
+            self.draw_hyperos_capsule_slider(c, pal, sl_x, bsl_y, sl_w, sl_h, self.brightness_pct);
+            self.brightness_slider = Some(SliderRect { x: sl_x, y: bsl_y, w: sl_w, h: sl_h });
+
+            let r_to_y = y + c.dp(90.0);
+            let sub_h = c.dp(54.0);
+            c.draw_text("息屏时间", pad + c.dp(16.0), r_to_y + c.dp(17.5), c.dp(16.2), pal.text_primary, false);
+            c.draw_text_right(Self::timeout_label(self.screen_timeout_secs), pad + cw - c.dp(32.0), r_to_y + c.dp(18.5), c.dp(14.5), pal.text_secondary, false);
+            draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(20.0), r_to_y + sub_h * 0.5, c.dp(14.0), pal.text_muted);
+            self.hitboxes.push(HitBox { x: pad, y: r_to_y, w: cw, h: sub_h, action: Action::Navigate(Page::ScreenTimeout) });
+            y += card1_h + c.dp(18.0);
+
+            // Section 2: 振动 (Unified zero-divider card: capsule slider + 触摸振动 switch)
+            c.draw_text("振动", pad + c.dp(14.0), y, c.dp(13.5), section_col, false);
+            y += c.dp(22.0);
+            let card2_h = c.dp(144.0);
+            c.fill_squircle(pad, y, cw, card2_h, r, pal.card);
+            draw_icon(c, IconKind::Vibrate, pad + c.dp(26.0), y + c.dp(26.0), c.dp(19.0), icon_gray);
+            c.draw_text("振动强度", pad + c.dp(46.0), y + c.dp(16.5), c.dp(16.2), pal.text_primary, false);
+
+            let hsl_y = y + c.dp(48.0);
+            self.draw_hyperos_capsule_slider(c, pal, sl_x, hsl_y, sl_w, sl_h, self.haptic_pct);
+            self.haptic_slider = Some(SliderRect { x: sl_x, y: hsl_y, w: sl_w, h: sl_h });
+
+            let r_hb_y = y + c.dp(90.0);
+            c.draw_text("触摸振动", pad + c.dp(16.0), r_hb_y + c.dp(17.5), c.dp(16.2), pal.text_primary, false);
+            self.draw_oneui_switch(c, pal, pad + cw - c.dp(16.0), r_hb_y + sub_h * 0.5, self.haptic_enabled);
+            self.hitboxes.push(HitBox { x: pad, y: r_hb_y, w: cw, h: sub_h, action: Action::ToggleHaptic });
+            y += card2_h + c.dp(18.0);
+
+            // Section 3: 通用 (Unified zero-divider card: 唤醒锁屏 + 时区)
+            c.draw_text("通用", pad + c.dp(14.0), y, c.dp(13.5), section_col, false);
+            y += c.dp(22.0);
+            let card3_h = sub_h * 2.0;
+            c.fill_squircle(pad, y, cw, card3_h, r, pal.card);
+
+            c.draw_text("唤醒后锁定屏幕", pad + c.dp(16.0), y + c.dp(17.5), c.dp(16.2), pal.text_primary, false);
+            self.draw_oneui_switch(c, pal, pad + cw - c.dp(16.0), y + sub_h * 0.5, self.lockscreen_enabled);
+            self.hitboxes.push(HitBox { x: pad, y, w: cw, h: sub_h, action: Action::ToggleLockscreen });
+
+            let tz_y = y + sub_h;
+            c.draw_text("时区", pad + c.dp(16.0), tz_y + c.dp(17.5), c.dp(16.2), pal.text_primary, false);
+            c.draw_text_right(&Self::timezone_short_label(self.tz_hours), pad + cw - c.dp(32.0), tz_y + c.dp(18.5), c.dp(14.5), pal.text_secondary, false);
+            draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(20.0), tz_y + sub_h * 0.5, c.dp(14.0), pal.text_muted);
+            self.hitboxes.push(HitBox { x: pad, y: tz_y, w: cw, h: sub_h, action: Action::Navigate(Page::Timezone) });
+
+            self.finish_scroll_bounds(c, y + card3_h);
+            self.render_sub_header_overlay(c, pal, "设置");
+            return;
+        }
+
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
-        let r = c.dp(pal.card_radius_dp);
 
         // Authentic Samsung One UI 9 Settings Card 1: 显示
         c.draw_text("显示", pad + c.dp(14.0), y, c.dp(12.5), pal.text_muted, true);
@@ -4952,7 +5114,8 @@ impl App {
 
     fn render_screen_timeout(&mut self, c: &mut Canvas, pal: &Palette) {
         let y = self.sub_content_y(c);
-        let pad = c.dp(16.0);
+        let is_hyper = self.is_hyperos();
+        let pad = c.dp(if is_hyper { 12.0 } else { 16.0 });
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
         let opts: &[(u64, &str)] = &[
@@ -4963,23 +5126,42 @@ impl App {
             (0, "常亮"),
         ];
         let row_h = c.dp(60.0);
-        c.fill_round_rect(pad, y, cw, row_h * opts.len() as f32, r, pal.card);
+        self.fill_surface(c, pad, y, cw, row_h * opts.len() as f32, r, pal.card);
         for (i, &(secs, label)) in opts.iter().enumerate() {
             let ry = y + i as f32 * row_h;
-            if i > 0 {
-                c.fill_round_rect(pad + c.dp(56.0), ry, cw - c.dp(74.0), 1.0, 0.0, pal.divider);
-            }
             let selected = self.screen_timeout_secs == secs;
-            let cx = pad + c.dp(30.0);
             let cy = ry + row_h * 0.5;
-            if selected {
-                c.fill_circle(cx, cy, c.dp(10.5), pal.accent);
-                c.fill_circle(cx, cy, c.dp(4.2), Color::WHITE);
+            if is_hyper {
+                if selected {
+                    let tint = if pal.is_dark { Color::from_rgba8(38, 38, 40, 255) } else { Color::from_rgba8(242, 242, 242, 255) };
+                    let rt = if i == 0 { r } else { 0.0 };
+                    let rb = if i + 1 == opts.len() { r } else { 0.0 };
+                    c.fill_card_row(pad, ry, cw, row_h, rt, rb, tint);
+                }
+                c.draw_text(label, pad + c.dp(16.0), ry + c.dp(20.0), c.dp(16.2), pal.text_primary, false);
+                let cx = pad + cw - c.dp(28.0);
+                if selected {
+                    c.fill_circle(cx, cy, c.dp(13.0), Color::from_rgba8(85, 135, 248, 255));
+                    draw_icon(c, IconKind::Check, cx, cy, c.dp(15.0), Color::WHITE);
+                } else {
+                    let ring = if pal.is_dark { Color::from_rgba8(62, 62, 66, 255) } else { Color::from_rgba8(227, 227, 227, 255) };
+                    c.fill_circle(cx, cy, c.dp(12.2), ring);
+                    c.fill_circle(cx, cy, c.dp(10.7), pal.card);
+                }
             } else {
-                c.fill_circle(cx, cy, c.dp(10.5), pal.text_muted);
-                c.fill_circle(cx, cy, c.dp(8.5), pal.card);
+                if i > 0 {
+                    c.fill_round_rect(pad + c.dp(56.0), ry, cw - c.dp(74.0), 1.0, 0.0, pal.divider);
+                }
+                let cx = pad + c.dp(30.0);
+                if selected {
+                    c.fill_circle(cx, cy, c.dp(10.5), pal.accent);
+                    c.fill_circle(cx, cy, c.dp(4.2), Color::WHITE);
+                } else {
+                    c.fill_circle(cx, cy, c.dp(10.5), pal.text_muted);
+                    c.fill_circle(cx, cy, c.dp(8.5), pal.card);
+                }
+                c.draw_text(label, pad + c.dp(56.0), ry + c.dp(20.5), c.dp(15.5), pal.text_primary, false);
             }
-            c.draw_text(label, pad + c.dp(56.0), ry + c.dp(20.5), c.dp(15.5), pal.text_primary, false);
             self.hitboxes.push(HitBox {
                 x: pad,
                 y: ry,
@@ -4988,46 +5170,71 @@ impl App {
                 action: Action::SetScreenTimeout(secs),
             });
         }
-        self.finish_scroll_bounds(c, y + row_h * opts.len() as f32);
-        self.render_sub_header_overlay(c, pal, "屏幕自动熄灭");
+        let end_y = y + row_h * opts.len() as f32;
+        if is_hyper {
+            c.draw_text("无触摸操作达到设定时长后自动关闭屏幕。", pad + c.dp(14.0), end_y + c.dp(10.0), c.dp(12.5), pal.text_secondary, false);
+        }
+        self.finish_scroll_bounds(c, end_y + c.dp(24.0));
+        self.render_sub_header_overlay(c, pal, if is_hyper { "息屏时间" } else { "屏幕自动熄灭" });
     }
 
     fn render_timezone(&mut self, c: &mut Canvas, pal: &Palette) {
         let y = self.sub_content_y(c);
-        let pad = c.dp(16.0);
+        let is_hyper = self.is_hyperos();
+        let pad = c.dp(if is_hyper { 12.0 } else { 16.0 });
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
         let opts: &[(i32, &str, &str)] = &[
-            (-8, "UTC-8 · 太平洋时间", "洛杉矶 / 温哥华"),
-            (-5, "UTC-5 · 美国东部时间", "纽约 / 多伦多"),
-            (0, "UTC+0 · 格林尼治标准时间", "伦敦 / 世界协调时"),
-            (1, "UTC+1 · 中欧时间", "巴黎 / 柏林 / 罗马"),
-            (3, "UTC+3 · 莫斯科时间", "莫斯科 / 伊斯坦布尔"),
-            (4, "UTC+4 · 海湾标准时间", "迪拜 / 阿布扎比"),
-            (7, "UTC+7 · 印度支那时间", "曼谷 / 河内 / 雅加达"),
-            (8, "UTC+8 · 中国标准时间", "北京 / 香港 / 台北 / 新加坡"),
-            (9, "UTC+9 · 日本/韩国标准时间", "东京 / 首尔"),
-            (10, "UTC+10 · 澳大利亚东部时间", "悉尼 / 墨尔本"),
+            (8, "中国标准时间", "北京、上海、香港、台北"),
+            (9, "日本/韩国标准时间", "东京、首尔"),
+            (7, "印度支那时间", "曼谷、河内、雅加达"),
+            (10, "澳大利亚东部时间", "悉尼、墨尔本"),
+            (4, "海湾标准时间", "迪拜、阿布扎比"),
+            (1, "中欧时间", "巴黎、柏林、罗马"),
+            (0, "格林尼治标准时间", "伦敦、世界协调时"),
+            (-5, "美国东部时间", "纽约、多伦多"),
+            (-8, "美国太平洋时间", "洛杉矶、温哥华"),
         ];
-        let row_h = c.dp(66.0);
-        c.fill_round_rect(pad, y, cw, row_h * opts.len() as f32, r, pal.card);
+        let row_h = c.dp(if is_hyper { 62.0 } else { 66.0 });
+        self.fill_surface(c, pad, y, cw, row_h * opts.len() as f32, r, pal.card);
         for (i, &(tz, title, cities)) in opts.iter().enumerate() {
             let ry = y + i as f32 * row_h;
-            if i > 0 {
-                c.fill_round_rect(pad + c.dp(56.0), ry, cw - c.dp(74.0), 1.0, 0.0, pal.divider);
-            }
             let selected = self.tz_hours == tz;
-            let cx = pad + c.dp(30.0);
             let cy = ry + row_h * 0.5;
-            if selected {
-                c.fill_circle(cx, cy, c.dp(10.5), pal.accent);
-                c.fill_circle(cx, cy, c.dp(4.2), Color::WHITE);
+            if is_hyper {
+                if selected {
+                    let tint = if pal.is_dark { Color::from_rgba8(38, 38, 40, 255) } else { Color::from_rgba8(242, 242, 242, 255) };
+                    let rt = if i == 0 { r } else { 0.0 };
+                    let rb = if i + 1 == opts.len() { r } else { 0.0 };
+                    c.fill_card_row(pad, ry, cw, row_h, rt, rb, tint);
+                }
+                c.draw_text(title, pad + c.dp(16.0), ry + c.dp(12.0), c.dp(16.0), pal.text_primary, false);
+                c.draw_text(cities, pad + c.dp(16.0), ry + c.dp(36.0), c.dp(13.0), pal.text_secondary, false);
+                let cx = pad + cw - c.dp(28.0);
+                if selected {
+                    c.fill_circle(cx, cy, c.dp(13.0), Color::from_rgba8(85, 135, 248, 255));
+                    draw_icon(c, IconKind::Check, cx, cy, c.dp(15.0), Color::WHITE);
+                } else {
+                    let ring = if pal.is_dark { Color::from_rgba8(62, 62, 66, 255) } else { Color::from_rgba8(227, 227, 227, 255) };
+                    c.fill_circle(cx, cy, c.dp(12.2), ring);
+                    c.fill_circle(cx, cy, c.dp(10.7), pal.card);
+                }
             } else {
-                c.fill_circle(cx, cy, c.dp(10.5), pal.text_muted);
-                c.fill_circle(cx, cy, c.dp(8.5), pal.card);
+                if i > 0 {
+                    c.fill_round_rect(pad + c.dp(56.0), ry, cw - c.dp(74.0), 1.0, 0.0, pal.divider);
+                }
+                let cx = pad + c.dp(30.0);
+                if selected {
+                    c.fill_circle(cx, cy, c.dp(10.5), pal.accent);
+                    c.fill_circle(cx, cy, c.dp(4.2), Color::WHITE);
+                } else {
+                    c.fill_circle(cx, cy, c.dp(10.5), pal.text_muted);
+                    c.fill_circle(cx, cy, c.dp(8.5), pal.card);
+                }
+                let full_title = format!("UTC{tz:+} · {title}");
+                c.draw_text(&full_title, pad + c.dp(56.0), ry + c.dp(13.0), c.dp(15.0), pal.text_primary, selected);
+                c.draw_text(cities, pad + c.dp(56.0), ry + c.dp(37.0), c.dp(12.0), pal.text_secondary, false);
             }
-            c.draw_text(title, pad + c.dp(56.0), ry + c.dp(13.0), c.dp(15.0), pal.text_primary, selected);
-            c.draw_text(cities, pad + c.dp(56.0), ry + c.dp(37.0), c.dp(12.0), pal.text_secondary, false);
             self.hitboxes.push(HitBox {
                 x: pad,
                 y: ry,
@@ -5036,7 +5243,11 @@ impl App {
                 action: Action::SetTimezone(tz),
             });
         }
-        self.finish_scroll_bounds(c, y + row_h * opts.len() as f32);
+        let end_y = y + row_h * opts.len() as f32;
+        if is_hyper {
+            c.draw_text("状态栏和各页面中的时间按所选时区显示。", pad + c.dp(14.0), end_y + c.dp(10.0), c.dp(12.5), pal.text_secondary, false);
+        }
+        self.finish_scroll_bounds(c, end_y + c.dp(24.0));
         self.render_sub_header_overlay(c, pal, "时区");
     }
 

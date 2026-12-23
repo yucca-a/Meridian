@@ -19,6 +19,9 @@ pub enum IconKind {
     Vibrate,
     ChevronRight,
     Back,
+    Wifi,
+    Lock,
+    Check,
     MeridianEmblem,
 }
 
@@ -40,21 +43,36 @@ pub fn draw_icon(c: &mut Canvas, kind: IconKind, cx: f32, cy: f32, size: f32, co
             c.stroke_line(cx + s * 0.14, cy - s * 0.06, cx + s * 0.14, cy + s * 0.36, sw * 0.85, color);
         }
         IconKind::Mount => {
-            c.stroke_round_rect(cx - s * 0.58, cy - s * 0.50, s * 1.16, s * 0.42, s * 0.16, sw, color);
-            c.stroke_round_rect(cx - s * 0.58, cy + s * 0.10, s * 1.16, s * 0.42, s * 0.16, sw, color);
-            c.fill_circle(cx + s * 0.30, cy - s * 0.29, sw * 0.65, color);
-            c.fill_circle(cx + s * 0.30, cy + s * 0.31, sw * 0.65, color);
+            // Crisp SD card / storage drive glyph
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - s * 0.44, cy - s * 0.62);
+            pb.line_to(cx + s * 0.16, cy - s * 0.62);
+            pb.line_to(cx + s * 0.46, cy - s * 0.30);
+            pb.line_to(cx + s * 0.46, cy + s * 0.62);
+            pb.line_to(cx - s * 0.44, cy + s * 0.62);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(color);
+                paint.anti_alias = true;
+                let stroke = Stroke { width: sw, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+                c.pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+            c.stroke_line(cx - s * 0.22, cy - s * 0.42, cx - s * 0.22, cy - s * 0.16, sw * 0.85, color);
+            c.stroke_line(cx, cy - s * 0.42, cx, cy - s * 0.16, sw * 0.85, color);
         }
         IconKind::Files => {
             c.stroke_round_rect(cx - s * 0.58, cy - s * 0.34, s * 1.16, s * 0.84, s * 0.18, sw, color);
             c.stroke_line(cx - s * 0.48, cy - s * 0.52, cx - s * 0.06, cy - s * 0.52, sw, color);
         }
         IconKind::Tools => {
-            // Terminal prompt `>_` inside rounded frame
-            c.stroke_round_rect(cx - s * 0.60, cy - s * 0.48, s * 1.20, s * 0.96, s * 0.20, sw, color);
-            c.stroke_line(cx - s * 0.30, cy - s * 0.18, cx - s * 0.08, cy, sw, color);
-            c.stroke_line(cx - s * 0.08, cy, cx - s * 0.30, cy + s * 0.18, sw, color);
-            c.stroke_line(cx + s * 0.06, cy + s * 0.18, cx + s * 0.34, cy + s * 0.18, sw, color);
+            // Clean HyperOS 3-line horizontal sliders / tune glyph
+            let rows = [(-0.42f32, -0.22f32), (0.0f32, 0.24f32), (0.42f32, -0.10f32)];
+            for (dy, kx) in rows {
+                let y = cy + s * dy;
+                c.stroke_line(cx - s * 0.60, y, cx + s * 0.60, y, sw * 0.9, color);
+                c.fill_circle(cx + s * kx, y, sw * 1.05, color);
+            }
         }
         IconKind::Info => {
             draw_arc(c, cx, cy, s * 0.62, 0.0, std::f32::consts::TAU, sw, color);
@@ -66,17 +84,24 @@ pub fn draw_icon(c: &mut Canvas, kind: IconKind, cx: f32, cy: f32, size: f32, co
             c.stroke_line(cx - s * 0.14, cy + s * 0.44, cx + s * 0.14, cy + s * 0.44, sw * 0.85, color);
         }
         IconKind::Shield => {
-            c.stroke_round_rect(cx - s * 0.48, cy - s * 0.54, s * 0.96, s * 1.04, s * 0.24, sw, color);
-            c.stroke_line(cx - s * 0.18, cy + s * 0.02, cx - s * 0.02, cy + s * 0.18, sw, color);
-            c.stroke_line(cx - s * 0.02, cy + s * 0.18, cx + s * 0.24, cy - s * 0.14, sw, color);
+            // Crisp archive / backup box glyph (top lid + container + center handle)
+            c.stroke_round_rect(cx - s * 0.62, cy - s * 0.56, s * 1.24, s * 0.32, s * 0.10, sw, color);
+            c.stroke_round_rect(cx - s * 0.50, cy - s * 0.24, s * 1.00, s * 0.80, s * 0.14, sw, color);
+            c.stroke_line(cx - s * 0.20, cy + s * 0.06, cx + s * 0.20, cy + s * 0.06, sw * 0.95, color);
         }
         IconKind::Reboot => {
             draw_arc(c, cx, cy, s * 0.54, -0.9, 4.7, sw, color);
             c.stroke_line(cx, cy - s * 0.68, cx, cy - s * 0.12, sw, color);
         }
         IconKind::Settings => {
-            draw_arc(c, cx, cy, s * 0.52, 0.0, std::f32::consts::TAU, sw, color);
-            c.fill_circle(cx, cy, s * 0.19, color);
+            // Crisp 8-tooth gear glyph
+            draw_arc(c, cx, cy, s * 0.44, 0.0, std::f32::consts::TAU, sw * 1.1, color);
+            c.fill_circle(cx, cy, s * 0.15, color);
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (dx, dy) = (ang.cos(), ang.sin());
+                c.stroke_line(cx + dx * s * 0.46, cy + dy * s * 0.46, cx + dx * s * 0.68, cy + dy * s * 0.68, sw * 1.25, color);
+            }
         }
         IconKind::Sun => {
             c.fill_circle(cx, cy, s * 0.34, color);
@@ -96,20 +121,39 @@ pub fn draw_icon(c: &mut Canvas, kind: IconKind, cx: f32, cy: f32, size: f32, co
             draw_arc(c, cx, cy + s * 0.04, s * 0.22, 0.0, std::f32::consts::TAU, sw * 0.9, color);
         }
         IconKind::Vibrate => {
-            // Sound/haptic vertical bars
-            c.stroke_line(cx, cy - s * 0.56, cx, cy + s * 0.56, sw * 1.1, color);
-            c.stroke_line(cx - s * 0.36, cy - s * 0.30, cx - s * 0.36, cy + s * 0.30, sw * 1.1, color);
-            c.stroke_line(cx + s * 0.36, cy - s * 0.30, cx + s * 0.36, cy + s * 0.30, sw * 1.1, color);
-            c.stroke_line(cx - s * 0.68, cy - s * 0.12, cx - s * 0.68, cy + s * 0.12, sw, color);
-            c.stroke_line(cx + s * 0.68, cy - s * 0.12, cx + s * 0.68, cy + s * 0.12, sw, color);
+            // Crisp vibrating phone glyph (phone rectangle + side vibration waves)
+            c.stroke_round_rect(cx - s * 0.26, cy - s * 0.54, s * 0.52, s * 1.08, s * 0.14, sw, color);
+            c.stroke_line(cx - s * 0.52, cy - s * 0.32, cx - s * 0.52, cy + s * 0.32, sw * 0.9, color);
+            c.stroke_line(cx + s * 0.52, cy - s * 0.32, cx + s * 0.52, cy + s * 0.32, sw * 0.9, color);
+            c.stroke_line(cx - s * 0.74, cy - s * 0.16, cx - s * 0.74, cy + s * 0.16, sw * 0.85, color);
+            c.stroke_line(cx + s * 0.74, cy - s * 0.16, cx + s * 0.74, cy + s * 0.16, sw * 0.85, color);
         }
         IconKind::ChevronRight => {
-            c.stroke_line(cx - s * 0.20, cy - s * 0.38, cx + s * 0.22, cy, sw, color);
-            c.stroke_line(cx + s * 0.22, cy, cx - s * 0.20, cy + s * 0.38, sw, color);
+            let cw = (size * 0.082).max(1.3);
+            c.stroke_line(cx - s * 0.24, cy - s * 0.46, cx + s * 0.26, cy, cw, color);
+            c.stroke_line(cx + s * 0.26, cy, cx - s * 0.24, cy + s * 0.46, cw, color);
         }
         IconKind::Back => {
-            c.stroke_line(cx + s * 0.22, cy - s * 0.44, cx - s * 0.24, cy, sw * 1.1, color);
-            c.stroke_line(cx - s * 0.24, cy, cx + s * 0.22, cy + s * 0.44, sw * 1.1, color);
+            let bw = (size * 0.068).max(1.4);
+            c.stroke_line(cx + s * 0.28, cy - s * 0.56, cx - s * 0.30, cy, bw, color);
+            c.stroke_line(cx - s * 0.30, cy, cx + s * 0.28, cy + s * 0.56, bw, color);
+        }
+        IconKind::Wifi => {
+            let base_y = cy + s * 0.46;
+            c.fill_circle(cx, base_y, sw * 0.62, color);
+            draw_arc(c, cx, base_y, s * 0.42, -std::f32::consts::FRAC_PI_4 * 3.0, -std::f32::consts::FRAC_PI_4, sw * 0.92, color);
+            draw_arc(c, cx, base_y, s * 0.78, -std::f32::consts::FRAC_PI_4 * 3.0, -std::f32::consts::FRAC_PI_4, sw * 0.92, color);
+            draw_arc(c, cx, base_y, s * 1.14, -std::f32::consts::FRAC_PI_4 * 3.0, -std::f32::consts::FRAC_PI_4, sw * 0.92, color);
+        }
+        IconKind::Lock => {
+            // Crisp solid filled padlock body + shackle arc
+            c.fill_round_rect(cx - s * 0.42, cy - s * 0.06, s * 0.84, s * 0.66, s * 0.18, color);
+            draw_arc(c, cx, cy - s * 0.06, s * 0.28, std::f32::consts::PI, std::f32::consts::TAU, sw * 1.05, color);
+        }
+        IconKind::Check => {
+            let cw = (size * 0.13).max(1.8);
+            c.stroke_line(cx - s * 0.44, cy + s * 0.04, cx - s * 0.10, cy + s * 0.38, cw, color);
+            c.stroke_line(cx - s * 0.10, cy + s * 0.38, cx + s * 0.46, cy - s * 0.34, cw, color);
         }
         IconKind::MeridianEmblem => {
             draw_arc(c, cx, cy, s * 0.86, 0.0, std::f32::consts::TAU, sw * 0.85, Color::from_rgba8(3, 129, 254, 70));
