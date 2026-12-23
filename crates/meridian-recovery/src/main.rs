@@ -860,6 +860,12 @@ impl PlatformBackend for AndroidBackend {
         if matches!(target, RebootTarget::System | RebootTarget::PowerOff) {
             clear_bcb_misc();
         }
+        // Gracefully shut down Qualcomm CNSS PCIe WLAN (WCN785x/kiwi) before warm reboot/poweroff
+        let shutdown_wlan = Path::new("/sys/kernel/shutdown_wlan/shutdown");
+        if shutdown_wlan.exists() {
+            let _ = std::fs::write(shutdown_wlan, "1");
+        }
+        let _ = Command::new("killall").args(["wpa_supplicant", "cnss-daemon"]).status();
         // Cleanly reset Samsung USB overrides & soft-disconnect DWC3 PHY before warm reboot
         // so max77705/CCIC never latches stale USB state into Download/Odin Mode or Android OS.
         let usb_conf = Path::new("/sys/class/power_supply/battery/usb_conf_test");

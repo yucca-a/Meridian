@@ -888,21 +888,31 @@ pub fn bootstrap_wifi_driver() -> String {
         &["ext4", "f2fs"],
     );
 
-    // 2. Point kernel firmware loader to the REAL Wi-Fi firmware directory.
-    // On Qualcomm WCN785x (peach / SM8850), amss20.bin lives in /vendor/firmware_mnt/image/peach/,
-    // whereas on older Snapdragon 8 Gen 2/3 (kiwi/qca6490), it may live in /vendor/firmware/kiwi/.
+    // 2. Build unified firmware search directory (/tmp/meridian_fw) symlinking entries from
+    // /vendor/firmware_mnt/image, /vendor/firmware, and /odm/firmware.
+    // Critical on Snapdragon SM8850 (WCN785x peach): cnss2 loads peach/amss20.bin from
+    // /vendor/firmware_mnt/image/peach while qca_cld3_peach_v2 loads wlan/qca_cld/peach_v2/WCNSS_qcom_cfg.ini
+    // from /vendor/firmware/wlan — firmware_class.path only takes ONE directory!
     let peach_fw_in_mnt = Path::new("/vendor/firmware_mnt/image/peach/amss20.bin").is_file()
         || Path::new("/vendor/firmware_mnt/image/kiwi/amss20.bin").is_file();
     let vendor_fw_present = Path::new("/vendor/firmware/kiwi").is_dir()
         || Path::new("/vendor/firmware/wlan").is_dir()
         || Path::new("/vendor/firmware/qca6490").is_dir();
-    if peach_fw_in_mnt {
-        if std::fs::write("/sys/module/firmware_class/parameters/path", "/vendor/firmware_mnt/image").is_ok() {
-            wifi_log("set firmware_class.path = /vendor/firmware_mnt/image");
+    if peach_fw_in_mnt || vendor_fw_present {
+        let unified = Path::new("/tmp/meridian_fw");
+        let _ = std::fs::create_dir_all(unified);
+        for src_dir in ["/vendor/firmware_mnt/image", "/vendor/firmware", "/odm/firmware"] {
+            if let Ok(rd) = std::fs::read_dir(src_dir) {
+                for entry in rd.flatten() {
+                    let dst = unified.join(entry.file_name());
+                    if !dst.exists() {
+                        let _ = std::os::unix::fs::symlink(entry.path(), &dst);
+                    }
+                }
+            }
         }
-    } else if vendor_fw_present {
-        if std::fs::write("/sys/module/firmware_class/parameters/path", "/vendor/firmware").is_ok() {
-            wifi_log("set firmware_class.path = /vendor/firmware");
+        if std::fs::write("/sys/module/firmware_class/parameters/path", "/tmp/meridian_fw").is_ok() {
+            wifi_log("set firmware_class.path = /tmp/meridian_fw (unified firmware_mnt + vendor + odm)");
         }
     }
 
@@ -1055,9 +1065,9 @@ pub fn bootstrap_wifi_driver() -> String {
         }
     }
 
-    // 6. Wait up to 16s for kernel to complete cold-boot calibration & register wlan0
+    // 6. Wait up to 20s for kernel to complete cold-boot calibration (~8.5s on WCN785x) & register wlan0
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(16) {
+    while t0.elapsed() < Duration::from_secs(20) {
         if let Some(iface) = find_wlan_iface() {
             let _ = iface_up(&iface);
             wifi_log(&format!("SUCCESS: {iface} came online after {:?}", t0.elapsed()));
