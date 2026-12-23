@@ -2,6 +2,7 @@ mod ab;
 mod als;
 mod display;
 mod input;
+mod lp_dm;
 mod mtp;
 mod wifi;
 
@@ -211,6 +212,7 @@ impl AndroidBackend {
             "kalama" => "Snapdragon 8 Gen 2 (kalama)".into(),
             "pineapple" => "Snapdragon 8 Gen 3 (pineapple)".into(),
             "sun" => "Snapdragon 8 Elite (sun)".into(),
+            "canoe" => "Snapdragon 8 Elite Gen 5 (canoe)".into(),
             "" => "Qualcomm Snapdragon".into(),
             other => other.into(),
         };
@@ -1959,6 +1961,10 @@ fn run() -> Result<()> {
 
     let fonts = FontPack::load_system_or_path(None)?;
     log_line("font pack loaded");
+
+    // Map & mount read-only vendor_dlkm/vendor/odm from `super` via pure-Rust device-mapper,
+    // load touchscreen modules if missing, and re-bind cs40l26 haptics with /vendor/firmware.
+    lp_dm::bootstrap_dynamic_hardware();
 
     let haptics = Haptics::open();
     log_line(&format!("haptics opened: {}", haptics.device_name()));

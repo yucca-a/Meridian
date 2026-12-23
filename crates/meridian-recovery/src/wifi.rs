@@ -317,16 +317,22 @@ fn map_and_mount_logical(base_name: &str, mp: &str) -> bool {
     }
     for name in &names {
         let mapper = format!("/dev/block/mapper/{name}");
-        if !Path::new(&mapper).exists() && Path::new("/system/bin/lptools").exists() {
-            let out = Command::new("/system/bin/lptools")
-                .args(["map", name])
-                .output();
-            if let Ok(o) = out {
-                wifi_log(&format!(
-                    "lptools map {name}: ok={} stderr={}",
-                    o.status.success(),
-                    String::from_utf8_lossy(&o.stderr).trim()
-                ));
+        if !Path::new(&mapper).exists() {
+            if let Err(e) = crate::lp_dm::map_logical_partition(name) {
+                if Path::new("/system/bin/lptools").exists() {
+                    let out = Command::new("/system/bin/lptools")
+                        .args(["map", name])
+                        .output();
+                    if let Ok(o) = out {
+                        wifi_log(&format!(
+                            "lptools map {name}: ok={} stderr={}",
+                            o.status.success(),
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        ));
+                    }
+                } else {
+                    wifi_log(&format!("lp_dm map {name} skipped: {e}"));
+                }
             }
         }
         if Path::new(&mapper).exists() {

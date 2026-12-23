@@ -1312,8 +1312,17 @@ pub fn set_backlight_percent(pct: u32) {
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
+    let has_panel0 = base.join("panel0-backlight").is_dir();
     for entry in entries.flatten() {
         let dir = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        // On dual-display devices (e.g. Xiaomi 17 Pro Max), keep secondary rear display off
+        // and only drive the primary display (panel0-backlight).
+        if has_panel0 && fname == "panel1-backlight" {
+            let _ = std::fs::write(dir.join("brightness"), "0");
+            let _ = std::fs::write(dir.join("bl_power"), "4");
+            continue;
+        }
         let max_path = dir.join("max_brightness");
         let cur_path = dir.join("brightness");
         let power_path = dir.join("bl_power");

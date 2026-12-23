@@ -252,6 +252,12 @@ impl TouchInput {
                 let has_x = unsafe { libc::ioctl(fd, EVIOCGABS_MT_X as _, &mut abs_x) } == 0;
                 let has_y = unsafe { libc::ioctl(fd, EVIOCGABS_MT_Y as _, &mut abs_y) } == 0;
 
+                // On dual-screen Xiaomi devices (e.g. Xiaomi 17 Pro Max), skip rear display touch
+                // (`Xiaomi_Touch_Input_1`) so holding the back of the phone never triggers ghost taps.
+                if name.eq_ignore_ascii_case("Xiaomi_Touch_Input_1") {
+                    continue;
+                }
+
                 devices.push(EvdevDevice {
                     file,
                     name,
