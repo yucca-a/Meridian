@@ -113,7 +113,54 @@ fn sync_qualcomm_rtc_clock() {
     }
 }
 
+fn read_build_prop_key(paths: &[&str], keys: &[&str]) -> Option<String> {
+    for p in paths {
+        let Ok(txt) = std::fs::read_to_string(p) else {
+            continue;
+        };
+        for line in txt.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if !v.is_empty() && keys.contains(&k) {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn marketing_name_for(codename: &str, model: &str) -> String {
+    // 1. Prefer true manufacturer marketname from mounted /odm/etc/build.prop or system props
+    //    (works automatically across all Xiaomi / Redmi / POCO / OnePlus / OPPO devices).
+    for prop in [
+        "ro.product.marketname",
+        "ro.product.odm.marketname",
+        "ro.product.vendor.marketname",
+    ] {
+        if let Ok(o) = Command::new("getprop").arg(prop).output() {
+            let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    if let Some(v) = read_build_prop_key(
+        &["/odm/etc/build.prop", "/vendor/build.prop"],
+        &[
+            "ro.product.odm.marketname",
+            "ro.product.marketname",
+            "ro.product.vendor.marketname",
+        ],
+    ) {
+        return v;
+    }
+
     match codename {
         "dm3q" => "Galaxy S23 Ultra".into(),
         "dm2q" => "Galaxy S23+".into(),
@@ -124,6 +171,7 @@ fn marketing_name_for(codename: &str, model: &str) -> String {
         "pa3q" => "Galaxy S25 Ultra".into(),
         "pa2q" => "Galaxy S25+".into(),
         "pa1q" => "Galaxy S25".into(),
+        "popsicle" => "Xiaomi 17 Pro Max".into(),
         "q6q" => "Galaxy Z Fold6".into(),
         _ => if model.is_empty() { "Galaxy Device".into() } else { model.into() },
     }
@@ -193,18 +241,48 @@ impl AndroidBackend {
         };
         let model = {
             let m = getprop("ro.boot.em.model");
-            if m.is_empty() {
-                getprop("ro.product.model")
-            } else {
+            if !m.is_empty() {
                 m
+            } else {
+                let m2 = getprop("ro.product.model");
+                if !m2.is_empty() {
+                    m2
+                } else {
+                    read_build_prop_key(
+                        &["/odm/etc/build.prop", "/vendor/build.prop"],
+                        &["ro.product.odm.model", "ro.product.model_for_attestation"],
+                    )
+                    .unwrap_or_default()
+                }
             }
         };
         let codename = {
             let c = getprop("ro.product.device");
-            if c.is_empty() {
-                getprop("ro.product.vendor.device")
-            } else {
+            if !c.is_empty() {
                 c
+            } else {
+                let c2 = getprop("ro.product.vendor.device");
+                if !c2.is_empty() && c2 != "mivendor" {
+                    c2
+                } else {
+                    read_build_prop_key(
+                        &["/odm/etc/build.prop"],
+                        &["ro.product.odm.device", "ro.product.device_for_attestation"],
+                    )
+                    .unwrap_or_default()
+                }
+            }
+        };
+        let brand = {
+            let b = getprop("ro.product.brand");
+            if !b.is_empty() {
+                b
+            } else {
+                read_build_prop_key(
+                    &["/odm/etc/build.prop", "/vendor/build.prop"],
+                    &["ro.product.odm.brand", "ro.product.vendor.brand"],
+                )
+                .unwrap_or_default()
             }
         };
         let board = getprop("ro.board.platform");
@@ -231,11 +309,26 @@ impl AndroidBackend {
         let codename_clean = if codename.is_empty() { "dm3q".into() } else { codename };
         let model_clean = if model.is_empty() { "SM-S9180".into() } else { model };
         let marketing_name = marketing_name_for(&codename_clean, &model_clean);
+        let is_xiaomi = matches!(
+            brand.to_lowercase().as_str(),
+            "xiaomi" | "redmi" | "poco"
+        );
+        let os_name = if is_xiaomi {
+            "Meridian OS · HyperOS".into()
+        } else {
+            "Meridian OS · One UI 9.0".into()
+        };
+        let slot_suffix = getprop("ro.boot.slot_suffix");
+        let slot_info = match slot_suffix.as_str() {
+            "_a" => "Dynamic · A/B (Slot A)".into(),
+            "_b" => "Dynamic · A/B (Slot B)".into(),
+            _ => "Dynamic · Non-A/B".into(),
+        };
         let mut info = DeviceInfo {
             marketing_name,
             codename: codename_clean,
             model: model_clean,
-            os_name: "Meridian OS · One UI 9.0".into(),
+            os_name,
             android_version: "Android 17".into(),
             soc_name,
             kernel_version,
@@ -246,7 +339,7 @@ impl AndroidBackend {
             battery_pct: 100,
             charging: false,
             temp_celsius: 32.0,
-            slot_info: "Dynamic · Non-A/B".into(),
+            slot_info,
             data_decrypted: false,
         };
         Self::refresh_dynamic_fields(&mut info);

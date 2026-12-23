@@ -517,8 +517,12 @@ pub fn bootstrap_dynamic_hardware() {
         }
     }
 
-    // Re-probe cs40l26 I2C haptics if driver is loaded but failed earlier due to missing /vendor/firmware
-    if Path::new("/vendor/firmware/cs40l26.wmfw").exists() {
+    // Re-probe cs40l26 I2C haptics if driver is loaded but failed earlier due to missing firmware
+    let cs40_fw_dir = ["/odm/firmware", "/vendor/firmware"]
+        .into_iter()
+        .find(|d| Path::new(d).join("cs40l26.wmfw").exists());
+    if let Some(fw_dir) = cs40_fw_dir {
+        let _ = std::fs::write("/sys/module/firmware_class/parameters/path", fw_dir);
         let drv_bind = Path::new("/sys/bus/i2c/drivers/cs40l26/bind");
         if drv_bind.exists() {
             if let Ok(entries) = std::fs::read_dir("/sys/bus/i2c/devices") {
@@ -528,8 +532,8 @@ pub fn bootstrap_dynamic_hardware() {
                     if name.trim().to_lowercase().contains("cs40l26") && !p.join("driver").exists() {
                         let dev_id = e.file_name().to_string_lossy().to_string();
                         if std::fs::write(drv_bind, dev_id.as_bytes()).is_ok() {
-                            lp_log(&format!("re-bound cs40l26 i2c device {dev_id} with /vendor/firmware"));
-                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            lp_log(&format!("re-bound cs40l26 i2c device {dev_id} with {fw_dir}"));
+                            std::thread::sleep(std::time::Duration::from_millis(250));
                         }
                     }
                 }
