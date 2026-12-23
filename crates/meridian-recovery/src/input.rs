@@ -444,6 +444,7 @@ impl Haptics {
                     let name = raw_name.to_lowercase();
                     if name.contains("vibrator")
                         || name.contains("haptic")
+                        || name.contains("cs40l")
                         || name.contains("aw86")
                         || name.contains("awinic")
                         || name.contains("qcom-hv")
@@ -507,9 +508,11 @@ impl Haptics {
             let _ = Self::pulse_sysfs(strength_pct, duration_ms);
             return;
         };
-        let is_sec = self.device_name.to_lowercase().contains("sec_vib");
+        let lower_name = self.device_name.to_lowercase();
+        let is_sec = lower_name.contains("sec_vib");
+        let is_cs40l = lower_name.contains("cs40l");
         // Samsung cs40l26_set_gain divides FF_GAIN value by 100 (expects 0..=10000 for 0..=100%);
-        // standard Linux EV_FF expects 0..=0xffff.
+        // standard Linux EV_FF (including upstream/Xiaomi cs40l26_input) expects 0..=0xffff.
         let gain_val = if is_sec {
             (strength_pct.clamp(1, 100) as i32) * 100
         } else {
@@ -546,9 +549,9 @@ impl Haptics {
         let mut uploaded = false;
         let mut custom_err = 0i32;
 
-        // 1. On Samsung CS40L26 (143 RAM waveforms loaded), try native FF_CUSTOM RAM bank (bank=0)
-        //    first for crisp One UI "tick" feedback; keep custom_buf alive across ioctl!
-        if is_sec && self.fw_status == "1" {
+        // 1. On Samsung/Xiaomi CS40L26 (RAM waveforms loaded), try native FF_CUSTOM RAM bank (bank=0)
+        //    first for crisp linear-motor "tick" feedback; keep custom_buf alive across ioctl!
+        if (is_sec && self.fw_status == "1") || is_cs40l {
             // Crisp short RAM waveform indices on Samsung CS40L26:
             //   <=18ms: ultra-crisp light tap (RAM idx 1)
             //   >18ms: firm tick / confirm / wake (RAM idx 3)
