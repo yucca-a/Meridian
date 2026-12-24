@@ -269,6 +269,9 @@ pub trait PlatformBackend {
     fn fastbootd_running(&self) -> bool {
         false
     }
+    fn fastbootd_super_status(&self) -> String {
+        "已解锁直刷 (模拟)".into()
+    }
     fn remount_partition(&mut self, mount_point: &str, read_only: bool) -> anyhow::Result<String> {
         let mode = if read_only { "只读 (RO)" } else { "读写 (RW)" };
         Ok(format!("已将 {mount_point} 重新挂载为 {mode}（模拟模式）"))

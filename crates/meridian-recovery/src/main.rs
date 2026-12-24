@@ -19,7 +19,7 @@ use meridian_ui::{App, Page};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,8 +41,6 @@ fn log_line(msg: &str) {
     }
 }
 
-/// Clear the AOSP Bootloader Control Block (BCB, first 2048 bytes of /misc) so
-/// rebooting to System does not loop back into Recovery when entered via `adb reboot recovery`.
 fn clear_bcb_misc() {
     let candidates = [
         "/dev/block/by-name/misc",
@@ -59,6 +57,84 @@ fn clear_bcb_misc() {
         }
     }
     log_line("warn: could not clear /misc BCB");
+}
+
+fn write_bcb_command(cmd: &str) {
+    let candidates = [
+        "/dev/block/by-name/misc",
+        "/dev/block/bootdevice/by-name/misc",
+    ];
+    let mut bcb = [0u8; 2048];
+    let bytes = cmd.as_bytes();
+    let n = bytes.len().min(31);
+    bcb[..n].copy_from_slice(&bytes[..n]);
+    for path in candidates {
+        if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+            if f.write_all(&bcb).is_ok() {
+                let _ = f.sync_all();
+                log_line(&format!("wrote BCB command={cmd:?} in {path}"));
+                return;
+            }
+        }
+    }
+}
+
+/// Inspect AOSP Bootloader Control Block (BCB, first 2048 bytes of /misc) and
+/// kernel/argv flags to detect `fastboot reboot fastboot` (`boot-fastboot` / `--fastboot`),
+/// then clear BCB so the next reboot boots cleanly into System without looping.
+fn read_and_clear_bcb_boot_fastboot() -> bool {
+    let mut wants_fastbootd = std::env::args().any(|a| a == "--fastboot");
+
+    if !wants_fastbootd {
+        if let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") {
+            for tok in cmdline.split_whitespace() {
+                if tok == "androidboot.mode=fastboot"
+                    || tok == "androidboot.bootreason=fastboot"
+                    || tok == "androidboot.bootreason=reboot,fastboot"
+                    || tok.starts_with("androidboot.bootreason=") && tok.ends_with(",fastboot")
+                {
+                    wants_fastbootd = true;
+                    log_line(&format!("cmdline requested fastbootd: {tok}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    let candidates = [
+        "/dev/block/by-name/misc",
+        "/dev/block/bootdevice/by-name/misc",
+    ];
+    for path in candidates {
+        if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(path) {
+            let mut bcb = [0u8; 2048];
+            if f.read_exact(&mut bcb).is_ok() {
+                let cmd_end = bcb[0..32].iter().position(|&b| b == 0).unwrap_or(32);
+                let cmd_str = String::from_utf8_lossy(&bcb[0..cmd_end]).trim().to_string();
+                let rec_end = bcb[64..1088].iter().position(|&b| b == 0).unwrap_or(1024);
+                let rec_str = String::from_utf8_lossy(&bcb[64..64 + rec_end]).to_string();
+                if !cmd_str.is_empty() || !rec_str.is_empty() {
+                    log_line(&format!(
+                        "read BCB from {path}: command={cmd_str:?}, recovery={:?}",
+                        rec_str.lines().take(3).collect::<Vec<_>>()
+                    ));
+                }
+                if cmd_str == "boot-fastboot" || rec_str.lines().any(|l| l.trim() == "--fastboot") {
+                    wants_fastbootd = true;
+                }
+            }
+            if f.seek(SeekFrom::Start(0)).is_ok() {
+                let zeros = [0u8; 2048];
+                if f.write_all(&zeros).is_ok() {
+                    let _ = f.sync_all();
+                    log_line(&format!("cleared BCB in {path}"));
+                    return wants_fastbootd;
+                }
+            }
+        }
+    }
+    log_line("warn: could not read/clear /misc BCB");
+    wants_fastbootd
 }
 
 /// Sync Linux CLOCK_REALTIME from Qualcomm PMIC RTC + persist/data `ats_2` millisecond offset.
@@ -760,6 +836,8 @@ impl PlatformBackend for AndroidBackend {
     fn reboot(&mut self, target: RebootTarget) -> Result<String> {
         if matches!(target, RebootTarget::System | RebootTarget::PowerOff) {
             clear_bcb_misc();
+        } else if matches!(target, RebootTarget::Fastbootd) {
+            write_bcb_command("boot-fastboot");
         }
         // Gracefully shut down Qualcomm CNSS PCIe WLAN (WCN785x/kiwi) before warm reboot/poweroff
         let shutdown_wlan = Path::new("/sys/kernel/shutdown_wlan/shutdown");
@@ -988,14 +1066,64 @@ impl PlatformBackend for AndroidBackend {
         if !Path::new("/system/bin/fastbootd").exists() {
             anyhow::bail!("当前底包缺少 /system/bin/fastbootd");
         }
-        // Must transition through `none` so init.recovery.usb.rc unbinds UDC,
-        // removes configs/b.1/f1 (ffs.adb), stops adbd, and resets sys.usb.ffs.ready=0.
-        let _ = Command::new("setprop").args(["sys.usb.config", "none"]).status();
-        std::thread::sleep(Duration::from_millis(300));
-        let _ = Command::new("setprop").args(["sys.usb.config", "fastboot"]).status();
-        std::thread::sleep(Duration::from_millis(500));
-        log_line("started userspace fastbootd service (via none -> fastboot)");
-        Ok("Fastbootd 服务已启动".into())
+        // 1. Release USB MTP gadget if active so ConfigFS ffs.fastboot binds cleanly
+        if let Some(d) = self.mtp_daemon.take() {
+            drop(d);
+            log_line("stopped MTP daemon before entering fastbootd");
+        }
+        // 2. Unmount /data & /metadata so `fastboot erase userdata/metadata` never hits EBUSY
+        for mp in ["/sdcard", "/data", "/metadata", "/cache"] {
+            let _ = Command::new("umount").arg(mp).status();
+            if let Ok(cmp) = CString::new(mp) {
+                unsafe {
+                    let _ = libc::umount2(cmp.as_ptr(), libc::MNT_DETACH);
+                }
+            }
+        }
+        // 3. Unmount & DM_DEV_REMOVE all logical partitions backed by `super` so
+        //    userspace fastbootd can open and flash /dev/block/by-name/super directly!
+        let (unmapped, remaining) = lp_dm::unmap_all_super_partitions();
+
+        // 4. Transition USB ConfigFS: none -> fastboot (with retry to avoid early-boot init race)
+        let getprop = |k: &str| -> String {
+            Command::new("getprop")
+                .arg(k)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+        let mut running = false;
+        for attempt in 0..2 {
+            let _ = Command::new("setprop").args(["sys.usb.config", "none"]).status();
+            for _ in 0..16 {
+                if getprop("sys.usb.state") == "none" && getprop("init.svc.fastbootd") != "running" {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = Command::new("setprop").args(["sys.usb.config", "fastboot"]).status();
+            for _ in 0..40 {
+                if getprop("init.svc.fastbootd") == "running" {
+                    running = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if running {
+                break;
+            }
+            log_line(&format!("fastbootd start attempt {} still waiting, retrying...", attempt + 1));
+        }
+
+        log_line(&format!(
+            "started userspace fastbootd: running={running}, unmapped_dm={unmapped}, super_holders={remaining}"
+        ));
+        if remaining == 0 {
+            Ok("Fastbootd 已就绪（已释放 super 整块直刷）".into())
+        } else {
+            Ok(format!("Fastbootd 已启动（仍有 {remaining} 个 super 占用）"))
+        }
     }
 
     fn stop_fastbootd(&mut self) -> Result<String> {
@@ -1003,6 +1131,8 @@ impl PlatformBackend for AndroidBackend {
         std::thread::sleep(Duration::from_millis(300));
         let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
         std::thread::sleep(Duration::from_millis(300));
+        // Restore /data mount for Recovery file browser & backups
+        auto_mount_data();
         log_line("stopped fastbootd and restored adbd (via none -> adb)");
         Ok("已退出 Fastbootd，ADB 已恢复".into())
     }
@@ -1013,6 +1143,21 @@ impl PlatformBackend for AndroidBackend {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "running")
             .unwrap_or(false)
+    }
+
+    fn fastbootd_super_status(&self) -> String {
+        let holders = lp_dm::super_holder_names();
+        match lp_dm::super_size_bytes() {
+            Some(sz) if sz > 0 => {
+                let gib = sz as f64 / (1024.0 * 1024.0 * 1024.0);
+                if holders.is_empty() {
+                    format!("已解锁直刷 ({gib:.2} GiB)")
+                } else {
+                    format!("占用中 ({} 个映射 · {gib:.2} GiB)", holders.len())
+                }
+            }
+            _ => "未检测到 super 分区".into(),
+        }
     }
 
     fn remount_partition(&mut self, mount_point: &str, read_only: bool) -> Result<String> {
@@ -2443,12 +2588,16 @@ fn parse_progress_from_line(line: &str) -> Option<f32> {
 }
 
 fn run() -> Result<()> {
-    log_line("Meridian Recovery v0.6.5 starting (AGPL-3.0)");
+    log_line("Meridian Recovery v0.6.6 starting (AGPL-3.0)");
     configure_cpu_power_management();
     unlock_samsung_usb_host();
-    clear_bcb_misc();
+    let boot_fastboot = read_and_clear_bcb_boot_fastboot();
     sync_qualcomm_rtc_clock();
-    auto_mount_data();
+    if !boot_fastboot {
+        auto_mount_data();
+    } else {
+        log_line("boot-fastboot detected: deferring /data mount & entering fastbootd directly");
+    }
 
     let mut display = Display::open()?;
     log_line(&format!(
@@ -2464,18 +2613,35 @@ fn run() -> Result<()> {
 
     // Map & mount read-only vendor_dlkm/vendor/odm from `super` via pure-Rust device-mapper,
     // load touchscreen modules if missing, and re-bind cs40l26 haptics with /vendor/firmware.
+    // Once kernel modules & haptics firmware are loaded into RAM, fastbootd can safely
+    // unmount & DM_DEV_REMOVE all super holders while keeping full touch + haptics working!
     lp_dm::bootstrap_dynamic_hardware();
 
     let haptics = Haptics::open();
     log_line(&format!("haptics opened: {}", haptics.device_name()));
-    wifi::start_background_worker();
+    if !boot_fastboot {
+        wifi::start_background_worker();
+    }
     let mut backend = AndroidBackend::new(haptics);
-    let mod_cnt = backend.list_modules().len();
-    let part_cnt = backend.backup_partitions_info().len();
-    let sd_cnt = backend.list_dir(Path::new("/sdcard")).map(|v| v.len()).unwrap_or(0);
-    log_line(&format!(
-        "stage3.4 probe: modules={mod_cnt}, backup_parts={part_cnt}, sdcard_entries={sd_cnt}"
-    ));
+    let mut initial_toast: Option<String> = None;
+    if boot_fastboot {
+        match backend.start_fastbootd() {
+            Ok(msg) => {
+                initial_toast = Some(msg);
+            }
+            Err(e) => {
+                log_line(&format!("boot-fastboot auto-start failed: {e}"));
+                initial_toast = Some(format!("Fastbootd 启动异常: {e}"));
+            }
+        }
+    } else {
+        let mod_cnt = backend.list_modules().len();
+        let part_cnt = backend.backup_partitions_info().len();
+        let sd_cnt = backend.list_dir(Path::new("/sdcard")).map(|v| v.len()).unwrap_or(0);
+        log_line(&format!(
+            "stage3.4 probe: modules={mod_cnt}, backup_parts={part_cnt}, sdcard_entries={sd_cnt}"
+        ));
+    }
     let mut input = TouchInput::open_all(display.width(), display.height());
     log_line(&format!("input devices: {}", input.summary()));
 
@@ -2484,11 +2650,14 @@ fn run() -> Result<()> {
     })?;
 
     let mut app = App {
-        page: Page::Splash,
+        page: if boot_fastboot { Page::Fastbootd } else { Page::Splash },
         skin: detect_default_skin(),
+        toast: initial_toast,
         ..App::default()
     };
-    load_persisted_settings(&mut app, &mut backend);
+    if !boot_fastboot {
+        load_persisted_settings(&mut app, &mut backend);
+    }
     let mut als = als::AlsController::probe(app.brightness_pct, app.auto_brightness_bias);
     log_line(&format!(
         "als probed: sensor={} available={} auto={}",

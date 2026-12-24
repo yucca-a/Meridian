@@ -5783,9 +5783,10 @@ impl App {
         // Device & Dynamic Partitions Detail Card
         let rows = [
             ("设备型号", format!("{} ({})", info.model, info.codename)),
+            ("Super 分区直刷", backend.fastbootd_super_status()),
             ("分区架构", info.slot_info.clone()),
             ("校验状态", info.avb_status.clone()),
-            ("连接命令", "fastboot devices / fastboot flash ...".into()),
+            ("连接命令", "fastboot devices / fastboot flash super ...".into()),
         ];
         let rh = c.dp(54.0);
         c.fill_round_rect(pad, y, cw, rh * rows.len() as f32, r, pal.card);
@@ -5799,16 +5800,22 @@ impl App {
         }
         y += rh * rows.len() as f32 + c.dp(18.0);
 
-        // Primary Exit Fastbootd button + Reboot System button
+        // Primary Exit Fastbootd button + Reboot Bootloader + Reboot System
         let bh = c.dp(50.0);
         c.fill_round_rect(pad, y, cw, bh, bh * 0.5, pal.accent);
         c.draw_text_centered("退出 Fastbootd 返回 Recovery", pad + cw * 0.5, y + c.dp(15.0), c.dp(15.0), Color::WHITE, true);
         self.hitboxes.push(HitBox { x: pad, y, w: cw, h: bh, action: Action::ExitFastbootd });
         y += bh + c.dp(10.0);
 
-        c.fill_round_rect(pad, y, cw, bh, bh * 0.5, pal.card);
-        c.draw_text_centered("重启系统", pad + cw * 0.5, y + c.dp(15.0), c.dp(15.0), pal.text_primary, true);
-        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: bh, action: Action::Reboot(RebootTarget::System) });
+        let gap = c.dp(10.0);
+        let half_w = (cw - gap) * 0.5;
+        c.fill_round_rect(pad, y, half_w, bh, bh * 0.5, pal.card);
+        c.draw_text_centered("重启至 Bootloader", pad + half_w * 0.5, y + c.dp(15.0), c.dp(14.0), pal.text_primary, true);
+        self.hitboxes.push(HitBox { x: pad, y, w: half_w, h: bh, action: Action::Reboot(RebootTarget::Bootloader) });
+
+        c.fill_round_rect(pad + half_w + gap, y, half_w, bh, bh * 0.5, pal.card);
+        c.draw_text_centered("重启系统", pad + half_w + gap + half_w * 0.5, y + c.dp(15.0), c.dp(14.0), pal.text_primary, true);
+        self.hitboxes.push(HitBox { x: pad + half_w + gap, y, w: half_w, h: bh, action: Action::Reboot(RebootTarget::System) });
         self.finish_scroll_bounds(c, y + bh);
         self.render_sub_header_overlay(c, pal, "Fastbootd");
     }

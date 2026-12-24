@@ -23,10 +23,12 @@ const LP_TARGET_TYPE_LINEAR: u32 = 0;
 // Linux dm-ioctl ABI (aarch64, sizeof(dm_ioctl) == 312 == 0x138)
 const DM_IOCTL_SIZE: usize = 312;
 const DM_DEV_CREATE: libc::c_ulong = 0xC138_FD03;
+const DM_DEV_REMOVE: libc::c_ulong = 0xC138_FD04;
 const DM_DEV_SUSPEND: libc::c_ulong = 0xC138_FD06;
 const DM_DEV_STATUS: libc::c_ulong = 0xC138_FD07;
 const DM_TABLE_LOAD: libc::c_ulong = 0xC138_FD09;
 const DM_READONLY_FLAG: u32 = 1 << 0;
+const DM_DEFERRED_REMOVE_FLAG: u32 = 1 << 17;
 
 #[derive(Debug, Clone)]
 pub struct LogicalExtent {
@@ -82,6 +84,211 @@ fn find_super_block_dev() -> Option<String> {
         }
     }
     None
+}
+
+fn super_kernel_name() -> Option<String> {
+    let dev = find_super_block_dev()?;
+    let canon = std::fs::canonicalize(&dev).ok()?;
+    canon.file_name().map(|s| s.to_string_lossy().to_string())
+}
+
+/// Returns total physical size of the `super` block device in bytes (from sysfs).
+pub fn super_size_bytes() -> Option<u64> {
+    let kname = super_kernel_name()?;
+    let sectors: u64 = std::fs::read_to_string(format!("/sys/class/block/{kname}/size"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(sectors.saturating_mul(512))
+}
+
+fn block_holders(kname: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let dir = format!("/sys/class/block/{kname}/holders");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Returns kernel names (`dm-0`, `dm-1`, ...) of all device-mapper devices currently holding `super`.
+pub fn super_holder_names() -> Vec<String> {
+    match super_kernel_name() {
+        Some(kname) => block_holders(&kname),
+        None => Vec::new(),
+    }
+}
+
+fn dm_name_for_kname(dm_kname: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(format!("/sys/class/block/{dm_kname}/dm/name")).ok()?;
+    let s = raw.trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn force_umount_point(mp: &str) {
+    if !is_mounted(mp) {
+        return;
+    }
+    let ok = Command::new("umount")
+        .arg(mp)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        if let Ok(cmp) = CString::new(mp) {
+            unsafe {
+                let rc = libc::umount2(cmp.as_ptr(), libc::MNT_DETACH);
+                if rc == 0 {
+                    lp_log(&format!("umount2(MNT_DETACH) ok: {mp}"));
+                }
+            }
+        }
+    } else {
+        lp_log(&format!("umount ok: {mp}"));
+    }
+}
+
+fn unmount_sources_matching(tokens: &[String]) {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let mut targets: Vec<String> = Vec::new();
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(src) = parts.next() else { continue };
+        let Some(mp) = parts.next() else { continue };
+        if mp == "/" || mp == "/tmp" || mp == "/dev" || mp == "/proc" || mp == "/sys" {
+            continue;
+        }
+        if tokens.iter().any(|t| !t.is_empty() && (src == t || src.ends_with(&format!("/{t}")))) {
+            targets.push(mp.to_string());
+        }
+    }
+    // Unmount deeper paths first
+    targets.sort_by(|a, b| b.len().cmp(&a.len()));
+    targets.dedup();
+    for mp in targets {
+        force_umount_point(&mp);
+    }
+}
+
+fn remove_dm_device(dm_name: &str) -> bool {
+    let Ok(dm) = open_dm_control() else {
+        return false;
+    };
+    let fd = dm.as_raw_fd();
+    let mut hdr = [0u8; DM_IOCTL_SIZE];
+    for attempt in 0..3 {
+        let flags = if attempt == 2 { DM_DEFERRED_REMOVE_FLAG } else { 0 };
+        init_dm_buf(&mut hdr, dm_name, flags, 0);
+        let rc = unsafe { libc::ioctl(fd, DM_DEV_REMOVE as _, hdr.as_mut_ptr()) };
+        if rc == 0 {
+            let mapper = format!("/dev/block/mapper/{dm_name}");
+            let _ = std::fs::remove_file(&mapper);
+            lp_log(&format!("DM_DEV_REMOVE({dm_name}) ok (attempt={attempt})"));
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENXIO) {
+            let _ = std::fs::remove_file(format!("/dev/block/mapper/{dm_name}"));
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    lp_log(&format!("warn: DM_DEV_REMOVE({dm_name}) failed after retries"));
+    false
+}
+
+fn collect_dm_stack_top_down(kname: &str, visited: &mut HashSet<String>, out: &mut Vec<String>) {
+    for holder in block_holders(kname) {
+        if visited.insert(holder.clone()) {
+            collect_dm_stack_top_down(&holder, visited, out);
+            out.push(holder);
+        }
+    }
+}
+
+/// Unmount and remove every Device-Mapper logical partition backed by `super` so
+/// userspace `fastbootd` can open and flash `/dev/block/by-name/super` exclusively
+/// at full UFS/USB3 speed (matching stock Xiaomi/AOSP fastbootd behavior).
+///
+/// Returns `(unmapped_count, remaining_holders)`.
+pub fn unmap_all_super_partitions() -> (usize, usize) {
+    // 1. Stop any helper daemons that may keep /vendor or /odm open
+    for proc_name in ["wpa_supplicant", "cnss-daemon"] {
+        let _ = Command::new("killall").args(["-9", proc_name]).status();
+    }
+
+    // 2. Unmount all known dynamic/logical mount points (deepest first)
+    for mp in [
+        "/mnt/vendor/mi_ext",
+        "/mnt/system",
+        "/system_dlkm",
+        "/vendor_dlkm",
+        "/system_ext",
+        "/system_root",
+        "/mi_ext",
+        "/product",
+        "/vendor",
+        "/odm",
+        "/system",
+    ] {
+        force_umount_point(mp);
+    }
+
+    let Some(super_kname) = super_kernel_name() else {
+        lp_log("unmap_all_super_partitions: no super device present");
+        return (0, 0);
+    };
+
+    // 3. Collect all dm-* holders top-down (nested verity/cow holders removed before base linear)
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    collect_dm_stack_top_down(&super_kname, &mut visited, &mut stack);
+
+    let mut unmapped = 0usize;
+    for dm_kname in &stack {
+        let dm_name = dm_name_for_kname(dm_kname);
+        let mut tokens = vec![dm_kname.clone()];
+        if let Some(ref n) = dm_name {
+            tokens.push(n.clone());
+            tokens.push(format!("/dev/block/mapper/{n}"));
+        }
+        unmount_sources_matching(&tokens);
+        if let Some(ref n) = dm_name {
+            if remove_dm_device(n) {
+                unmapped += 1;
+            }
+        }
+    }
+
+    // 4. Clean up any stale /dev/block/mapper/* nodes for logical partitions
+    if let Ok(rd) = std::fs::read_dir("/dev/block/mapper") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if matches!(
+                name.as_str(),
+                "userdata" | "metadata" | "misc" | "control"
+            ) {
+                continue;
+            }
+            // Only remove if not backing userdata encryption
+            if !name.contains("userdata") && remove_dm_device(&name) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    let remaining = block_holders(&super_kname).len();
+    lp_log(&format!(
+        "unmap_all_super_partitions({super_kname}): unmapped={unmapped}, remaining_holders={remaining}"
+    ));
+    (unmapped, remaining)
 }
 
 fn active_slot_index() -> u32 {
@@ -557,5 +764,6 @@ mod tests {
         assert_eq!(read_u32_le(&buf, 16), 312);
         assert_eq!(read_u32_le(&buf, 20), 1);
         assert_eq!(read_u32_le(&buf, 28), DM_READONLY_FLAG);
+        assert_eq!(DM_DEV_REMOVE, 0xC138_FD04);
     }
 }
