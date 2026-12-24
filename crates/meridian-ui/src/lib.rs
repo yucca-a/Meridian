@@ -49,6 +49,7 @@ pub enum TextModalKind {
     RenameFile(PathBuf),
     NewFolder,
     FormatDataConfirm,
+    BackupName,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +61,12 @@ pub struct TextInputModal {
     pub confirm_label: String,
     pub destructive: bool,
     pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestorePickerState {
+    pub snapshot: meridian_core::BackupSnapshot,
+    pub selected_parts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,8 +156,17 @@ pub enum Action {
     ToggleMtp,
     ToggleModule(String),
     RemoveModule(String),
+    ModulesSafeMode,
+    ModulesEnableAll,
+    PatchVbmetaFlags(u32),
     ToggleBackupPart(String),
+    OpenBackupNameModal,
     CreateBackup,
+    DeleteBackup(PathBuf),
+    OpenRestorePicker(meridian_core::BackupSnapshot),
+    RestorePickerTogglePart(String),
+    RestorePickerConfirm,
+    RestorePickerCancel,
     RestoreBackup(PathBuf),
     StartAdbSideload,
     SwitchSlot(String),
@@ -244,6 +260,7 @@ pub struct App {
     pub text_modal: Option<TextInputModal>,
     pub info_dialog: Option<InfoDialog>,
     pub img_picker: Option<ImgPickerState>,
+    pub restore_picker: Option<RestorePickerState>,
     pub adv_wipe_selected: Vec<String>,
     pub fsck_results: Vec<String>,
     pub brightness_pct: u8,
@@ -273,7 +290,8 @@ pub struct App {
     pub pending_flash: Option<PathBuf>,
     pub pending_flash_queue: Vec<PathBuf>,
     pub pending_flash_img: Option<(PathBuf, String, String)>,
-    pub pending_backup: Option<Vec<String>>,
+    pub pending_backup: Option<(Vec<String>, String)>,
+    pub pending_restore: Option<(PathBuf, Vec<String>)>,
     pub pending_sideload: bool,
     pub flash_title: String,
     pub flash_running: bool,
@@ -375,6 +393,7 @@ impl Default for App {
             text_modal: None,
             info_dialog: None,
             img_picker: None,
+            restore_picker: None,
             adv_wipe_selected: vec!["Dalvik / Cache".into(), "Cache".into()],
             fsck_results: Vec::new(),
             brightness_pct: 22,
@@ -405,6 +424,7 @@ impl Default for App {
             pending_flash_queue: Vec::new(),
             pending_flash_img: None,
             pending_backup: None,
+            pending_restore: None,
             pending_sideload: false,
             flash_title: String::new(),
             flash_running: false,
@@ -613,6 +633,59 @@ impl App {
                     title: "确认恢复分区备份？".into(),
                     message: format!("将把快照「{name}」写回对应底层分区，请勿中途断电或重启。"),
                     confirm_label: "立即恢复".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
+            Action::RestorePickerConfirm => {
+                let Some(rp) = &self.restore_picker else {
+                    return true;
+                };
+                if rp.selected_parts.is_empty() {
+                    self.toast = Some("请先勾选至少一个要恢复的分区".into());
+                    return true;
+                }
+                let joined = rp.selected_parts.join(", ");
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("确认恢复 {} 个分区？", rp.selected_parts.len()),
+                    message: format!(
+                        "将从快照「{}」校验并恢复：{joined}。请勿中途断电或重启。",
+                        rp.snapshot.name
+                    ),
+                    confirm_label: "立即恢复".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
+            Action::DeleteBackup(dir) => {
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("删除备份「{name}」？"),
+                    message: "该备份快照目录及内部镜像文件将被永久删除，无法恢复。".into(),
+                    confirm_label: "永久删除".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
+            Action::ModulesSafeMode => {
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: "启用一键安全模式？".into(),
+                    message: "将禁用所有已安装的 Magisk / KernelSU / APatch 模块（仅写入 disable 标记，不删除文件），用于解决模块冲突导致的卡米问题。".into(),
+                    confirm_label: "全部禁用".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
+            Action::PatchVbmetaFlags(flags) => {
+                let desc = meridian_core::avb::describe_vbmeta_flags(*flags);
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("修补 VBMeta Flags (0x{flags:02X})？"),
+                    message: format!("将直接原地修改 vbmeta 分区头部 offset 120 为 {desc}。请确认 Bootloader 已解锁。"),
+                    confirm_label: "确认修补".into(),
                     destructive: true,
                     action,
                 });
@@ -841,8 +914,11 @@ impl App {
             }
             Action::TakeScreenshot => {
                 self.quick_panel_open = false;
+                self.qp_anim = 0.0;
+                self.qp_dragging = false;
+                self.qp_backdrop = None;
+                self.toast = None;
                 self.screenshot_requested = true;
-                self.toast = Some("已保存截图".into());
             }
             Action::SleepScreen => {
                 self.quick_panel_open = false;
@@ -1031,6 +1107,29 @@ impl App {
                                 self.toast = Some("请输入 yes 以确认格式化 Data".into());
                             }
                         }
+                        TextModalKind::BackupName => {
+                            if val.contains('/') || val.contains("..") {
+                                self.toast = Some("备份名称不能包含 / 或 ..".into());
+                                return;
+                            }
+                            let final_name = if val.is_empty() {
+                                NoonAdvice::backup_timestamp_with_tz(self.tz_hours)
+                            } else {
+                                val
+                            };
+                            let parts = self.backup_selected.clone();
+                            self.text_modal = None;
+                            self.kb.reset();
+                            self.enter_flash_console(
+                                format!("备份 · {final_name}"),
+                                vec![format!(
+                                    "[Meridian] 准备备份 {} 个分区至 {final_name}...",
+                                    parts.len()
+                                )],
+                                false,
+                            );
+                            self.pending_backup = Some((parts, final_name));
+                        }
                     }
                 }
             }
@@ -1210,6 +1309,18 @@ impl App {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("卸载失败: {e}")),
             },
+            Action::ModulesSafeMode => match backend.set_all_modules_enabled(false) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("安全模式失败: {e}")),
+            },
+            Action::ModulesEnableAll => match backend.set_all_modules_enabled(true) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("启用失败: {e}")),
+            },
+            Action::PatchVbmetaFlags(flags) => match backend.patch_vbmeta_flags(flags) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("修补 VBMeta 失败: {e}")),
+            },
             Action::ToggleBackupPart(name) => {
                 if let Some(pos) = self.backup_selected.iter().position(|x| x == &name) {
                     self.backup_selected.remove(pos);
@@ -1217,16 +1328,66 @@ impl App {
                     self.backup_selected.push(name);
                 }
             }
-            Action::CreateBackup => {
+            Action::OpenBackupNameModal => {
                 if self.backup_selected.is_empty() {
                     self.toast = Some("请先选择至少一个分区".into());
                 } else {
-                    self.logs = vec![format!(
-                        "[Meridian] 准备备份 {} 个分区...",
-                        self.backup_selected.len()
-                    )];
-                    self.pending_backup = Some(self.backup_selected.clone());
-                    self.toast = Some("正在备份分区，请勿断电...".into());
+                    let def_name = NoonAdvice::backup_timestamp_with_tz(self.tz_hours);
+                    self.kb.reset();
+                    self.text_modal = Some(TextInputModal {
+                        kind: TextModalKind::BackupName,
+                        title: "备份名称".into(),
+                        subtitle: format!(
+                            "已选 {} 个分区，可使用默认时间戳或自定义名称：",
+                            self.backup_selected.len()
+                        ),
+                        placeholder: "输入备份目录名称".into(),
+                        confirm_label: "开始备份".into(),
+                        destructive: false,
+                        text: def_name,
+                    });
+                }
+            }
+            Action::CreateBackup => {
+                self.execute_action(Action::OpenBackupNameModal, backend);
+            }
+            Action::DeleteBackup(dir) => match backend.delete_backup(&dir) {
+                Ok(msg) => self.toast = Some(msg),
+                Err(e) => self.toast = Some(format!("删除失败: {e}")),
+            },
+            Action::OpenRestorePicker(snap) => {
+                let selected_parts: Vec<String> =
+                    snap.partitions.iter().map(|(n, _)| n.clone()).collect();
+                self.restore_picker = Some(RestorePickerState {
+                    snapshot: snap,
+                    selected_parts,
+                });
+            }
+            Action::RestorePickerTogglePart(part) => {
+                if let Some(rp) = &mut self.restore_picker {
+                    if let Some(pos) = rp.selected_parts.iter().position(|x| x == &part) {
+                        rp.selected_parts.remove(pos);
+                    } else {
+                        rp.selected_parts.push(part);
+                    }
+                }
+            }
+            Action::RestorePickerCancel => {
+                self.restore_picker = None;
+            }
+            Action::RestorePickerConfirm => {
+                if let Some(rp) = self.restore_picker.take() {
+                    let selected = rp.selected_parts;
+                    let name = rp.snapshot.name;
+                    self.enter_flash_console(
+                        format!("恢复 · {name}"),
+                        vec![format!(
+                            "[Meridian] 准备从 {name} 恢复 {} 个分区...",
+                            selected.len()
+                        )],
+                        false,
+                    );
+                    self.pending_restore = Some((rp.snapshot.path, selected));
                 }
             }
             Action::StartAdbSideload => {
@@ -2360,6 +2521,10 @@ impl App {
             self.img_picker = None;
             return;
         }
+        if self.restore_picker.is_some() {
+            self.restore_picker = None;
+            return;
+        }
         if self.page == Page::Wifi && self.wifi_selected_ssid.is_some() {
             self.wifi_selected_ssid = None;
             self.wifi_password.clear();
@@ -2922,6 +3087,10 @@ impl App {
 
         if let Some(pk) = self.img_picker.clone() {
             self.render_img_picker(&mut c, &pal, &pk, backend);
+        }
+
+        if let Some(rp) = self.restore_picker.clone() {
+            self.render_restore_picker(&mut c, &pal, &rp);
         }
 
         if let Some(info_dlg) = self.info_dialog.clone() {
@@ -4378,6 +4547,7 @@ impl App {
                 (IconKind::Shield, Color::from_rgba8(16, 185, 129, 255), "AVB / VBMeta", &info.avb_status, Action::Navigate(Page::Avb)),
                 (IconKind::Shield, Color::from_rgba8(139, 92, 246, 255), "SELinux 模式", &info.selinux_mode, Action::ToggleSelinux),
                 (IconKind::Mount, Color::from_rgba8(245, 158, 11, 255), "文件系统检测", "", Action::Navigate(Page::Fsck)),
+                (IconKind::Phone, Color::from_rgba8(6, 182, 212, 255), "Recovery 截屏", "/sdcard/Pictures/Meridian", Action::TakeScreenshot),
                 (IconKind::Install, Color::from_rgba8(236, 72, 153, 255), "导出诊断日志", "", Action::ExportLogs),
                 (IconKind::Shield, Color::from_rgba8(14, 165, 233, 255), "导出 Recovery 镜像", "", Action::ExportCurrentRecovery),
             ],
@@ -4387,21 +4557,81 @@ impl App {
     }
 
     fn render_avb(&mut self, c: &mut Canvas, pal: &Palette, backend: &dyn PlatformBackend) {
-        let y = self.sub_content_y(c);
+        let mut y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
+
+        // 1. Live VBMeta Flags Hero Status Card
+        let cur_flags = backend.vbmeta_flags();
+        let hero_h = c.dp(92.0);
+        self.fill_surface(c, pad, y, cw, hero_h, r, pal.card);
+        c.draw_text("VBMeta 当前头部标志位 (AVB0)", pad + c.dp(18.0), y + c.dp(16.0), c.dp(13.0), pal.text_secondary, true);
+        let (flag_txt, flag_col) = match cur_flags {
+            Some(f) => (
+                meridian_core::avb::describe_vbmeta_flags(f),
+                if f == meridian_core::avb::AVB_FLAG_DISABLE_ALL {
+                    Color::from_rgba8(16, 185, 129, 255)
+                } else if f == 0 {
+                    pal.accent
+                } else {
+                    Color::from_rgba8(245, 158, 11, 255)
+                },
+            ),
+            None => ("未检测到 vbmeta 块设备或头部".into(), pal.text_muted),
+        };
+        c.draw_text(&flag_txt, pad + c.dp(18.0), y + c.dp(46.0), c.dp(16.0), flag_col, true);
+        y += hero_h + c.dp(14.0);
+
+        // 2. One-Tap VBMeta Flags Patch Actions
+        c.draw_text("VBMeta 一键修补", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
+        y += c.dp(22.0);
+        y = self.render_settings_group(
+            c,
+            pal,
+            pad,
+            y,
+            cw,
+            &[
+                (
+                    IconKind::Shield,
+                    Color::from_rgba8(16, 185, 129, 255),
+                    "一键修补 VBMeta (0x03)",
+                    "禁用 dm-verity + 校验",
+                    Action::PatchVbmetaFlags(meridian_core::avb::AVB_FLAG_DISABLE_ALL),
+                ),
+                (
+                    IconKind::Shield,
+                    Color::from_rgba8(245, 158, 11, 255),
+                    "仅禁用 dm-verity (0x01)",
+                    "仅跳过 hashtree",
+                    Action::PatchVbmetaFlags(meridian_core::avb::AVB_FLAG_HASHTREE_DISABLED),
+                ),
+                (
+                    IconKind::Shield,
+                    Color::from_rgba8(59, 130, 246, 255),
+                    "恢复默认校验 (0x00)",
+                    "还原默认标志位",
+                    Action::PatchVbmetaFlags(0),
+                ),
+            ],
+        );
+
+        // 3. Detailed AVB / VBMeta Properties Card
+        c.draw_text("底层 AVB 属性", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
+        y += c.dp(22.0);
         let items = backend.avb_details();
         let row_h = c.dp(60.0);
-        c.fill_round_rect(pad, y, cw, row_h * items.len() as f32, r, pal.card);
+        self.fill_surface(c, pad, y, cw, row_h * items.len() as f32, r, pal.card);
         for (i, (k, v)) in items.iter().enumerate() {
             let ry = y + i as f32 * row_h;
-            if i > 0 {
+            if i > 0 && !self.is_hyperos() {
                 c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
             }
             c.draw_text(k, pad + c.dp(18.0), ry + c.dp(11.0), c.dp(14.5), pal.text_primary, false);
             c.draw_text(v, pad + c.dp(18.0), ry + c.dp(33.0), c.dp(12.0), pal.text_secondary, false);
         }
+        self.finish_scroll_bounds(c, y + row_h * items.len() as f32 + c.dp(24.0));
         self.render_sub_header_overlay(c, pal, "AVB / VBMeta");
     }
 
@@ -5932,6 +6162,86 @@ impl App {
         self.hitboxes.push(HitBox { x: cx, y: act_y, w: half, h: act_h, action: Action::ImgPickerConfirm });
     }
 
+    fn render_restore_picker(&mut self, c: &mut Canvas, pal: &Palette, rp: &RestorePickerState) {
+        let w = c.pixmap.width() as f32;
+        let h = c.pixmap.height() as f32;
+        self.hitboxes.clear();
+        c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 145));
+        self.hitboxes.push(HitBox { x: 0.0, y: 0.0, w, h, action: Action::RestorePickerCancel });
+
+        let pad = c.dp(14.0);
+        let cw = w - pad * 2.0;
+        let row_h = c.dp(50.0);
+        let count = rp.snapshot.partitions.len().max(1);
+        let max_list_h = (h * 0.45).max(c.dp(180.0));
+        let list_h = (count as f32 * row_h).min(max_list_h);
+        let sheet_h = c.dp(150.0) + list_h;
+        let sy = h - sheet_h - c.dp(18.0);
+        let r = c.dp(pal.card_radius_dp);
+
+        self.fill_surface(c, pad, sy, cw, sheet_h, r, pal.card);
+        self.hitboxes.push(HitBox { x: pad, y: sy, w: cw, h: sheet_h, action: Action::Noop });
+
+        let title = Self::truncate_with_ellipsis(c, &rp.snapshot.name, cw - c.dp(106.0), c.dp(16.5), true);
+        c.draw_text(&title, pad + c.dp(20.0), sy + c.dp(18.0), c.dp(16.5), pal.text_primary, true);
+        if rp.snapshot.has_sha256 {
+            let bw = c.dp(66.0);
+            let bx = pad + cw - bw - c.dp(18.0);
+            let by = sy + c.dp(16.0);
+            c.fill_round_rect(bx, by, bw, c.dp(22.0), c.dp(11.0), Color::from_rgba8(16, 185, 129, 36));
+            c.draw_text_centered("SHA256", bx + bw * 0.5, by + c.dp(4.0), c.dp(10.8), Color::from_rgba8(16, 185, 129, 255), true);
+        }
+        c.draw_text("勾选需要恢复的分区（支持单分区恢复）", pad + c.dp(20.0), sy + c.dp(44.0), c.dp(12.0), pal.text_secondary, false);
+
+        let list_y = sy + c.dp(70.0);
+        let max_rows = (list_h / row_h).floor().max(1.0) as usize;
+        for (i, (pname, size_mb)) in rp.snapshot.partitions.iter().take(max_rows).enumerate() {
+            let ry = list_y + i as f32 * row_h;
+            if i > 0 {
+                c.fill_round_rect(pad + c.dp(52.0), ry, cw - c.dp(72.0), 1.0, 0.0, pal.divider);
+            }
+            let checked = rp.selected_parts.iter().any(|s| s == pname);
+            let cx = pad + c.dp(32.0);
+            let cy = ry + row_h * 0.5;
+            c.fill_circle(cx, cy, c.dp(11.0), if checked { pal.accent } else { pal.card_alt });
+            if checked {
+                c.stroke_line(cx - c.dp(4.2), cy + c.dp(0.5), cx - c.dp(1.0), cy + c.dp(3.5), c.dp(1.9), Color::WHITE);
+                c.stroke_line(cx - c.dp(1.0), cy + c.dp(3.5), cx + c.dp(4.8), cy - c.dp(3.2), c.dp(1.9), Color::WHITE);
+            }
+            c.draw_text(pname, pad + c.dp(54.0), ry + c.dp(15.0), c.dp(15.0), pal.text_primary, checked);
+            c.draw_text_right(&format!("{size_mb} MB"), pad + cw - c.dp(20.0), ry + c.dp(16.5), c.dp(12.5), pal.text_secondary, false);
+            self.hitboxes.push(HitBox {
+                x: pad,
+                y: ry,
+                w: cw,
+                h: row_h,
+                action: Action::RestorePickerTogglePart(pname.clone()),
+            });
+        }
+
+        let act_y = sy + sheet_h - c.dp(58.0);
+        let act_h = c.dp(42.0);
+        let gap = c.dp(10.0);
+        let half = (cw - c.dp(40.0) - gap) * 0.5;
+        let ar = if self.is_hyperos() { c.dp(14.0) } else { act_h * 0.5 };
+        self.fill_surface(c, pad + c.dp(20.0), act_y, half, act_h, ar, pal.card_alt);
+        c.draw_text_centered("取消", pad + c.dp(20.0) + half * 0.5, act_y + c.dp(11.5), c.dp(14.5), pal.text_primary, false);
+        self.hitboxes.push(HitBox { x: pad + c.dp(20.0), y: act_y, w: half, h: act_h, action: Action::RestorePickerCancel });
+
+        let has_sel = !rp.selected_parts.is_empty();
+        let cx = pad + c.dp(20.0) + half + gap;
+        self.fill_surface(c, cx, act_y, half, act_h, ar, if has_sel { pal.danger } else { pal.card_alt });
+        c.draw_text_centered(
+            &format!("恢复已选 ({})", rp.selected_parts.len()),
+            cx + half * 0.5,
+            act_y + c.dp(11.5),
+            c.dp(14.5),
+            if has_sel { Color::WHITE } else { pal.text_muted },
+            true,
+        );
+        self.hitboxes.push(HitBox { x: cx, y: act_y, w: half, h: act_h, action: Action::RestorePickerConfirm });
+    }
+
     fn render_text_input_modal(&mut self, c: &mut Canvas, pal: &Palette, modal: &TextInputModal) {
         let w = c.pixmap.width() as f32;
         let h = c.pixmap.height() as f32;
@@ -6398,23 +6708,53 @@ impl App {
         let mods = backend.list_modules();
 
         if mods.is_empty() {
-            c.fill_round_rect(pad, y, cw, c.dp(88.0), r, pal.card);
+            self.fill_surface(c, pad, y, cw, c.dp(88.0), r, pal.card);
             c.draw_text("未检测到已安装模块", pad + c.dp(18.0), y + c.dp(20.0), c.dp(15.5), pal.text_primary, true);
             c.draw_text("扫描路径：/data/adb/modules（兼容 Magisk / KernelSU / APatch）", pad + c.dp(18.0), y + c.dp(46.0), c.dp(12.0), pal.text_secondary, false);
         } else {
+            // Safe Mode Rescue Card (One-tap disable all modules to recover from bootloops)
+            let enabled_cnt = mods.iter().filter(|m| m.enabled).count();
+            let card_h = c.dp(98.0);
+            self.fill_surface(c, pad, y, cw, card_h, r, pal.card);
+            c.draw_text("防卡米急救 · 模块全局控制", pad + c.dp(18.0), y + c.dp(14.0), c.dp(14.5), pal.text_primary, true);
+            c.draw_text_right(
+                &format!("已启用 {enabled_cnt} / {}", mods.len()),
+                pad + cw - c.dp(18.0),
+                y + c.dp(15.5),
+                c.dp(12.0),
+                pal.text_secondary,
+                false,
+            );
+            let btn_y = y + c.dp(46.0);
+            let btn_h = c.dp(38.0);
+            let gap = c.dp(10.0);
+            let safe_w = (cw - c.dp(36.0) - gap) * 0.64;
+            let en_w = (cw - c.dp(36.0) - gap) - safe_w;
+            let br = if self.is_hyperos() { c.dp(12.0) } else { btn_h * 0.5 };
+
+            self.fill_surface(c, pad + c.dp(18.0), btn_y, safe_w, btn_h, br, pal.danger);
+            c.draw_text_centered("一键安全模式（全禁）", pad + c.dp(18.0) + safe_w * 0.5, btn_y + c.dp(10.5), c.dp(13.0), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: pad + c.dp(18.0), y: btn_y, w: safe_w, h: btn_h, action: Action::ModulesSafeMode });
+
+            let ex = pad + c.dp(18.0) + safe_w + gap;
+            self.fill_surface(c, ex, btn_y, en_w, btn_h, br, pal.card_alt);
+            c.draw_text_centered("全部启用", ex + en_w * 0.5, btn_y + c.dp(10.5), c.dp(13.0), pal.text_primary, true);
+            self.hitboxes.push(HitBox { x: ex, y: btn_y, w: en_w, h: btn_h, action: Action::ModulesEnableAll });
+            y += card_h + c.dp(14.0);
+
             let row_h = c.dp(74.0);
-            c.fill_round_rect(pad, y, cw, row_h * mods.len() as f32, r, pal.card);
+            self.fill_surface(c, pad, y, cw, row_h * mods.len() as f32, r, pal.card);
             for (i, m) in mods.iter().enumerate() {
                 let ry = y + i as f32 * row_h;
-                if i > 0 {
+                if i > 0 && !self.is_hyperos() {
                     c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
                 }
-                let title: String = m.name.chars().take(18).collect();
+                let title = Self::truncate_with_ellipsis(c, &m.name, cw - c.dp(150.0), c.dp(15.0), true);
                 let sub = format!("{} · {}", m.version, if m.pending_remove { "待卸载" } else if m.author.is_empty() { &m.id } else { &m.author });
                 c.draw_text(&title, pad + c.dp(18.0), ry + c.dp(15.0), c.dp(15.0), pal.text_primary, true);
                 c.draw_text(&sub, pad + c.dp(18.0), ry + c.dp(41.0), c.dp(12.0), pal.text_secondary, false);
 
-                // Unified One UI 9 Switch for Enable/Disable
+                // Unified Switch for Enable/Disable
                 let sw_right = pad + cw - c.dp(68.0);
                 self.draw_oneui_switch(c, pal, sw_right, ry + row_h * 0.5, m.enabled);
                 self.hitboxes.push(HitBox {
@@ -6425,13 +6765,13 @@ impl App {
                     action: Action::ToggleModule(m.id.clone()),
                 });
 
-                // Compact circular trash / remove pill (triggers One UI 9 confirm dialog)
+                // Compact circular trash / remove pill
                 let rx = pad + cw - c.dp(54.0);
                 let pill_h = c.dp(28.0);
                 let py = ry + (row_h - pill_h) * 0.5;
                 let rbg = if m.pending_remove { pal.danger } else { pal.card_alt };
                 let rfg = if m.pending_remove { Color::WHITE } else { pal.danger };
-                c.fill_round_rect(rx, py, c.dp(40.0), pill_h, pill_h * 0.5, rbg);
+                self.fill_surface(c, rx, py, c.dp(40.0), pill_h, pill_h * 0.5, rbg);
                 c.draw_text_centered("删", rx + c.dp(20.0), py + c.dp(7.0), c.dp(11.5), rfg, true);
                 self.hitboxes.push(HitBox { x: rx, y: py, w: c.dp(40.0), h: pill_h, action: Action::RemoveModule(m.id.clone()) });
             }
@@ -6449,14 +6789,16 @@ impl App {
 
         // Section 0: Backup Options (gzip compression + USB-OTG destination)
         let opt_h = c.dp(60.0);
-        c.fill_round_rect(pad, y, cw, opt_h * 2.0, r, pal.card);
+        self.fill_surface(c, pad, y, cw, opt_h * 2.0, r, pal.card);
         c.draw_text("启用 gzip 压缩与 SHA256 校验", pad + c.dp(18.0), y + c.dp(11.0), c.dp(14.5), pal.text_primary, false);
         c.draw_text("大幅减小备份体积并自动校验完整性", pad + c.dp(18.0), y + c.dp(33.0), c.dp(11.5), pal.text_secondary, false);
         self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), y + opt_h * 0.5, self.backup_compress);
         self.hitboxes.push(HitBox { x: pad, y, w: cw, h: opt_h, action: Action::ToggleBackupCompress });
 
         let oy2 = y + opt_h;
-        c.fill_round_rect(pad + c.dp(18.0), oy2, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+        if !self.is_hyperos() {
+            c.fill_round_rect(pad + c.dp(18.0), oy2, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+        }
         c.draw_text("备份到 USB-OTG 外接存储", pad + c.dp(18.0), oy2 + c.dp(11.0), c.dp(14.5), pal.text_primary, false);
         c.draw_text(
             if self.backup_to_otg { "当前目标：/usb_otg/Meridian/Backups" } else { "当前目标：/sdcard/Meridian/Backups" },
@@ -6470,28 +6812,75 @@ impl App {
         self.hitboxes.push(HitBox { x: pad, y: oy2, w: cw, h: opt_h, action: Action::ToggleBackupToOtg });
         y += opt_h * 2.0 + c.dp(14.0);
 
-        // Primary Create Backup button right under options (no scrolling past 20 partitions needed!)
+        // Primary Create Backup button (opens custom backup name modal with unified keyboard)
         let btn_h = c.dp(50.0);
-        c.fill_round_rect(pad, y, cw, btn_h, c.dp(25.0), pal.accent);
+        let btn_r = if self.is_hyperos() { c.dp(16.0) } else { c.dp(25.0) };
+        self.fill_surface(c, pad, y, cw, btn_h, btn_r, pal.accent);
         c.draw_text_centered(
-            &format!("立即备份已选分区 ({})", self.backup_selected.len()),
+            &format!("命名并开始备份已选分区 ({})", self.backup_selected.len()),
             pad + cw * 0.5,
             y + c.dp(15.0),
             c.dp(15.0),
             Color::WHITE,
             true,
         );
-        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: btn_h, action: Action::CreateBackup });
+        self.hitboxes.push(HitBox { x: pad, y, w: cw, h: btn_h, action: Action::OpenBackupNameModal });
         y += btn_h + c.dp(14.0);
 
-        // Section 1: Selectable Partitions to Backup
+        // Section 1: Existing Backup Snapshots (moved up above partition list for faster restore/delete!)
+        let snaps = backend.list_backups();
+        c.draw_text("已有备份（点击选择恢复分区 · 右侧删除）", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
+        y += c.dp(22.0);
+        if snaps.is_empty() {
+            self.fill_surface(c, pad, y, cw, c.dp(62.0), r, pal.card);
+            c.draw_text("暂无本地备份快照（将保存在 /sdcard/Meridian/Backups）", pad + c.dp(18.0), y + c.dp(21.0), c.dp(12.2), pal.text_secondary, false);
+            y += c.dp(76.0);
+        } else {
+            let sh = c.dp(66.0);
+            self.fill_surface(c, pad, y, cw, sh * snaps.len() as f32, r, pal.card);
+            for (i, s) in snaps.iter().enumerate() {
+                let ry = y + i as f32 * sh;
+                if i > 0 && !self.is_hyperos() {
+                    c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+                }
+                let sname = Self::truncate_with_ellipsis(c, &s.name, cw - c.dp(92.0), c.dp(14.5), true);
+                let ssum = Self::truncate_with_ellipsis(c, &s.summary, cw - c.dp(92.0), c.dp(11.8), false);
+                c.draw_text(&sname, pad + c.dp(18.0), ry + c.dp(12.0), c.dp(14.5), pal.text_primary, true);
+                c.draw_text(&ssum, pad + c.dp(18.0), ry + c.dp(36.0), c.dp(11.8), pal.text_secondary, false);
+                self.hitboxes.push(HitBox {
+                    x: pad,
+                    y: ry,
+                    w: cw - c.dp(56.0),
+                    h: sh,
+                    action: Action::OpenRestorePicker(s.clone()),
+                });
+
+                // Delete backup trash button on right
+                let dx = pad + cw - c.dp(46.0);
+                let dy = ry + (sh - c.dp(30.0)) * 0.5;
+                self.fill_surface(c, dx, dy, c.dp(32.0), c.dp(30.0), c.dp(15.0), pal.card_alt);
+                draw_icon(c, IconKind::Wipe, dx + c.dp(16.0), dy + c.dp(15.0), c.dp(13.5), pal.danger);
+                self.hitboxes.push(HitBox {
+                    x: dx - c.dp(6.0),
+                    y: ry,
+                    w: c.dp(52.0),
+                    h: sh,
+                    action: Action::DeleteBackup(s.path.clone()),
+                });
+            }
+            y += sh * snaps.len() as f32 + c.dp(18.0);
+        }
+
+        // Section 2: Selectable Partitions to Backup
         let parts = backend.backup_partitions_info();
+        c.draw_text("选择要备份的分区", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
+        y += c.dp(22.0);
         let row_h = c.dp(62.0);
         if !parts.is_empty() {
-            c.fill_round_rect(pad, y, cw, row_h * parts.len() as f32, r, pal.card);
+            self.fill_surface(c, pad, y, cw, row_h * parts.len() as f32, r, pal.card);
             for (i, p) in parts.iter().enumerate() {
                 let ry = y + i as f32 * row_h;
-                if i > 0 {
+                if i > 0 && !self.is_hyperos() {
                     c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
                 }
                 let selected = self.backup_selected.iter().any(|s| s == &p.name);
@@ -6500,31 +6889,7 @@ impl App {
                 self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), ry + row_h * 0.5, selected);
                 self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::ToggleBackupPart(p.name.clone()) });
             }
-            y += row_h * parts.len() as f32 + c.dp(18.0);
-        }
-
-        // Section 2: Existing Backup Snapshots
-        let snaps = backend.list_backups();
-        c.draw_text("已有备份（点击一键恢复）", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
-        y += c.dp(22.0);
-        if snaps.is_empty() {
-            c.fill_round_rect(pad, y, cw, c.dp(62.0), r, pal.card);
-            c.draw_text("暂无本地备份快照（将保存在 /sdcard/Meridian/Backups）", pad + c.dp(18.0), y + c.dp(21.0), c.dp(12.2), pal.text_secondary, false);
-            y += c.dp(80.0);
-        } else {
-            let sh = c.dp(64.0);
-            c.fill_round_rect(pad, y, cw, sh * snaps.len() as f32, r, pal.card);
-            for (i, s) in snaps.iter().enumerate() {
-                let ry = y + i as f32 * sh;
-                if i > 0 {
-                    c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
-                }
-                c.draw_text(&s.name, pad + c.dp(18.0), ry + c.dp(12.0), c.dp(14.5), pal.text_primary, true);
-                c.draw_text(&s.summary, pad + c.dp(18.0), ry + c.dp(35.0), c.dp(11.8), pal.text_secondary, false);
-                draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(22.0), ry + sh * 0.5, c.dp(13.0), pal.text_muted);
-                self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: sh, action: Action::RestoreBackup(s.path.clone()) });
-            }
-            y += sh * snaps.len() as f32 + c.dp(32.0);
+            y += row_h * parts.len() as f32 + c.dp(24.0);
         }
         self.finish_scroll_bounds(c, y);
         self.render_sub_header_overlay(c, pal, "备份与恢复");
@@ -6621,5 +6986,39 @@ mod tests {
         assert!(app.file_clipboard_move);
         app.execute_action(Action::PasteFile, &mut backend);
         assert!(app.file_clipboard.is_empty()); // Move clears clipboard after paste
+    }
+
+    #[test]
+    fn p1_backup_custom_name_selective_restore_safemode_and_avb_patch() {
+        let mut app = App::default();
+        let mut backend = MockBackend::default();
+
+        // 1. Custom backup name modal -> FlashConsole + pending_backup
+        app.execute_action(Action::OpenBackupNameModal, &mut backend);
+        let modal = app.text_modal.as_mut().expect("backup name modal should open");
+        modal.text = "MyCustomBackup".into();
+        app.execute_action(Action::SubmitTextModal, &mut backend);
+        assert_eq!(app.page, Page::FlashConsole);
+        let (parts, name) = app.pending_backup.take().expect("pending_backup set");
+        assert_eq!(name, "MyCustomBackup");
+        assert!(!parts.is_empty());
+
+        // 2. Selective restore picker: uncheck one partition, confirm -> pending_restore
+        let snaps = backend.list_backups();
+        app.execute_action(Action::OpenRestorePicker(snaps[0].clone()), &mut backend);
+        let orig_len = app.restore_picker.as_ref().unwrap().selected_parts.len();
+        assert_eq!(orig_len, 4);
+        app.execute_action(Action::RestorePickerTogglePart("efs".into()), &mut backend);
+        assert_eq!(app.restore_picker.as_ref().unwrap().selected_parts.len(), 3);
+        app.execute_action(Action::RestorePickerConfirm, &mut backend);
+        let (_dir, sel) = app.pending_restore.take().expect("pending_restore set");
+        assert_eq!(sel.len(), 3);
+        assert!(!sel.iter().any(|s| s == "efs"));
+
+        // 3. Module safe mode & AVB VBMeta flags patch
+        app.execute_action(Action::ModulesSafeMode, &mut backend);
+        assert!(app.toast.as_deref().unwrap_or("").contains("安全模式"));
+        app.execute_action(Action::PatchVbmetaFlags(3), &mut backend);
+        assert!(app.toast.as_deref().unwrap_or("").contains("0x03"));
     }
 }

@@ -1,4 +1,4 @@
-use meridian_core::{MockBackend, NoonAdvice};
+use meridian_core::{MockBackend, NoonAdvice, PlatformBackend};
 use meridian_ui::canvas::FontPack;
 use meridian_ui::theme::{ColorMode, SkinStyle};
 use meridian_ui::{App, Page};
@@ -100,6 +100,27 @@ fn main() -> anyhow::Result<()> {
     fd_app.render(&mut fd_pixmap, &fonts, &backend);
     fd_pixmap.save_png(out_dir.join("15-format-data-modal-hyperos-dark.png"))?;
     println!("Rendered {}", out_dir.join("15-format-data-modal-hyperos-dark.png").display());
+
+    // P1 previews: Backup list, Selective Restore Picker, Modules Safe Mode, AVB VBMeta Patch
+    render_shot(&out_dir, "16-backup-oneui9-light.png", &fonts, &backend, Page::Backup, SkinStyle::OneUi, ColorMode::Light, None)?;
+    render_shot(&out_dir, "18-modules-safemode-oneui9-light.png", &fonts, &backend, Page::Modules, SkinStyle::OneUi, ColorMode::Light, None)?;
+    render_shot(&out_dir, "19-avb-patch-hyperos-light.png", &fonts, &backend, Page::Avb, SkinStyle::HyperOs, ColorMode::Light, None)?;
+
+    let mut rp_pixmap = Pixmap::new(1080, 2316).unwrap();
+    let snaps = backend.list_backups();
+    let mut rp_app = App {
+        page: Page::Backup,
+        skin: SkinStyle::HyperOs,
+        mode: ColorMode::Dark,
+        restore_picker: Some(meridian_ui::RestorePickerState {
+            snapshot: snaps[0].clone(),
+            selected_parts: vec!["boot".into(), "init_boot".into(), "recovery".into()],
+        }),
+        ..App::default()
+    };
+    rp_app.render(&mut rp_pixmap, &fonts, &backend);
+    rp_pixmap.save_png(out_dir.join("17-restore-picker-hyperos-dark.png"))?;
+    println!("Rendered {}", out_dir.join("17-restore-picker-hyperos-dark.png").display());
 
     let mut qp_pixmap = Pixmap::new(1080, 2316).unwrap();
     let mut qp_app = App {

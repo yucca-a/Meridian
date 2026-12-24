@@ -1,3 +1,4 @@
+pub mod avb;
 pub mod hash;
 
 use chrono::{FixedOffset, Timelike, Utc};
@@ -111,6 +112,8 @@ pub struct BackupSnapshot {
     pub name: String,
     pub path: PathBuf,
     pub summary: String,
+    pub partitions: Vec<(String, u64)>,
+    pub has_sha256: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +169,12 @@ impl NoonAdvice {
             .unwrap_or_else(|| FixedOffset::east_opt(8 * 3600).unwrap());
         let now = Utc::now().with_timezone(&offset);
         format!("{}年{}月{}日", now.year(), now.month(), now.day())
+    }
+
+    pub fn backup_timestamp_with_tz(tz_hours: i32) -> String {
+        let offset = FixedOffset::east_opt(tz_hours * 3600)
+            .unwrap_or_else(|| FixedOffset::east_opt(8 * 3600).unwrap());
+        Utc::now().with_timezone(&offset).format("%Y%m%d-%H%M%S").to_string()
     }
 
     pub fn now() -> (Self, String) {
@@ -340,6 +349,52 @@ pub trait PlatformBackend {
     ) -> anyhow::Result<String> {
         self.create_backup_stream(names, on_line)
     }
+    fn create_backup_stream_named(
+        &self,
+        names: &[String],
+        _backup_name: &str,
+        compress: bool,
+        to_otg: bool,
+        on_line: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<String> {
+        self.create_backup_stream_opts(names, compress, to_otg, on_line)
+    }
+    fn delete_backup(&mut self, dir: &Path) -> anyhow::Result<String> {
+        Ok(format!(
+            "已删除备份 {}（模拟模式）",
+            dir.file_name().unwrap_or_default().to_string_lossy()
+        ))
+    }
+    fn restore_backup_parts(
+        &mut self,
+        dir: &Path,
+        selected_parts: &[String],
+    ) -> anyhow::Result<String> {
+        if selected_parts.is_empty() {
+            anyhow::bail!("请先勾选至少一个要恢复的分区");
+        }
+        Ok(format!(
+            "已从 {} 恢复 {} 个分区（模拟模式）",
+            dir.file_name().unwrap_or_default().to_string_lossy(),
+            selected_parts.len()
+        ))
+    }
+    fn vbmeta_flags(&self) -> Option<u32> {
+        Some(avb::AVB_FLAG_DISABLE_ALL)
+    }
+    fn patch_vbmeta_flags(&mut self, flags: u32) -> anyhow::Result<String> {
+        Ok(format!(
+            "VBMeta flags 已修补为 {}（模拟模式）",
+            avb::describe_vbmeta_flags(flags)
+        ))
+    }
+    fn set_all_modules_enabled(&mut self, enabled: bool) -> anyhow::Result<String> {
+        if enabled {
+            Ok("已重新启用全部模块（模拟模式）".into())
+        } else {
+            Ok("已开启安全模式：全部模块已禁用（模拟模式）".into())
+        }
+    }
     fn run_shell(&mut self, cmd: &str) -> anyhow::Result<Vec<String>> {
         Ok(vec![format!("$ {cmd}"), "[预览模式] 模拟输出：OK".into()])
     }
@@ -394,7 +449,27 @@ pub trait PlatformBackend {
         Ok(res)
     }
     fn list_backups(&self) -> Vec<BackupSnapshot> {
-        Vec::new()
+        vec![
+            BackupSnapshot {
+                name: "20261224-120000_PreFlash".into(),
+                path: PathBuf::from("/sdcard/Meridian/Backups/20261224-120000_PreFlash"),
+                summary: "boot, efs, init_boot, recovery (96 MB · SHA256)".into(),
+                partitions: vec![
+                    ("boot".into(), 32),
+                    ("efs".into(), 8),
+                    ("init_boot".into(), 4),
+                    ("recovery".into(), 52),
+                ],
+                has_sha256: true,
+            },
+            BackupSnapshot {
+                name: "20261220-093015_StockEFS".into(),
+                path: PathBuf::from("/sdcard/Meridian/Backups/20261220-093015_StockEFS"),
+                summary: "efs, sec_efs (16 MB · SHA256)".into(),
+                partitions: vec![("efs".into(), 10), ("sec_efs".into(), 6)],
+                has_sha256: true,
+            },
+        ]
     }
     fn restore_backup(&mut self, path: &Path) -> anyhow::Result<String> {
         Ok(format!("已恢复备份 {}", path.display()))

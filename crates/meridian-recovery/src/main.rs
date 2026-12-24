@@ -1154,18 +1154,51 @@ impl PlatformBackend for AndroidBackend {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "N/A".into())
         };
-        let vb_exists = if Path::new("/dev/block/by-name/vbmeta").exists() {
-            "/dev/block/by-name/vbmeta (存在)"
-        } else {
-            "未检测到"
+        let vb_node = ab::resolve_partition_block("vbmeta")
+            .unwrap_or_else(|| "未检测到".into());
+        let flags_str = match self.vbmeta_flags() {
+            Some(f) => meridian_core::avb::describe_vbmeta_flags(f),
+            None => "无法读取（需解锁或分区不可访问）".into(),
         };
         vec![
+            ("VBMeta 头部 Flags".into(), flags_str),
             ("Bootloader 解锁状态".into(), gp("ro.boot.vbmeta.device_state")),
             ("AVB 版本".into(), gp("ro.boot.vbmeta.avb_version")),
             ("VBMeta 哈希算法".into(), gp("ro.boot.vbmeta.hash_alg")),
             ("VBMeta 分区大小".into(), gp("ro.boot.vbmeta.size")),
-            ("VBMeta 块设备".into(), vb_exists.into()),
+            ("VBMeta 块设备".into(), vb_node),
         ]
+    }
+
+    fn vbmeta_flags(&self) -> Option<u32> {
+        use std::io::Read;
+        let dev = ab::resolve_partition_block("vbmeta")?;
+        let mut f = std::fs::File::open(dev).ok()?;
+        let mut hdr = [0u8; meridian_core::avb::AVB_HEADER_SIZE];
+        f.read_exact(&mut hdr).ok()?;
+        meridian_core::avb::parse_vbmeta_flags(&hdr).ok()
+    }
+
+    fn patch_vbmeta_flags(&mut self, flags: u32) -> Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let dev = ab::resolve_partition_block("vbmeta")
+            .ok_or_else(|| anyhow::anyhow!("未找到 vbmeta 分区块设备"))?;
+        let mut f = OpenOptions::new().read(true).write(true).open(&dev)?;
+        let mut hdr = [0u8; meridian_core::avb::AVB_HEADER_SIZE];
+        f.read_exact(&mut hdr)?;
+        let old = meridian_core::avb::patch_vbmeta_header_flags(&mut hdr, flags)?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&hdr)?;
+        f.sync_all()?;
+        let _ = Command::new("sync").status();
+        self.cached_info.borrow_mut().0.avb_status =
+            meridian_core::avb::describe_vbmeta_flags(flags);
+        let msg = format!(
+            "VBMeta ({dev}) flags 已从 0x{old:02X} 修补为 {}",
+            meridian_core::avb::describe_vbmeta_flags(flags)
+        );
+        log_line(&msg);
+        Ok(msg)
     }
 
     fn mtp_enabled(&self) -> bool {
@@ -1270,6 +1303,38 @@ impl PlatformBackend for AndroidBackend {
         }
     }
 
+    fn set_all_modules_enabled(&mut self, enabled: bool) -> Result<String> {
+        let dir = Path::new("/data/adb/modules");
+        if !dir.is_dir() {
+            anyhow::bail!("/data/adb/modules 不存在或 /data 未挂载");
+        }
+        let mut count = 0usize;
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let dis = p.join("disable");
+            if enabled {
+                if dis.exists() {
+                    let _ = std::fs::remove_file(&dis);
+                }
+            } else {
+                let _ = std::fs::write(&dis, b"");
+            }
+            count += 1;
+        }
+        let _ = Command::new("sync").status();
+        let msg = if enabled {
+            format!("已重新启用全部 {count} 个模块")
+        } else {
+            format!("安全模式已生效：已禁用全部 {count} 个模块（防卡米）")
+        };
+        log_line(&msg);
+        Ok(msg)
+    }
+
     fn backup_partitions_info(&self) -> Vec<BackupPartition> {
         let slot = Command::new("getprop")
             .arg("ro.boot.slot_suffix")
@@ -1343,137 +1408,35 @@ impl PlatformBackend for AndroidBackend {
         to_otg: bool,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<String> {
-        use std::io::{Read, Write};
-        use std::process::Stdio;
-        if names.is_empty() {
-            anyhow::bail!("请先选择至少一个分区");
-        }
+        self.create_backup_stream_named(names, "", compress, to_otg, on_line)
+    }
+
+    fn create_backup_stream_named(
+        &self,
+        names: &[String],
+        backup_name: &str,
+        compress: bool,
+        to_otg: bool,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<String> {
         let parts = self.backup_partitions_info();
-        let ts = chrono::Utc::now()
-            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
-            .format("%Y%m%d-%H%M%S")
-            .to_string();
-        let base_dir = if to_otg {
-            if !Path::new("/usb_otg").is_dir()
-                || !std::fs::read_to_string("/proc/mounts")
-                    .unwrap_or_default()
-                    .lines()
-                    .any(|l| l.split_whitespace().nth(1) == Some("/usb_otg"))
-            {
-                anyhow::bail!("USB-OTG 未挂载，请先在「分区挂载」开启 USB-OTG");
-            }
-            Path::new("/usb_otg/Meridian/Backups")
-        } else if Path::new("/data/media/0").is_dir() {
-            Path::new("/data/media/0/Meridian/Backups")
-        } else {
-            Path::new("/tmp/meridian_backups")
-        };
-        let root = base_dir.join(&ts);
-        std::fs::create_dir_all(&root)?;
-        let use_gzip = compress && Path::new("/system/bin/gzip").exists();
-        let mut backed = 0usize;
-        let mut sha_lines = Vec::new();
-        let mut buf = vec![0u8; 4 * 1024 * 1024]; // 4 MiB streaming buffer for fast UFS backup
-        for p in parts {
-            if !names.iter().any(|n| n == &p.name) {
-                continue;
-            }
-            let out_name = if use_gzip {
-                format!("{}.img.gz", p.name)
-            } else {
-                format!("{}.img", p.name)
-            };
-            let out_path = root.join(&out_name);
-            on_line(&format!(
-                "[备份] 正在读取 {} ({} MB{})...",
-                p.name,
-                p.size_mb,
-                if use_gzip { ", gzip" } else { "" }
-            ));
-            let mut src = std::fs::File::open(&p.block_path)?;
-            let total_bytes = (p.size_mb.max(1)) * 1024 * 1024;
-            let mut copied = 0u64;
-            let mut last_step = 0u64;
-            if use_gzip {
-                let out_file = std::fs::File::create(&out_path)?;
-                let mut child = Command::new("/system/bin/gzip")
-                    .args(["-1", "-c"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::from(out_file))
-                    .spawn()?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    loop {
-                        let n = src.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        stdin.write_all(&buf[..n])?;
-                        copied += n as u64;
-                        if total_bytes >= 64 * 1024 * 1024 {
-                            let pct = (copied * 100 / total_bytes).min(100);
-                            if pct >= last_step + 10 {
-                                last_step = pct;
-                                on_line(&format!(
-                                    "[备份] {} (gzip): {pct}% ({} / {} MB)",
-                                    p.name,
-                                    copied / (1024 * 1024),
-                                    p.size_mb
-                                ));
-                            }
-                        }
-                    }
-                }
-                let st = child.wait()?;
-                if !st.success() {
-                    anyhow::bail!("gzip 压缩 {} 失败 ({st})", p.name);
-                }
-            } else {
-                let mut dst = std::fs::File::create(&out_path)?;
-                loop {
-                    let n = src.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    dst.write_all(&buf[..n])?;
-                    copied += n as u64;
-                    if total_bytes >= 64 * 1024 * 1024 {
-                        let pct = (copied * 100 / total_bytes).min(100);
-                        if pct >= last_step + 10 {
-                            last_step = pct;
-                            on_line(&format!(
-                                "[备份] {}: {pct}% ({} / {} MB)",
-                                p.name,
-                                copied / (1024 * 1024),
-                                p.size_mb
-                            ));
-                        }
-                    }
-                }
-                dst.sync_all()?;
-            }
-            if Path::new("/system/bin/sha256sum").exists() {
-                if let Ok(o) = Command::new("/system/bin/sha256sum").arg(&out_path).output() {
-                    if o.status.success() {
-                        if let Some(hash) = String::from_utf8_lossy(&o.stdout).split_whitespace().next() {
-                            sha_lines.push(format!("{hash}  {out_name}"));
-                        }
-                    }
-                }
-            }
-            let final_mb = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) as f64 / 1_048_576.0;
-            backed += 1;
-            on_line(&format!("[备份] {} 完成 ({:.1} MB)", out_name, final_mb));
+        create_backup_stream_named_impl(&parts, names, backup_name, compress, to_otg, on_line)
+    }
+
+    fn delete_backup(&mut self, dir: &Path) -> Result<String> {
+        let allowed = [
+            Path::new("/data/media/0/Meridian/Backups"),
+            Path::new("/usb_otg/Meridian/Backups"),
+            Path::new("/tmp/meridian_backups"),
+        ];
+        if !allowed.iter().any(|base| dir.starts_with(base) && dir != *base) {
+            anyhow::bail!("拒绝删除非备份目录: {}", dir.display());
         }
-        if !sha_lines.is_empty() {
-            let _ = std::fs::write(root.join("backup.sha256"), sha_lines.join("\n") + "\n");
-        }
-        let summary = format!(
-            "已备份 {backed} 个分区到 {}/{ts}{}",
-            base_dir.display(),
-            if use_gzip { " (gzip+SHA256)" } else { " (SHA256)" }
-        );
-        log_line(&summary);
-        Ok(summary)
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
+        std::fs::remove_dir_all(dir)?;
+        let _ = Command::new("sync").status();
+        log_line(&format!("deleted backup snapshot: {}", dir.display()));
+        Ok(format!("已删除备份快照 {name}"))
     }
 
     fn list_backups(&self) -> Vec<BackupSnapshot> {
@@ -1491,29 +1454,34 @@ impl PlatformBackend for AndroidBackend {
                     continue;
                 }
                 let name = e.file_name().to_string_lossy().to_string();
-                let mut imgs = Vec::new();
+                let mut part_entries: Vec<(String, u64)> = Vec::new();
                 let mut total_mb = 0u64;
                 if let Ok(sub) = std::fs::read_dir(&p) {
                     for f in sub.flatten() {
-                        let fp = f.path();
                         let fname = f.file_name().to_string_lossy().to_string();
                         if let Some(stem) = fname.strip_suffix(".img.gz").or_else(|| fname.strip_suffix(".img")) {
-                            imgs.push(stem.to_string());
-                            if let Ok(m) = f.metadata() {
-                                total_mb += m.len() / (1024 * 1024);
-                            }
+                            let sz_mb = f
+                                .metadata()
+                                .map(|m| (m.len() + 524_287) / (1024 * 1024))
+                                .unwrap_or(0)
+                                .max(1);
+                            total_mb += sz_mb;
+                            part_entries.push((stem.to_string(), sz_mb));
                         }
                     }
                 }
-                if !imgs.is_empty() {
-                    imgs.sort();
+                if !part_entries.is_empty() {
+                    part_entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    let names: Vec<&str> = part_entries.iter().map(|(n, _)| n.as_str()).collect();
                     let has_sha = p.join("backup.sha256").exists();
                     let tag = if base.starts_with("/usb_otg") { "[OTG] " } else { "" };
                     let sha_tag = if has_sha { " · SHA256" } else { "" };
                     out.push(BackupSnapshot {
                         name: format!("{tag}{name}"),
                         path: p,
-                        summary: format!("{} ({} MB{})", imgs.join(", "), total_mb, sha_tag),
+                        summary: format!("{} ({} MB{})", names.join(", "), total_mb, sha_tag),
+                        partitions: part_entries,
+                        has_sha256: has_sha,
                     });
                 }
             }
@@ -1523,60 +1491,13 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn restore_backup(&mut self, dir: &Path) -> Result<String> {
-        use std::io::{Read, Write};
-        use std::process::Stdio;
-        let sha_file = dir.join("backup.sha256");
-        if sha_file.exists() && Path::new("/system/bin/sha256sum").exists() {
-            let st = Command::new("/system/bin/sha256sum")
-                .args(["-c", "backup.sha256"])
-                .current_dir(dir)
-                .status()?;
-            if !st.success() {
-                anyhow::bail!("SHA256 完整性校验失败，已中止恢复以保护分区！");
-            }
-            log_line(&format!("backup SHA256 verified OK: {}", dir.display()));
-        }
         let parts = self.backup_partitions_info();
-        let mut restored = 0usize;
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        for e in std::fs::read_dir(dir)? {
-            let e = e?;
-            let fp = e.path();
-            let fname = e.file_name().to_string_lossy().to_string();
-            let (stem, is_gz) = if let Some(s) = fname.strip_suffix(".img.gz") {
-                (s, true)
-            } else if let Some(s) = fname.strip_suffix(".img") {
-                (s, false)
-            } else {
-                continue;
-            };
-            if let Some(target) = parts.iter().find(|p| p.name == stem) {
-                if is_gz {
-                    let dst = OpenOptions::new().write(true).open(&target.block_path)?;
-                    let st = Command::new("/system/bin/gzip")
-                        .args(["-dc", &fp.to_string_lossy()])
-                        .stdout(Stdio::from(dst))
-                        .status()?;
-                    if !st.success() {
-                        anyhow::bail!("解压恢复 {stem} 失败 ({st})");
-                    }
-                } else {
-                    let mut src = std::fs::File::open(&fp)?;
-                    let mut dst = OpenOptions::new().write(true).open(&target.block_path)?;
-                    loop {
-                        let n = src.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        dst.write_all(&buf[..n])?;
-                    }
-                    dst.sync_all()?;
-                }
-                restored += 1;
-            }
-        }
-        let _ = Command::new("sync").status();
-        Ok(format!("已校验并恢复 {restored} 个分区镜像"))
+        restore_backup_stream_impl(&parts, dir, &[], &mut |_| {})
+    }
+
+    fn restore_backup_parts(&mut self, dir: &Path, selected_parts: &[String]) -> Result<String> {
+        let parts = self.backup_partitions_info();
+        restore_backup_stream_impl(&parts, dir, selected_parts, &mut |_| {})
     }
 
     fn is_ab_device(&self) -> bool {
@@ -2242,6 +2163,269 @@ fn start_adb_sideload_cancelable_impl(
     Ok(logs)
 }
 
+fn create_backup_stream_named_impl(
+    parts: &[BackupPartition],
+    names: &[String],
+    backup_name: &str,
+    compress: bool,
+    to_otg: bool,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    if names.is_empty() {
+        anyhow::bail!("请先选择至少一个分区");
+    }
+    let clean_name = backup_name.trim();
+    if clean_name.contains('/') || clean_name.contains("..") {
+        anyhow::bail!("备份名称不能包含 / 或 ..");
+    }
+    let folder_name = if clean_name.is_empty() {
+        chrono::Utc::now()
+            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+            .format("%Y%m%d-%H%M%S")
+            .to_string()
+    } else {
+        clean_name.to_string()
+    };
+    let base_dir = if to_otg {
+        if !Path::new("/usb_otg").is_dir()
+            || !std::fs::read_to_string("/proc/mounts")
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l.split_whitespace().nth(1) == Some("/usb_otg"))
+        {
+            anyhow::bail!("USB-OTG 未挂载，请先在「分区挂载」开启 USB-OTG");
+        }
+        Path::new("/usb_otg/Meridian/Backups")
+    } else if Path::new("/data/media/0").is_dir() {
+        Path::new("/data/media/0/Meridian/Backups")
+    } else {
+        Path::new("/tmp/meridian_backups")
+    };
+    let root = base_dir.join(&folder_name);
+    std::fs::create_dir_all(&root)?;
+    let use_gzip = compress && Path::new("/system/bin/gzip").exists();
+    let target_parts: Vec<&BackupPartition> = parts
+        .iter()
+        .filter(|p| names.iter().any(|n| n == &p.name))
+        .collect();
+    let total_parts = target_parts.len().max(1);
+    let mut backed = 0usize;
+    let mut sha_lines = Vec::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    for (p_idx, p) in target_parts.iter().enumerate() {
+        let out_name = if use_gzip {
+            format!("{}.img.gz", p.name)
+        } else {
+            format!("{}.img", p.name)
+        };
+        let out_path = root.join(&out_name);
+        on_line(&format!(
+            "[进度] {}% · [备份 {}/{}] 正在读取 {} ({} MB{})...",
+            (p_idx * 100) / total_parts,
+            p_idx + 1,
+            total_parts,
+            p.name,
+            p.size_mb,
+            if use_gzip { ", gzip" } else { "" }
+        ));
+        let mut src = std::fs::File::open(&p.block_path)?;
+        let total_bytes = (p.size_mb.max(1)) * 1024 * 1024;
+        let mut copied = 0u64;
+        let mut last_step = 0u64;
+        if use_gzip {
+            let out_file = std::fs::File::create(&out_path)?;
+            let mut child = Command::new("/system/bin/gzip")
+                .args(["-1", "-c"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(out_file))
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                loop {
+                    let n = src.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    stdin.write_all(&buf[..n])?;
+                    copied += n as u64;
+                    if total_bytes >= 32 * 1024 * 1024 {
+                        let pct = (copied * 100 / total_bytes).min(100);
+                        if pct >= last_step + 10 {
+                            last_step = pct;
+                            let overall = ((p_idx as u64 * 100) + pct) / total_parts as u64;
+                            on_line(&format!(
+                                "[进度] {overall}% · {} (gzip): {pct}% ({} / {} MB)",
+                                p.name,
+                                copied / (1024 * 1024),
+                                p.size_mb
+                            ));
+                        }
+                    }
+                }
+            }
+            let st = child.wait()?;
+            if !st.success() {
+                anyhow::bail!("gzip 压缩 {} 失败 ({st})", p.name);
+            }
+        } else {
+            let mut dst = std::fs::File::create(&out_path)?;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n])?;
+                copied += n as u64;
+                if total_bytes >= 32 * 1024 * 1024 {
+                    let pct = (copied * 100 / total_bytes).min(100);
+                    if pct >= last_step + 10 {
+                        last_step = pct;
+                        let overall = ((p_idx as u64 * 100) + pct) / total_parts as u64;
+                        on_line(&format!(
+                            "[进度] {overall}% · {}: {pct}% ({} / {} MB)",
+                            p.name,
+                            copied / (1024 * 1024),
+                            p.size_mb
+                        ));
+                    }
+                }
+            }
+            dst.sync_all()?;
+        }
+        if let Ok((_, sha256)) = meridian_core::hash::compute_file_hashes_pure(&out_path) {
+            sha_lines.push(format!("{sha256}  {out_name}"));
+        }
+        let final_mb = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) as f64 / 1_048_576.0;
+        backed += 1;
+        on_line(&format!(
+            "[进度] {}% · [备份] {} 完成 ({:.1} MB)",
+            (backed * 100) / total_parts,
+            out_name,
+            final_mb
+        ));
+    }
+    if !sha_lines.is_empty() {
+        let _ = std::fs::write(root.join("backup.sha256"), sha_lines.join("\n") + "\n");
+    }
+    let _ = Command::new("sync").status();
+    let summary = format!(
+        "已备份 {backed} 个分区到 {}/{folder_name}{}",
+        base_dir.display(),
+        if use_gzip { " (gzip+SHA256)" } else { " (SHA256)" }
+    );
+    log_line(&summary);
+    on_line(&format!("[备份] {summary}"));
+    Ok(summary)
+}
+
+fn restore_backup_stream_impl(
+    parts: &[BackupPartition],
+    dir: &Path,
+    selected_parts: &[String],
+    on_line: &mut dyn FnMut(&str),
+) -> Result<String> {
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut expected_sha: HashMap<String, String> = HashMap::new();
+    let sha_file = dir.join("backup.sha256");
+    if let Ok(content) = std::fs::read_to_string(&sha_file) {
+        for line in content.lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(hash), Some(fname)) = (it.next(), it.next()) {
+                expected_sha.insert(fname.trim_start_matches('*').to_string(), hash.to_lowercase());
+            }
+        }
+    }
+
+    let mut to_restore: Vec<(String, std::path::PathBuf, String, bool, std::path::PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let fp = e.path();
+        let fname = e.file_name().to_string_lossy().to_string();
+        let (stem, is_gz) = if let Some(s) = fname.strip_suffix(".img.gz") {
+            (s.to_string(), true)
+        } else if let Some(s) = fname.strip_suffix(".img") {
+            (s.to_string(), false)
+        } else {
+            continue;
+        };
+        if !selected_parts.is_empty() && !selected_parts.iter().any(|s| s == &stem) {
+            continue;
+        }
+        if let Some(target) = parts.iter().find(|p| p.name == stem) {
+            to_restore.push((stem, fp, fname, is_gz, target.block_path.clone()));
+        }
+    }
+    if to_restore.is_empty() {
+        anyhow::bail!("未匹配到任何可恢复的分区镜像");
+    }
+    to_restore.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Phase 1: Verify SHA-256 of every selected partition before writing a single byte to flash!
+    if !expected_sha.is_empty() {
+        on_line(&format!("[恢复] 正在校验所选 {} 个分区的 SHA-256 完整性...", to_restore.len()));
+        for (stem, fp, fname, _, _) in &to_restore {
+            if let Some(want) = expected_sha.get(fname) {
+                let (_, got) = meridian_core::hash::compute_file_hashes_pure(fp)?;
+                if &got != want {
+                    anyhow::bail!("分区 {stem} ({fname}) SHA256 校验失败，已中止恢复以保护设备！");
+                }
+                on_line(&format!("[恢复] SHA256 校验通过: {fname}"));
+            }
+        }
+    }
+
+    // Phase 2: Stream selected images to block devices
+    let total = to_restore.len();
+    let mut restored = 0usize;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    for (idx, (stem, fp, _fname, is_gz, block_path)) in to_restore.iter().enumerate() {
+        on_line(&format!(
+            "[进度] {}% · [恢复 {}/{}] 正在写入 {} -> {}...",
+            (idx * 100) / total,
+            idx + 1,
+            total,
+            stem,
+            block_path.display()
+        ));
+        if *is_gz {
+            let dst = OpenOptions::new().write(true).open(block_path)?;
+            let st = Command::new("/system/bin/gzip")
+                .args(["-dc", &fp.to_string_lossy()])
+                .stdout(Stdio::from(dst))
+                .status()?;
+            if !st.success() {
+                anyhow::bail!("解压恢复 {stem} 失败 ({st})");
+            }
+        } else {
+            let mut src = std::fs::File::open(fp)?;
+            let mut dst = OpenOptions::new().write(true).open(block_path)?;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n])?;
+            }
+            dst.sync_all()?;
+        }
+        restored += 1;
+        on_line(&format!(
+            "[进度] {}% · [恢复] {} 分区已写回",
+            (restored * 100) / total,
+            stem
+        ));
+    }
+    let _ = Command::new("sync").status();
+    let summary = format!("已校验并恢复 {restored} 个分区镜像");
+    log_line(&summary);
+    on_line(&format!("[恢复] {summary}"));
+    Ok(summary)
+}
+
 enum FlashWorkerEvent {
     Line(String),
     Progress(f32),
@@ -2716,31 +2900,71 @@ fn run() -> Result<()> {
                     }
                 });
                 dirty = true;
+            } else if let Some((part_names, backup_name)) = app.pending_backup.take() {
+                let (tx, rx) = mpsc::channel();
+                flash_rx = Some(rx);
+                flash_cancel = Arc::new(AtomicBool::new(false));
+                let parts_info = backend.backup_partitions_info();
+                let compress = app.backup_compress;
+                let to_otg = app.backup_to_otg;
+                app.flash_running = true;
+                app.flash_is_sideload = false;
+                app.flash_finished_ok = None;
+                app.flash_progress = Some(0.0);
+                app.flash_started_at = Some(Instant::now());
+                app.flash_elapsed_secs = 0;
+                std::thread::spawn(move || {
+                    let res = create_backup_stream_named_impl(
+                        &parts_info,
+                        &part_names,
+                        &backup_name,
+                        compress,
+                        to_otg,
+                        &mut |line| {
+                            let _ = tx.send(FlashWorkerEvent::Line(line.to_string()));
+                        },
+                    );
+                    match res {
+                        Ok(msg) => {
+                            let _ = tx.send(FlashWorkerEvent::Done(Ok(msg)));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(FlashWorkerEvent::Done(Err(format!("备份失败: {e}"))));
+                        }
+                    }
+                });
+                dirty = true;
+            } else if let Some((snap_dir, selected_parts)) = app.pending_restore.take() {
+                let (tx, rx) = mpsc::channel();
+                flash_rx = Some(rx);
+                flash_cancel = Arc::new(AtomicBool::new(false));
+                let parts_info = backend.backup_partitions_info();
+                app.flash_running = true;
+                app.flash_is_sideload = false;
+                app.flash_finished_ok = None;
+                app.flash_progress = Some(0.0);
+                app.flash_started_at = Some(Instant::now());
+                app.flash_elapsed_secs = 0;
+                std::thread::spawn(move || {
+                    let res = restore_backup_stream_impl(
+                        &parts_info,
+                        &snap_dir,
+                        &selected_parts,
+                        &mut |line| {
+                            let _ = tx.send(FlashWorkerEvent::Line(line.to_string()));
+                        },
+                    );
+                    match res {
+                        Ok(msg) => {
+                            let _ = tx.send(FlashWorkerEvent::Done(Ok(msg)));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(FlashWorkerEvent::Done(Err(format!("恢复失败: {e}"))));
+                        }
+                    }
+                });
+                dirty = true;
             }
-        }
-        if let Some(part_names) = app.pending_backup.take() {
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
-            let mut stream_logs = app.logs.clone();
-            let compress = app.backup_compress;
-            let to_otg = app.backup_to_otg;
-            let res = backend.create_backup_stream_opts(&part_names, compress, to_otg, &mut |line| {
-                stream_logs.push(line.to_string());
-                if stream_logs.len() > 40 {
-                    stream_logs.remove(0);
-                }
-                app.logs = stream_logs.clone();
-                app.toast = Some(line.to_string());
-                app.render(&mut pixmap, &fonts, &backend);
-                display.present(&pixmap);
-            });
-            match res {
-                Ok(msg) => app.toast = Some(msg),
-                Err(e) => app.toast = Some(format!("备份失败: {e}")),
-            }
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
-            last_activity = Instant::now();
         }
         if app.settings_dirty && !app.qp_dragging {
             app.settings_dirty = false;
@@ -2749,16 +2973,43 @@ fn run() -> Result<()> {
         if app.screenshot_requested || Path::new("/tmp/meridian_shot").exists() {
             app.screenshot_requested = false;
             let _ = std::fs::remove_file("/tmp/meridian_shot");
+            // Render a spotless frame (Quick Panel & transient toasts already hidden) before saving
+            app.render(&mut pixmap, &fonts, &backend);
+            display.present(&pixmap);
             if let Err(e) = pixmap.save_png("/tmp/meridian_screen.png") {
                 log_line(&format!("screenshot failed: {e}"));
+                app.toast = Some(format!("截屏失败: {e}"));
             } else {
-                log_line("saved /tmp/meridian_screen.png");
-                if Path::new("/data/media/0").is_dir() {
-                    let dir = Path::new("/data/media/0/Pictures/Meridian");
+                let offset = chrono::FixedOffset::east_opt(app.tz_hours * 3600)
+                    .unwrap_or_else(|| chrono::FixedOffset::east_opt(8 * 3600).unwrap());
+                let ts = chrono::Utc::now()
+                    .with_timezone(&offset)
+                    .format("%Y%m%d_%H%M%S")
+                    .to_string();
+                let fname = format!("Meridian_{ts}.png");
+                let pic_base = if Path::new("/data/media/0").is_dir() {
+                    Some(Path::new("/data/media/0/Pictures/Meridian"))
+                } else if Path::new("/sdcard").is_dir() {
+                    Some(Path::new("/sdcard/Pictures/Meridian"))
+                } else {
+                    None
+                };
+                if let Some(dir) = pic_base {
                     let _ = std::fs::create_dir_all(dir);
-                    let _ = std::fs::copy("/tmp/meridian_screen.png", dir.join("meridian_latest.png"));
+                    let dst = dir.join(&fname);
+                    if std::fs::copy("/tmp/meridian_screen.png", &dst).is_ok() {
+                        log_line(&format!("saved screenshot -> {}", dst.display()));
+                        app.toast = Some(format!("截图已保存: Pictures/Meridian/{fname}"));
+                    } else {
+                        app.toast = Some("截图已保存至 /tmp/meridian_screen.png".into());
+                    }
+                } else {
+                    log_line("saved /tmp/meridian_screen.png (/sdcard not mounted)");
+                    app.toast = Some("截图已保存至 /tmp/meridian_screen.png".into());
                 }
             }
+            app.render(&mut pixmap, &fonts, &backend);
+            display.present(&pixmap);
         }
         if !dirty && !app.is_animating() {
             boost.maybe_relax();
