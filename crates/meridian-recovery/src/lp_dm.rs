@@ -92,17 +92,6 @@ fn super_kernel_name() -> Option<String> {
     canon.file_name().map(|s| s.to_string_lossy().to_string())
 }
 
-/// Returns total physical size of the `super` block device in bytes (from sysfs).
-pub fn super_size_bytes() -> Option<u64> {
-    let kname = super_kernel_name()?;
-    let sectors: u64 = std::fs::read_to_string(format!("/sys/class/block/{kname}/size"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(sectors.saturating_mul(512))
-}
-
 fn block_holders(kname: &str) -> Vec<String> {
     let mut out = Vec::new();
     let dir = format!("/sys/class/block/{kname}/holders");
@@ -116,14 +105,6 @@ fn block_holders(kname: &str) -> Vec<String> {
     }
     out.sort();
     out
-}
-
-/// Returns kernel names (`dm-0`, `dm-1`, ...) of all device-mapper devices currently holding `super`.
-pub fn super_holder_names() -> Vec<String> {
-    match super_kernel_name() {
-        Some(kname) => block_holders(&kname),
-        None => Vec::new(),
-    }
 }
 
 fn dm_name_for_kname(dm_kname: &str) -> Option<String> {

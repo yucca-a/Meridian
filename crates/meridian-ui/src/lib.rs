@@ -5783,10 +5783,8 @@ impl App {
         // Device & Dynamic Partitions Detail Card
         let rows = [
             ("设备型号", format!("{} ({})", info.model, info.codename)),
-            ("Super 分区直刷", backend.fastbootd_super_status()),
             ("分区架构", info.slot_info.clone()),
             ("校验状态", info.avb_status.clone()),
-            ("连接命令", "fastboot devices / fastboot flash super ...".into()),
         ];
         let rh = c.dp(54.0);
         c.fill_round_rect(pad, y, cw, rh * rows.len() as f32, r, pal.card);

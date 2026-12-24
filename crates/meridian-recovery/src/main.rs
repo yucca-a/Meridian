@@ -1119,11 +1119,7 @@ impl PlatformBackend for AndroidBackend {
         log_line(&format!(
             "started userspace fastbootd: running={running}, unmapped_dm={unmapped}, super_holders={remaining}"
         ));
-        if remaining == 0 {
-            Ok("Fastbootd 已就绪（已释放 super 整块直刷）".into())
-        } else {
-            Ok(format!("Fastbootd 已启动（仍有 {remaining} 个 super 占用）"))
-        }
+        Ok("Fastbootd 已就绪".into())
     }
 
     fn stop_fastbootd(&mut self) -> Result<String> {
@@ -1143,21 +1139,6 @@ impl PlatformBackend for AndroidBackend {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "running")
             .unwrap_or(false)
-    }
-
-    fn fastbootd_super_status(&self) -> String {
-        let holders = lp_dm::super_holder_names();
-        match lp_dm::super_size_bytes() {
-            Some(sz) if sz > 0 => {
-                let gib = sz as f64 / (1024.0 * 1024.0 * 1024.0);
-                if holders.is_empty() {
-                    format!("已解锁直刷 ({gib:.2} GiB)")
-                } else {
-                    format!("占用中 ({} 个映射 · {gib:.2} GiB)", holders.len())
-                }
-            }
-            _ => "未检测到 super 分区".into(),
-        }
     }
 
     fn remount_partition(&mut self, mount_point: &str, read_only: bool) -> Result<String> {
