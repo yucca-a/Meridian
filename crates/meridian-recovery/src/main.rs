@@ -2573,6 +2573,15 @@ fn run() -> Result<()> {
                             }
                         }
                     }
+                    HardwareKey::ScreenshotCombo => {
+                        // TWRP / Android standard Power + Volume Down hardware screenshot
+                        if !app.screen_asleep {
+                            app.screenshot_requested = true;
+                            if app.haptic_enabled {
+                                backend.vibrate(app.haptic_pct.clamp(30, 80), 26);
+                            }
+                        }
+                    }
                 },
             }
         }
@@ -2973,9 +2982,6 @@ fn run() -> Result<()> {
         if app.screenshot_requested || Path::new("/tmp/meridian_shot").exists() {
             app.screenshot_requested = false;
             let _ = std::fs::remove_file("/tmp/meridian_shot");
-            // Render a spotless frame (Quick Panel & transient toasts already hidden) before saving
-            app.render(&mut pixmap, &fonts, &backend);
-            display.present(&pixmap);
             if let Err(e) = pixmap.save_png("/tmp/meridian_screen.png") {
                 log_line(&format!("screenshot failed: {e}"));
                 app.toast = Some(format!("截屏失败: {e}"));

@@ -108,6 +108,61 @@ pub enum HardwareKey {
     VolumeUp,
     VolumeDown,
     Power,
+    /// TWRP / Android standard Power + Volume Down hardware screenshot chord
+    ScreenshotCombo,
+}
+
+/// Cross-device hardware key chord detector (`pmic_pwrkey` + `gpio-keys` are often separate
+/// evdev nodes on Qualcomm/Samsung/Xiaomi devices). Defers `Power` toggle to key release so
+/// pressing `Power` shortly before `Volume Down` never blanks the screen before taking a screenshot.
+#[derive(Default)]
+struct KeyChordDetector {
+    power_down: bool,
+    vol_down: bool,
+    combo_fired: bool,
+}
+
+impl KeyChordDetector {
+    fn on_key(&mut self, code: u16, value: i32, out: &mut Vec<InputAction>) {
+        match (code, value) {
+            (KEY_VOLUMEUP, 1) => {
+                out.push(InputAction::Key(HardwareKey::VolumeUp));
+            }
+            (KEY_POWER, 1) => {
+                self.power_down = true;
+                if self.vol_down && !self.combo_fired {
+                    self.combo_fired = true;
+                    out.push(InputAction::Key(HardwareKey::ScreenshotCombo));
+                }
+            }
+            (KEY_POWER, 0) => {
+                let was_down = self.power_down;
+                self.power_down = false;
+                if was_down && !self.combo_fired {
+                    out.push(InputAction::Key(HardwareKey::Power));
+                }
+                if !self.vol_down {
+                    self.combo_fired = false;
+                }
+            }
+            (KEY_VOLUMEDOWN, 1) => {
+                self.vol_down = true;
+                if self.power_down && !self.combo_fired {
+                    self.combo_fired = true;
+                    out.push(InputAction::Key(HardwareKey::ScreenshotCombo));
+                } else if !self.power_down {
+                    out.push(InputAction::Key(HardwareKey::VolumeDown));
+                }
+            }
+            (KEY_VOLUMEDOWN, 0) => {
+                self.vol_down = false;
+                if !self.power_down {
+                    self.combo_fired = false;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -210,6 +265,7 @@ pub struct TouchInput {
     devices: Vec<EvdevDevice>,
     screen_w: f32,
     screen_h: f32,
+    chords: KeyChordDetector,
 }
 
 impl TouchInput {
@@ -283,6 +339,7 @@ impl TouchInput {
             devices,
             screen_w: screen_w as f32,
             screen_h: screen_h as f32,
+            chords: KeyChordDetector::default(),
         }
     }
 
@@ -361,14 +418,10 @@ impl TouchInput {
                                 dev.pending_release = true;
                             }
                         }
-                        (EV_KEY, KEY_VOLUMEUP) if ev.value == 1 => {
-                            out.push(InputAction::Key(HardwareKey::VolumeUp));
-                        }
-                        (EV_KEY, KEY_VOLUMEDOWN) if ev.value == 1 => {
-                            out.push(InputAction::Key(HardwareKey::VolumeDown));
-                        }
-                        (EV_KEY, KEY_POWER) if ev.value == 1 => {
-                            out.push(InputAction::Key(HardwareKey::Power));
+                        (EV_KEY, KEY_VOLUMEUP | KEY_VOLUMEDOWN | KEY_POWER)
+                            if ev.value == 0 || ev.value == 1 =>
+                        {
+                            self.chords.on_key(ev.code, ev.value, &mut out);
                         }
                         (EV_SYN, SYN_REPORT) => {
                             dev.commit_syn(tap_slop, &mut out);
@@ -671,5 +724,36 @@ mod tests {
         assert_eq!(size_of::<InputAbsInfo>(), 24);
         assert_eq!(size_of::<FfEffect>(), 48);
         assert_eq!(size_of::<FfPeriodicEffect>(), 32);
+    }
+
+    #[test]
+    fn power_plus_voldown_chord_triggers_screenshot_without_sleep() {
+        let mut det = KeyChordDetector::default();
+        let mut out = Vec::new();
+
+        // 1. Solo Power tap emits Power on release
+        det.on_key(KEY_POWER, 1, &mut out);
+        assert!(out.is_empty());
+        det.on_key(KEY_POWER, 0, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], InputAction::Key(HardwareKey::Power)));
+        out.clear();
+
+        // 2. Power pressed first, then VolDown -> ScreenshotCombo, NO Power sleep on release
+        det.on_key(KEY_POWER, 1, &mut out);
+        det.on_key(KEY_VOLUMEDOWN, 1, &mut out);
+        det.on_key(KEY_POWER, 0, &mut out);
+        det.on_key(KEY_VOLUMEDOWN, 0, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], InputAction::Key(HardwareKey::ScreenshotCombo)));
+        out.clear();
+
+        // 3. VolDown pressed first, then Power -> ScreenshotCombo, NO Power sleep on release
+        det.on_key(KEY_VOLUMEDOWN, 1, &mut out);
+        det.on_key(KEY_POWER, 1, &mut out);
+        det.on_key(KEY_VOLUMEDOWN, 0, &mut out);
+        det.on_key(KEY_POWER, 0, &mut out);
+        assert!(out.iter().any(|e| matches!(e, InputAction::Key(HardwareKey::ScreenshotCombo))));
+        assert!(!out.iter().any(|e| matches!(e, InputAction::Key(HardwareKey::Power))));
     }
 }

@@ -123,7 +123,6 @@ pub enum Action {
     OpenQuickPanel,
     CloseQuickPanel,
     ToggleHaptic,
-    TakeScreenshot,
     SleepScreen,
     SetBrightness(u8),
     SetHaptic(u8),
@@ -911,14 +910,6 @@ impl App {
                     backend.vibrate(self.haptic_pct, 25);
                 }
                 self.settings_dirty = true;
-            }
-            Action::TakeScreenshot => {
-                self.quick_panel_open = false;
-                self.qp_anim = 0.0;
-                self.qp_dragging = false;
-                self.qp_backdrop = None;
-                self.toast = None;
-                self.screenshot_requested = true;
             }
             Action::SleepScreen => {
                 self.quick_panel_open = false;
@@ -3671,7 +3662,7 @@ impl App {
                     Action::Navigate(Page::Modules),
                     Action::Navigate(Page::Files),
                     Action::Navigate(Page::Terminal),
-                    Action::TakeScreenshot,
+                    Action::Navigate(Page::Wifi),
                     Action::SleepScreen,
                 ];
                 let cols = 3usize;
@@ -3698,7 +3689,7 @@ impl App {
                     Action::Navigate(Page::Modules),
                     Action::Navigate(Page::Files),
                     Action::Navigate(Page::Terminal),
-                    Action::TakeScreenshot,
+                    Action::Navigate(Page::Wifi),
                     Action::SleepScreen,
                 ];
                 let cols = 4usize;
@@ -3792,7 +3783,7 @@ impl App {
                 (IconKind::Shield, "模块", false),
                 (IconKind::Files, "文件", false),
                 (IconKind::Tools, "终端", false),
-                (IconKind::Camera, "截屏", false),
+                (IconKind::Wifi, "WLAN", false),
                 (IconKind::Reboot, "熄屏", false),
             ];
             let cols = 3usize;
@@ -3820,7 +3811,7 @@ impl App {
                 (IconKind::Shield, "模块管理", false),
                 (IconKind::Files, "文件管理", false),
                 (IconKind::Tools, "终端", false),
-                (IconKind::Camera, "截屏", false),
+                (IconKind::Wifi, "Wi-Fi", false),
                 (IconKind::Reboot, "熄屏", false),
             ];
 
@@ -4547,7 +4538,6 @@ impl App {
                 (IconKind::Shield, Color::from_rgba8(16, 185, 129, 255), "AVB / VBMeta", &info.avb_status, Action::Navigate(Page::Avb)),
                 (IconKind::Shield, Color::from_rgba8(139, 92, 246, 255), "SELinux 模式", &info.selinux_mode, Action::ToggleSelinux),
                 (IconKind::Mount, Color::from_rgba8(245, 158, 11, 255), "文件系统检测", "", Action::Navigate(Page::Fsck)),
-                (IconKind::Phone, Color::from_rgba8(6, 182, 212, 255), "Recovery 截屏", "/sdcard/Pictures/Meridian", Action::TakeScreenshot),
                 (IconKind::Install, Color::from_rgba8(236, 72, 153, 255), "导出诊断日志", "", Action::ExportLogs),
                 (IconKind::Shield, Color::from_rgba8(14, 165, 233, 255), "导出 Recovery 镜像", "", Action::ExportCurrentRecovery),
             ],
