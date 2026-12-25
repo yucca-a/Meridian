@@ -27,6 +27,8 @@ pub struct DecryptUiState {
     pub failed_attempts: u32,
     pub throttle_until: Option<Instant>,
     pub shake_phase: f32,
+    pub verifying: bool,
+    pub verify_spin_phase: f32,
     pub skipped: bool,
 }
 
@@ -45,6 +47,8 @@ impl Default for DecryptUiState {
             failed_attempts: 0,
             throttle_until: None,
             shake_phase: 0.0,
+            verifying: false,
+            verify_spin_phase: 0.0,
             skipped: false,
         }
     }
@@ -330,10 +334,46 @@ pub fn render_decrypt(app: &mut App, c: &mut Canvas, pal: &Palette) {
         });
     }
 
-    // 3. Error / Hardware Throttle status line
+    // 3. Error / Hardware Throttle / Verifying status line
     let status_y = seg_y + seg_h + c.dp(14.0);
     let rem_secs = app.decrypt.throttle_remaining_secs();
-    if rem_secs > 0 {
+    let disabled = rem_secs > 0 || app.decrypt.verifying;
+    if app.decrypt.verifying {
+        let banner_w = c.dp(200.0);
+        let banner_h = c.dp(34.0);
+        fill_box(
+            c,
+            (w - banner_w) * 0.5,
+            status_y,
+            banner_w,
+            banner_h,
+            banner_h * 0.5,
+            pal.accent_soft,
+        );
+        // Animated 3-dot pulse indicator inside verifying pill
+        let ph = app.decrypt.verify_spin_phase;
+        let dot_base_x = (w - banner_w) * 0.5 + c.dp(22.0);
+        let dot_y = status_y + banner_h * 0.5;
+        for i in 0..3 {
+            let s = ((ph - i as f32 * 0.7).sin() * 0.5 + 0.5).clamp(0.25, 1.0);
+            let col = Color::from_rgba(
+                pal.accent.red(),
+                pal.accent.green(),
+                pal.accent.blue(),
+                s,
+            )
+            .unwrap_or(pal.accent);
+            c.fill_circle(dot_base_x + i as f32 * c.dp(9.0), dot_y, c.dp(3.0), col);
+        }
+        c.draw_text(
+            "正在验证凭据...",
+            dot_base_x + c.dp(32.0),
+            status_y + c.dp(9.5),
+            c.dp(12.5),
+            pal.accent,
+            true,
+        );
+    } else if rem_secs > 0 {
         let banner_w = w - c.dp(48.0);
         let banner_h = c.dp(34.0);
         fill_box(
@@ -389,13 +429,13 @@ pub fn render_decrypt(app: &mut App, c: &mut Canvas, pal: &Palette) {
     let body_top = status_y + c.dp(42.0);
     match app.decrypt.mode {
         CredentialType::Pin { expected_len } => {
-            render_pin_body(app, c, pal, is_hyper, body_top, shake_x, expected_len, rem_secs > 0);
+            render_pin_body(app, c, pal, is_hyper, body_top, shake_x, expected_len, disabled);
         }
         CredentialType::Pattern { grid_size } => {
-            render_pattern_body(app, c, pal, is_hyper, body_top, shake_x, grid_size, rem_secs > 0);
+            render_pattern_body(app, c, pal, is_hyper, body_top, shake_x, grid_size, disabled);
         }
         CredentialType::Password | CredentialType::None => {
-            render_password_body(app, c, pal, is_hyper, body_top, shake_x, rem_secs > 0);
+            render_password_body(app, c, pal, is_hyper, body_top, shake_x, disabled);
         }
     }
 

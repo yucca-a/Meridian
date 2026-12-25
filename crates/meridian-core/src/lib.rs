@@ -597,6 +597,23 @@ pub trait PlatformBackend {
     fn retry_fbe_probe(&mut self) -> fbe::FbeState {
         self.fbe_state()
     }
+    /// Non-blocking credential submission (defaults to synchronous `submit_fbe_credential`
+    /// for mocks; real devices spawn async verification without stalling 120Hz UI).
+    fn submit_fbe_credential_async(&mut self, cred: &fbe::UserCredential) -> Option<fbe::UnlockResult> {
+        Some(self.submit_fbe_credential(cred))
+    }
+    /// Poll completion of an in-flight async FBE credential verification.
+    fn take_fbe_unlock_result(&mut self) -> Option<fbe::UnlockResult> {
+        None
+    }
+    /// True while an async FBE credential verification is in progress.
+    fn fbe_verifying(&self) -> bool {
+        false
+    }
+    /// Return a human-readable FBEv2 runtime diagnostic report (fstab, APEX, HALs, KeyMint/Weaver).
+    fn fbe_diagnostic_report(&self) -> String {
+        format!("FBE State: {:?} (mock)", self.fbe_state())
+    }
 }
 
 /// Desktop / unit-test mock backend simulating Galaxy S23 Ultra (dm3q).

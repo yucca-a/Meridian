@@ -1,10 +1,17 @@
-//! Minimal pure-Rust Android Binder (`/dev/binder`, `/dev/vndbinder`) & AIDL Parcel client
-//! for talking directly to native `IServiceManager`, `IKeyMintDevice`, `IWeaver`, and `IGatekeeper`.
+//! Clean-room 64-bit Linux Android Binder (`/dev/binder`, `/dev/vndbinder`) & AIDL client
+//! for native `IServiceManager`, `IKeyMintDevice` (TEE + StrongBox), `IWeaver`, and `IGatekeeper`.
 //!
-//! Targets 64-bit Linux Android kernels (Android 14–17, `binder_size_t = u64`).
+//! Hardened for real Android 14–17 devices:
+//! - Extracts returned Binder handles directly from kernel `BR_REPLY` `data_offsets` (immune
+//!   to Android 11–17 `stability` / `Service` union parcelable layout variations).
+//! - Sends `BC_ACQUIRE` / `BC_RELEASE` for deterministic remote handle lifecycle management.
+//! - Handles `KM_ERROR_KEY_REQUIRES_UPGRADE (-62)` automatically in memory via `upgradeKey()`.
+//! - Supports dual `IKeyMintDevice/default` + `IKeyMintDevice/strongbox` routing.
+//! - Encodes AOSP 6-field AIDL `HardwareAuthToken` parcelables for Gatekeeper-bound keys.
 
 use anyhow::{bail, ensure, Context, Result};
 use meridian_core::fbe::hal::{CryptoHal, GatekeeperVerifyOutcome, WeaverReadOutcome};
+use meridian_core::fbe::spblob::HardwareAuthToken;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use zeroize::Zeroizing;
@@ -16,15 +23,17 @@ pub const BINDER_VERSION: libc::c_ulong = 0xC004_6209;
 
 pub const BC_TRANSACTION: u32 = 0x4040_6300; // sizeof(binder_transaction_data) == 64
 pub const BC_FREE_BUFFER: u32 = 0x4008_6303;
+pub const BC_ACQUIRE: u32 = 0x4004_6305;
+pub const BC_RELEASE: u32 = 0x4004_6306;
 pub const BC_ENTER_LOOPER: u32 = 0x0000_630C;
 
 pub const BR_ERROR: u32 = 0x8004_7200;
 pub const BR_OK: u32 = 0x0000_7201;
-pub const BR_TRANSACTION_COMPLETE: u32 = 0x0000_7206;
 pub const BR_REPLY: u32 = 0x8040_7203;
+pub const BR_DEAD_REPLY: u32 = 0x0000_7205;
+pub const BR_TRANSACTION_COMPLETE: u32 = 0x0000_7206;
 pub const BR_NOOP: u32 = 0x0000_720C;
 pub const BR_FAILED_REPLY: u32 = 0x0000_7211;
-pub const BR_DEAD_REPLY: u32 = 0x0000_7205;
 
 pub const BINDER_TYPE_HANDLE: u32 = 0x7368_2A85; // 'sh*\x85'
 pub const BINDER_HEADER_SYSTEM: i32 = 0x5359_5348; // 'SYSH'
@@ -43,13 +52,17 @@ pub const KM_TAG_ALGORITHM: i32 = 0x1000_0002;
 pub const KM_TAG_BLOCK_MODE: i32 = 0x2000_0004;
 pub const KM_TAG_PADDING: i32 = 0x2000_0006;
 pub const KM_TAG_MAC_LENGTH: i32 = 0x3000_03EB;
-pub const KM_TAG_NONCE: i32 = -1_879_047_191; // 0x9000_03E9 as i32
-pub const KM_TAG_APPLICATION_ID: i32 = -1_879_047_591; // 0x9000_0259 as i32
+pub const KM_TAG_NONCE: i32 = -1_879_047_191; // 0x9000_03E9
+pub const KM_TAG_APPLICATION_ID: i32 = -1_879_047_591; // 0x9000_0259
 
 pub const KM_PURPOSE_DECRYPT: i32 = 1;
 pub const KM_ALGORITHM_AES: i32 = 32;
 pub const KM_BLOCK_MODE_GCM: i32 = 32;
 pub const KM_PADDING_NONE: i32 = 1;
+
+// KeyMint ErrorCodes (`android/hardware/security/keymint/ErrorCode.aidl`)
+pub const KM_ERROR_INVALID_KEY_BLOB: i32 = -33;
+pub const KM_ERROR_KEY_REQUIRES_UPGRADE: i32 = -62;
 
 // KeyParameterValue AIDL union tags
 const KM_VAL_ALGORITHM: i32 = 3;
@@ -58,17 +71,13 @@ const KM_VAL_PADDING: i32 = 5;
 const KM_VAL_INTEGER: i32 = 14;
 const KM_VAL_BLOB: i32 = 17;
 
-// AIDL transaction codes (FIRST_CALL_TRANSACTION = 1)
-#[allow(dead_code)]
+// AIDL transaction codes (`FIRST_CALL_TRANSACTION = 1`)
 pub const TXN_SM_GET_SERVICE: u32 = 1;
 pub const TXN_SM_CHECK_SERVICE: u32 = 2;
-#[allow(dead_code)]
 pub const TXN_KM_UPGRADE_KEY: u32 = 8;
 pub const TXN_KM_BEGIN: u32 = 12;
 pub const TXN_KM_CONVERT_STORAGE_KEY: u32 = 14;
 pub const TXN_KM_OP_FINISH: u32 = 2;
-#[allow(dead_code)]
-pub const TXN_WEAVER_GET_CONFIG: u32 = 1;
 pub const TXN_WEAVER_READ: u32 = 2;
 pub const TXN_GATEKEEPER_VERIFY: u32 = 2;
 
@@ -86,7 +95,7 @@ pub struct BinderWriteRead {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct BinderTransactionData {
-    pub target_handle: u64, // union { __u32 handle; binder_uintptr_t ptr; }
+    pub target_handle: u64,
     pub cookie: u64,
     pub code: u32,
     pub flags: u32,
@@ -107,6 +116,39 @@ pub struct FlatBinderObject {
     pub cookie: u64,
 }
 
+/// Reply payload + kernel-located Binder handles extracted from `data_offsets`.
+#[derive(Debug, Clone)]
+pub struct BinderReply {
+    pub data: Vec<u8>,
+    pub handles: Vec<u32>,
+}
+
+/// Structured AIDL status header result so callers can inspect `ServiceSpecific` error codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AidlStatus {
+    Ok,
+    ServiceSpecific { code: i32, message: String },
+    Exception { code: i32, message: String },
+}
+
+/// Extract all `BINDER_TYPE_HANDLE` handles from a raw reply buffer + kernel `offsets` table.
+pub fn extract_handles_from_offsets(data: &[u8], offsets: &[u64]) -> Vec<u32> {
+    let mut handles = Vec::new();
+    let fbo_sz = std::mem::size_of::<FlatBinderObject>();
+    for &off_u64 in offsets {
+        let off = off_u64 as usize;
+        if off.saturating_add(fbo_sz) <= data.len() {
+            let obj: FlatBinderObject = unsafe {
+                std::ptr::read_unaligned(data[off..].as_ptr() as *const FlatBinderObject)
+            };
+            if obj.hdr_type == BINDER_TYPE_HANDLE {
+                handles.push(obj.handle_or_binder as u32);
+            }
+        }
+    }
+    handles
+}
+
 /// 4-byte-aligned Android AIDL Parcel writer.
 #[derive(Debug, Default, Clone)]
 pub struct ParcelWriter {
@@ -115,7 +157,9 @@ pub struct ParcelWriter {
 
 impl ParcelWriter {
     pub fn new() -> Self {
-        Self { data: Vec::with_capacity(256) }
+        Self {
+            data: Vec::with_capacity(256),
+        }
     }
 
     fn align4(&mut self) {
@@ -125,11 +169,6 @@ impl ParcelWriter {
     }
 
     pub fn write_i32(&mut self, v: i32) {
-        self.data.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[allow(dead_code)]
-    pub fn write_u32(&mut self, v: u32) {
         self.data.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -165,15 +204,15 @@ impl ParcelWriter {
         self.write_i32(-1);
     }
 
-    /// Write an AIDL structured parcelable with automatic length prefix (`[1][size][body...]`).
+    /// Write an AIDL structured parcelable (`[1][size_including_self][body...]`).
     pub fn write_parcelable<F: FnOnce(&mut Self)>(&mut self, f: F) {
-        self.write_i32(1); // non-null indicator
+        self.write_i32(1);
         let size_pos = self.data.len();
-        self.write_i32(0); // placeholder
+        self.write_i32(0);
         let start = self.data.len();
         f(self);
         let end = self.data.len();
-        let size = (end - start + 4) as i32; // NDK AIDL includes the 4-byte size field itself
+        let size = (end - start + 4) as i32;
         self.data[size_pos..size_pos + 4].copy_from_slice(&size.to_le_bytes());
     }
 
@@ -181,7 +220,6 @@ impl ParcelWriter {
         self.write_i32(0);
     }
 
-    /// Write a KeyMint `KeyParameter` parcelable (`tag` + `KeyParameterValue` union).
     pub fn write_km_param_enum(&mut self, tag: i32, union_tag: i32, val: i32) {
         self.write_parcelable(|p| {
             p.write_i32(tag);
@@ -195,6 +233,21 @@ impl ParcelWriter {
             p.write_i32(tag);
             p.write_i32(KM_VAL_BLOB);
             p.write_byte_array(bytes);
+        });
+    }
+
+    /// Encode AOSP 6-field AIDL `android.hardware.security.keymint.HardwareAuthToken`:
+    /// `challenge(i64), userId(i64), authenticatorId(i64), authenticatorType(i32), timestamp(Timestamp{i64}), mac(byte[])`.
+    pub fn write_hardware_auth_token(&mut self, hat: &HardwareAuthToken) {
+        self.write_parcelable(|p| {
+            p.write_i64(hat.challenge);
+            p.write_i64(hat.user_id);
+            p.write_i64(hat.authenticator_id);
+            p.write_i32(hat.authenticator_type);
+            p.write_parcelable(|ts| {
+                ts.write_i64(hat.timestamp_ms);
+            });
+            p.write_byte_array(&hat.mac);
         });
     }
 }
@@ -219,11 +272,6 @@ impl<'a> ParcelReader<'a> {
         let v = i32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
         self.pos += 4;
         Ok(v)
-    }
-
-    #[allow(dead_code)]
-    pub fn read_u32(&mut self) -> Result<u32> {
-        Ok(self.read_i32()? as u32)
     }
 
     pub fn read_i64(&mut self) -> Result<i64> {
@@ -263,43 +311,40 @@ impl<'a> ParcelReader<'a> {
         Ok(out)
     }
 
-    /// Read AIDL Binder exception header (`0` = OK, `-8` = ServiceSpecificException).
-    pub fn read_status(&mut self) -> Result<()> {
+    /// Decode AIDL Binder status header (`0` = Ok, `-8` = ServiceSpecificException).
+    pub fn read_aidl_status(&mut self) -> Result<AidlStatus> {
         let ex = self.read_i32()?;
         if ex == 0 {
-            return Ok(());
+            return Ok(AidlStatus::Ok);
         }
         let msg = self.read_utf16_str().unwrap_or_default();
         if ex == -8 {
-            // EX_SERVICE_SPECIFIC
+            // Android NDK/Java AIDL ServiceSpecificException header:
+            // [header_size: i32 (0 on native)][service_specific_error_code: i32]
             let header_len = self.read_i32().unwrap_or(0);
             if header_len > 0 {
                 self.pos = (self.pos + header_len as usize).min(self.data.len());
                 self.align4();
             }
             let code = self.read_i32().unwrap_or(ex);
-            bail!("AIDL ServiceSpecificException(code={code}): {msg}");
+            return Ok(AidlStatus::ServiceSpecific { code, message: msg });
         }
-        bail!("AIDL Binder 异常(code={ex}): {msg}");
+        Ok(AidlStatus::Exception {
+            code: ex,
+            message: msg,
+        })
     }
 
-    /// Read a `flat_binder_object` handle (used when `IServiceManager` or `IKeyMintDevice::begin`
-    /// returns a binder interface reference).
-    pub fn read_binder_handle(&mut self) -> Result<u32> {
-        ensure!(
-            self.pos + std::mem::size_of::<FlatBinderObject>() <= self.data.len(),
-            "Parcel flat_binder_object 越界"
-        );
-        let obj: FlatBinderObject = unsafe {
-            std::ptr::read_unaligned(self.data[self.pos..].as_ptr() as *const FlatBinderObject)
-        };
-        self.pos += std::mem::size_of::<FlatBinderObject>();
-        ensure!(
-            obj.hdr_type == BINDER_TYPE_HANDLE,
-            "期望 BINDER_TYPE_HANDLE, 实际 0x{:08x}",
-            obj.hdr_type
-        );
-        Ok(obj.handle_or_binder as u32)
+    pub fn read_status(&mut self) -> Result<()> {
+        match self.read_aidl_status()? {
+            AidlStatus::Ok => Ok(()),
+            AidlStatus::ServiceSpecific { code, message } => {
+                bail!("AIDL ServiceSpecificException(code={code}): {message}")
+            }
+            AidlStatus::Exception { code, message } => {
+                bail!("AIDL Binder 异常(code={code}): {message}")
+            }
+        }
     }
 }
 
@@ -352,20 +397,38 @@ impl BinderSession {
         Ok(sess)
     }
 
-    fn enter_looper(&mut self) -> Result<()> {
-        let cmd = BC_ENTER_LOOPER;
+    fn write_cmd_only(&mut self, cmd_bytes: &[u8]) -> Result<()> {
         let mut bwr = BinderWriteRead {
-            write_size: 4,
-            write_buffer: &cmd as *const u32 as u64,
+            write_size: cmd_bytes.len() as u64,
+            write_buffer: cmd_bytes.as_ptr() as u64,
             ..Default::default()
         };
         let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), BINDER_WRITE_READ as _, &mut bwr) };
-        ensure!(rc == 0, "BC_ENTER_LOOPER 失败");
+        ensure!(rc == 0, "Binder write cmd 失败");
         Ok(())
     }
 
-    /// Execute a synchronous Binder transaction and return the reply bytes.
-    pub fn transact(&mut self, handle: u32, code: u32, payload: &[u8]) -> Result<Vec<u8>> {
+    fn enter_looper(&mut self) -> Result<()> {
+        self.write_cmd_only(&BC_ENTER_LOOPER.to_le_bytes())
+    }
+
+    pub fn acquire_handle(&mut self, handle: u32) {
+        let mut cmd = [0u8; 8];
+        cmd[0..4].copy_from_slice(&BC_ACQUIRE.to_le_bytes());
+        cmd[4..8].copy_from_slice(&handle.to_le_bytes());
+        let _ = self.write_cmd_only(&cmd);
+    }
+
+    pub fn release_handle(&mut self, handle: u32) {
+        let mut cmd = [0u8; 8];
+        cmd[0..4].copy_from_slice(&BC_RELEASE.to_le_bytes());
+        cmd[4..8].copy_from_slice(&handle.to_le_bytes());
+        let _ = self.write_cmd_only(&cmd);
+    }
+
+    /// Execute a synchronous Binder transaction and return both reply bytes and any
+    /// acquired remote handles located via kernel `data_offsets`.
+    pub fn transact(&mut self, handle: u32, code: u32, payload: &[u8]) -> Result<BinderReply> {
         let mut wbuf = Vec::with_capacity(4 + std::mem::size_of::<BinderTransactionData>());
         wbuf.extend_from_slice(&BC_TRANSACTION.to_le_bytes());
         let tr = BinderTransactionData {
@@ -435,12 +498,26 @@ impl BinderSession {
                                 reply_tr.data_size as usize,
                             )
                         };
-                        let reply = data_slice.to_vec();
+                        let off_count = (reply_tr.offsets_size as usize) / 8;
+                        let mut offsets = Vec::with_capacity(off_count);
+                        if off_count > 0 && reply_tr.data_offsets != 0 {
+                            let off_slice = unsafe {
+                                std::slice::from_raw_parts(
+                                    reply_tr.data_offsets as *const u64,
+                                    off_count,
+                                )
+                            };
+                            offsets.extend_from_slice(off_slice);
+                        }
+                        let data = data_slice.to_vec();
+                        let handles = extract_handles_from_offsets(&data, &offsets);
+                        for &h in &handles {
+                            self.acquire_handle(h);
+                        }
                         self.free_buffer(reply_tr.data_buffer);
-                        return Ok(reply);
+                        return Ok(BinderReply { data, handles });
                     }
                     other => {
-                        // Skip payload size encoded in ioctl _IOC_SIZE bits [29:16]
                         let sz = ((other >> 16) & 0x3FFF) as usize;
                         off = (off + sz).min(end);
                     }
@@ -454,29 +531,34 @@ impl BinderSession {
         let mut cmd = [0u8; 12];
         cmd[0..4].copy_from_slice(&BC_FREE_BUFFER.to_le_bytes());
         cmd[4..12].copy_from_slice(&buf_ptr.to_le_bytes());
-        let mut bwr = BinderWriteRead {
-            write_size: cmd.len() as u64,
-            write_buffer: cmd.as_ptr() as u64,
-            ..Default::default()
-        };
-        let _ = unsafe { libc::ioctl(self.file.as_raw_fd(), BINDER_WRITE_READ as _, &mut bwr) };
+        let _ = self.write_cmd_only(&cmd);
     }
 
-    /// Query `IServiceManager` (handle 0) for a named AIDL service.
+    /// Query `IServiceManager` (handle 0) for a named AIDL service using `checkService`
+    /// (with `getService2` fallback) and kernel `data_offsets` handle extraction.
     pub fn check_service(&mut self, name: &str) -> Result<Option<u32>> {
-        let mut p = ParcelWriter::new();
-        p.write_interface_token(IFACE_SERVICE_MANAGER, self.domain_header);
-        p.write_utf16_str(name);
-        let reply = self.transact(0, TXN_SM_CHECK_SERVICE, &p.data)?;
-        let mut r = ParcelReader::new(&reply);
-        r.read_status()?;
-        if r.data.len() < r.pos + std::mem::size_of::<FlatBinderObject>() {
-            return Ok(None);
+        for txn in [TXN_SM_CHECK_SERVICE, TXN_SM_GET_SERVICE] {
+            let mut p = ParcelWriter::new();
+            p.write_interface_token(IFACE_SERVICE_MANAGER, self.domain_header);
+            p.write_utf16_str(name);
+            let Ok(reply) = self.transact(0, txn, &p.data) else {
+                continue;
+            };
+            let mut r = ParcelReader::new(&reply.data);
+            if r.read_status().is_err() {
+                for h in reply.handles {
+                    self.release_handle(h);
+                }
+                continue;
+            }
+            if let Some(&h) = reply.handles.first() {
+                for &extra in reply.handles.iter().skip(1) {
+                    self.release_handle(extra);
+                }
+                return Ok(Some(h));
+            }
         }
-        match r.read_binder_handle() {
-            Ok(h) => Ok(Some(h)),
-            Err(_) => Ok(None),
-        }
+        Ok(None)
     }
 }
 
@@ -490,23 +572,32 @@ impl Drop for BinderSession {
     }
 }
 
-/// Live Android 14–17 `CryptoHal` backed by native device KeyMint / Weaver / Gatekeeper HALs
-/// over `/dev/binder`.
+/// Live Android 14–17 `CryptoHal` backed by native device KeyMint (TEE + StrongBox),
+/// Weaver, and Gatekeeper AIDL HALs over `/dev/binder`.
 pub struct BinderCryptoHal {
     binder: BinderSession,
-    keymint_handle: u32,
+    keymint_default: Option<u32>,
+    keymint_strongbox: Option<u32>,
     weaver_handle: Option<u32>,
     gatekeeper_handle: Option<u32>,
 }
 
 impl BinderCryptoHal {
-    /// Connect to `/dev/binder` and resolve `IKeyMintDevice`, optional `IWeaver`, and optional `IGatekeeper`.
+    /// Connect to `/dev/binder` and resolve TEE + StrongBox `IKeyMintDevice`, `IWeaver`, `IGatekeeper`.
     pub fn connect() -> Result<Self> {
         let mut binder = BinderSession::open("/dev/binder", BINDER_HEADER_SYSTEM)?;
-        let keymint_handle = binder
-            .check_service(&format!("{IFACE_KEYMINT}/default"))?
-            .or_else(|| binder.check_service(&format!("{IFACE_KEYMINT}/strongbox")).ok().flatten())
-            .ok_or_else(|| anyhow::anyhow!("未在 servicemanager 中找到 IKeyMintDevice 服务"))?;
+        let keymint_default = binder
+            .check_service(&format!("{IFACE_KEYMINT}/default"))
+            .ok()
+            .flatten();
+        let keymint_strongbox = binder
+            .check_service(&format!("{IFACE_KEYMINT}/strongbox"))
+            .ok()
+            .flatten();
+        ensure!(
+            keymint_default.is_some() || keymint_strongbox.is_some(),
+            "未在 servicemanager 中找到 IKeyMintDevice (default/strongbox) 服务"
+        );
         let weaver_handle = binder
             .check_service(&format!("{IFACE_WEAVER}/default"))
             .ok()
@@ -517,10 +608,15 @@ impl BinderCryptoHal {
             .flatten();
         Ok(Self {
             binder,
-            keymint_handle,
+            keymint_default,
+            keymint_strongbox,
             weaver_handle,
             gatekeeper_handle,
         })
+    }
+
+    pub fn has_strongbox(&self) -> bool {
+        self.keymint_strongbox.is_some()
     }
 
     pub fn has_weaver(&self) -> bool {
@@ -530,15 +626,109 @@ impl BinderCryptoHal {
     pub fn has_gatekeeper(&self) -> bool {
         self.gatekeeper_handle.is_some()
     }
+
+    fn keymint_handles_in_order(&self) -> Vec<u32> {
+        let mut v = Vec::with_capacity(2);
+        if let Some(h) = self.keymint_default {
+            v.push(h);
+        }
+        if let Some(h) = self.keymint_strongbox {
+            v.push(h);
+        }
+        v
+    }
+
+    fn try_upgrade_key(
+        &mut self,
+        km_handle: u32,
+        key_blob: &[u8],
+        application_id: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let req = encode_keymint_upgrade_key(self.binder.domain_header, key_blob, application_id);
+        let reply = self.binder.transact(km_handle, TXN_KM_UPGRADE_KEY, &req.data)?;
+        let mut r = ParcelReader::new(&reply.data);
+        r.read_status()?;
+        r.read_byte_array()
+    }
+
+    fn decrypt_on_handle(
+        &mut self,
+        km_handle: u32,
+        key_blob: &[u8],
+        application_id: Option<&[u8]>,
+        nonce: &[u8; 12],
+        ciphertext_and_tag: &[u8],
+        auth_token: Option<&HardwareAuthToken>,
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, (Option<i32>, anyhow::Error)> {
+        let req = encode_keymint_begin_decrypt(
+            self.binder.domain_header,
+            key_blob,
+            application_id,
+            nonce,
+            auth_token,
+        );
+        let reply = self
+            .binder
+            .transact(km_handle, TXN_KM_BEGIN, &req.data)
+            .map_err(|e| (None, e))?;
+        let mut r = ParcelReader::new(&reply.data);
+        match r.read_aidl_status().map_err(|e| (None, e))? {
+            AidlStatus::Ok => {}
+            AidlStatus::ServiceSpecific { code, message } => {
+                for h in reply.handles {
+                    self.binder.release_handle(h);
+                }
+                return Err((Some(code), anyhow::anyhow!("KeyMint begin 错误({code}): {message}")));
+            }
+            AidlStatus::Exception { code, message } => {
+                for h in reply.handles {
+                    self.binder.release_handle(h);
+                }
+                return Err((None, anyhow::anyhow!("KeyMint begin 异常({code}): {message}")));
+            }
+        }
+
+        let Some(&op_handle) = reply.handles.first() else {
+            return Err((None, anyhow::anyhow!("KeyMint begin 未返回 IKeyMintOperation 句柄")));
+        };
+        for &extra in reply.handles.iter().skip(1) {
+            self.binder.release_handle(extra);
+        }
+
+        let fin_req = encode_keymint_op_finish(self.binder.domain_header, ciphertext_and_tag);
+        let fin_res = self.binder.transact(op_handle, TXN_KM_OP_FINISH, &fin_req.data);
+        self.binder.release_handle(op_handle);
+        let fin_reply = fin_res.map_err(|e| (None, e))?;
+        let mut fr = ParcelReader::new(&fin_reply.data);
+        fr.read_status().map_err(|e| (None, e))?;
+        let pt = fr.read_byte_array().map_err(|e| (None, e))?;
+        Ok(Zeroizing::new(pt))
+    }
 }
 
-/// Build the AIDL `IKeyMintDevice::begin(DECRYPT, keyBlob, params, authToken)` request parcel.
+impl Drop for BinderCryptoHal {
+    fn drop(&mut self) {
+        for h in [
+            self.keymint_default,
+            self.keymint_strongbox,
+            self.weaver_handle,
+            self.gatekeeper_handle,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.binder.release_handle(h);
+        }
+    }
+}
+
+/// Build AIDL `IKeyMintDevice::begin(DECRYPT, keyBlob, params, authToken)` request parcel.
 pub fn encode_keymint_begin_decrypt(
     domain_header: i32,
     key_blob: &[u8],
     application_id: Option<&[u8]>,
     nonce: &[u8; 12],
-    auth_token: Option<&[u8]>,
+    auth_token: Option<&HardwareAuthToken>,
 ) -> ParcelWriter {
     let mut p = ParcelWriter::new();
     p.write_interface_token(IFACE_KEYMINT, domain_header);
@@ -557,16 +747,32 @@ pub fn encode_keymint_begin_decrypt(
     }
 
     if let Some(hat) = auth_token {
-        p.write_parcelable(|hp| {
-            hp.write_byte_array(hat);
-        });
+        p.write_hardware_auth_token(hat);
     } else {
         p.write_null_parcelable();
     }
     p
 }
 
-/// Build the AIDL `IKeyMintOperation::finish(input, ...)` request parcel.
+/// Build AIDL `IKeyMintDevice::upgradeKey(keyBlobToUpgrade, upgradeParams)` request parcel.
+pub fn encode_keymint_upgrade_key(
+    domain_header: i32,
+    key_blob: &[u8],
+    application_id: Option<&[u8]>,
+) -> ParcelWriter {
+    let mut p = ParcelWriter::new();
+    p.write_interface_token(IFACE_KEYMINT, domain_header);
+    p.write_byte_array(key_blob);
+    if let Some(app_id) = application_id {
+        p.write_i32(1);
+        p.write_km_param_blob(KM_TAG_APPLICATION_ID, app_id);
+    } else {
+        p.write_i32(0);
+    }
+    p
+}
+
+/// Build AIDL `IKeyMintOperation::finish(input, ...)` request parcel.
 pub fn encode_keymint_op_finish(domain_header: i32, ciphertext_and_tag: &[u8]) -> ParcelWriter {
     let mut p = ParcelWriter::new();
     p.write_interface_token(IFACE_KEYMINT_OP, domain_header);
@@ -578,7 +784,7 @@ pub fn encode_keymint_op_finish(domain_header: i32, ciphertext_and_tag: &[u8]) -
     p
 }
 
-/// Build the AIDL `IWeaver::read(slotId, key)` request parcel.
+/// Build AIDL `IWeaver::read(slotId, key)` request parcel.
 pub fn encode_weaver_read(domain_header: i32, slot_id: u32, key: &[u8; 16]) -> ParcelWriter {
     let mut p = ParcelWriter::new();
     p.write_interface_token(IFACE_WEAVER, domain_header);
@@ -594,54 +800,73 @@ impl CryptoHal for BinderCryptoHal {
         application_id: Option<&[u8]>,
         nonce: &[u8; 12],
         ciphertext_and_tag: &[u8],
-        auth_token: Option<&[u8]>,
+        auth_token: Option<&HardwareAuthToken>,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        let req = encode_keymint_begin_decrypt(
-            self.binder.domain_header,
-            key_blob,
-            application_id,
-            nonce,
-            auth_token,
-        );
-        let reply = self.binder.transact(self.keymint_handle, TXN_KM_BEGIN, &req.data)?;
-        let mut r = ParcelReader::new(&reply);
-        r.read_status()?;
-        // BeginResult parcelable: [1][size][challenge: i64][params: KeyParameter[]][operation: IBinder]
-        let non_null = r.read_i32()?;
-        ensure!(non_null == 1, "KeyMint begin 返回空 BeginResult");
-        let _size = r.read_i32()?;
-        let _challenge = r.read_i64()?;
-        let out_params_len = r.read_i32()?;
-        for _ in 0..out_params_len.max(0) {
-            let pn = r.read_i32()?;
-            if pn == 1 {
-                let psz = r.read_i32()?.max(4) as usize;
-                r.pos = (r.pos + psz - 4).min(r.data.len());
+        let handles = self.keymint_handles_in_order();
+        let mut last_err = anyhow::anyhow!("无可用的 KeyMint 句柄");
+
+        for km_handle in handles {
+            match self.decrypt_on_handle(
+                km_handle,
+                key_blob,
+                application_id,
+                nonce,
+                ciphertext_and_tag,
+                auth_token,
+            ) {
+                Ok(pt) => return Ok(pt),
+                Err((Some(KM_ERROR_KEY_REQUIRES_UPGRADE), _)) => {
+                    // Transparently upgrade keyblob in memory (never mutates on-disk DB/files)
+                    if let Ok(upgraded) = self.try_upgrade_key(km_handle, key_blob, application_id) {
+                        match self.decrypt_on_handle(
+                            km_handle,
+                            &upgraded,
+                            application_id,
+                            nonce,
+                            ciphertext_and_tag,
+                            auth_token,
+                        ) {
+                            Ok(pt) => return Ok(pt),
+                            Err((_, e)) => last_err = e,
+                        }
+                    }
+                }
+                Err((Some(KM_ERROR_INVALID_KEY_BLOB), e)) => {
+                    // Blob may belong to the secondary KeyMint instance (e.g. StrongBox vs TEE)
+                    last_err = e;
+                    continue;
+                }
+                Err((_, e)) => {
+                    last_err = e;
+                }
             }
         }
-        let op_handle = r.read_binder_handle()?;
-
-        let fin_req = encode_keymint_op_finish(self.binder.domain_header, ciphertext_and_tag);
-        let fin_reply = self.binder.transact(op_handle, TXN_KM_OP_FINISH, &fin_req.data)?;
-        let mut fr = ParcelReader::new(&fin_reply);
-        fr.read_status()?;
-        let pt = fr.read_byte_array()?;
-        Ok(Zeroizing::new(pt))
+        Err(last_err)
     }
 
     fn keymint_convert_storage_key_to_ephemeral(
         &mut self,
         storage_key_blob: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>> {
-        let mut p = ParcelWriter::new();
-        p.write_interface_token(IFACE_KEYMINT, self.binder.domain_header);
-        p.write_byte_array(storage_key_blob);
-        let reply = self
-            .binder
-            .transact(self.keymint_handle, TXN_KM_CONVERT_STORAGE_KEY, &p.data)?;
-        let mut r = ParcelReader::new(&reply);
-        r.read_status()?;
-        Ok(Zeroizing::new(r.read_byte_array()?))
+        let mut last_err = anyhow::anyhow!("无可用的 KeyMint 句柄");
+        for km_handle in self.keymint_handles_in_order() {
+            let mut p = ParcelWriter::new();
+            p.write_interface_token(IFACE_KEYMINT, self.binder.domain_header);
+            p.write_byte_array(storage_key_blob);
+            match self
+                .binder
+                .transact(km_handle, TXN_KM_CONVERT_STORAGE_KEY, &p.data)
+            {
+                Ok(reply) => {
+                    let mut r = ParcelReader::new(&reply.data);
+                    if r.read_status().is_ok() {
+                        return Ok(Zeroizing::new(r.read_byte_array()?));
+                    }
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 
     fn weaver_read(&mut self, slot_id: u32, key: &[u8; 16]) -> Result<WeaverReadOutcome> {
@@ -650,9 +875,8 @@ impl CryptoHal for BinderCryptoHal {
             .ok_or_else(|| anyhow::anyhow!("设备未提供 IWeaver 服务"))?;
         let req = encode_weaver_read(self.binder.domain_header, slot_id, key);
         let reply = self.binder.transact(handle, TXN_WEAVER_READ, &req.data)?;
-        let mut r = ParcelReader::new(&reply);
+        let mut r = ParcelReader::new(&reply.data);
         r.read_status()?;
-        // WeaverReadResponse: [1][size][status: i32][timeout: i64][value: byte[]]
         let non_null = r.read_i32()?;
         ensure!(non_null == 1, "Weaver read 返回空响应");
         let _sz = r.read_i32()?;
@@ -661,8 +885,12 @@ impl CryptoHal for BinderCryptoHal {
         let val = r.read_byte_array()?;
         match status {
             0 => Ok(WeaverReadOutcome::Ok(Zeroizing::new(val))),
-            2 => Ok(WeaverReadOutcome::IncorrectKey { throttle_ms: timeout_ms }),
-            3 => Ok(WeaverReadOutcome::Throttled { throttle_ms: timeout_ms }),
+            2 => Ok(WeaverReadOutcome::IncorrectKey {
+                throttle_ms: timeout_ms,
+            }),
+            3 => Ok(WeaverReadOutcome::Throttled {
+                throttle_ms: timeout_ms,
+            }),
             other => bail!("Weaver 返回未知状态码: {other}"),
         }
     }
@@ -684,7 +912,7 @@ impl CryptoHal for BinderCryptoHal {
         p.write_byte_array(enrolled_handle);
         p.write_byte_array(provided_password);
         let reply = self.binder.transact(handle, TXN_GATEKEEPER_VERIFY, &p.data)?;
-        let mut r = ParcelReader::new(&reply);
+        let mut r = ParcelReader::new(&reply.data);
         r.read_status()?;
         let non_null = r.read_i32()?;
         ensure!(non_null == 1, "Gatekeeper verify 返回空响应");
@@ -694,7 +922,9 @@ impl CryptoHal for BinderCryptoHal {
         let hat = r.read_byte_array()?;
         match status {
             0 | 2 => Ok(GatekeeperVerifyOutcome::Ok { auth_token: hat }),
-            1 => Ok(GatekeeperVerifyOutcome::Retry { throttle_ms: timeout_ms }),
+            1 => Ok(GatekeeperVerifyOutcome::Retry {
+                throttle_ms: timeout_ms,
+            }),
             other => Ok(GatekeeperVerifyOutcome::Error(format!("status={other}"))),
         }
     }
@@ -712,33 +942,68 @@ mod tests {
         assert_eq!(size_of::<FlatBinderObject>(), 24);
         assert_eq!(BINDER_WRITE_READ, 0xC030_6201);
         assert_eq!(BC_TRANSACTION, 0x4040_6300);
+        assert_eq!(BC_ACQUIRE, 0x4004_6305);
+        assert_eq!(BC_RELEASE, 0x4004_6306);
     }
 
     #[test]
-    fn aidl_parcel_encoding_and_decoding_roundtrip() -> Result<()> {
-        let mut w = ParcelWriter::new();
-        w.write_i32(0); // EX_NONE
-        w.write_utf16_str(IFACE_KEYMINT);
-        w.write_byte_array(&[0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
-        assert_eq!(w.data.len() % 4, 0);
+    fn extract_handles_from_kernel_offsets_ignores_stability_prefix() {
+        let mut buf = vec![0u8; 40];
+        // Simulate 4-byte status + 4-byte stability word before flat_binder_object at offset 8
+        let fbo = FlatBinderObject {
+            hdr_type: BINDER_TYPE_HANDLE,
+            flags: 0x7f,
+            handle_or_binder: 17,
+            cookie: 0,
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &fbo as *const FlatBinderObject as *const u8,
+                buf.as_mut_ptr().add(8),
+                size_of::<FlatBinderObject>(),
+            );
+        }
+        assert_eq!(extract_handles_from_offsets(&buf, &[8]), vec![17]);
+    }
 
-        let mut r = ParcelReader::new(&w.data);
-        r.read_status()?;
-        assert_eq!(r.read_utf16_str()?, IFACE_KEYMINT);
-        assert_eq!(r.read_byte_array()?, vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
+    #[test]
+    fn aidl_parcel_status_hat_and_upgrade_key_encoding() -> Result<()> {
+        // Test ServiceSpecificException (-62 KEY_REQUIRES_UPGRADE) decoding
+        let mut err_p = ParcelWriter::new();
+        err_p.write_i32(-8);
+        err_p.write_utf16_str("key requires upgrade");
+        err_p.write_i32(0); // header len
+        err_p.write_i32(KM_ERROR_KEY_REQUIRES_UPGRADE);
+        let mut r = ParcelReader::new(&err_p.data);
+        assert_eq!(
+            r.read_aidl_status()?,
+            AidlStatus::ServiceSpecific {
+                code: KM_ERROR_KEY_REQUIRES_UPGRADE,
+                message: "key requires upgrade".into(),
+            }
+        );
 
+        // Test 6-field HardwareAuthToken + upgradeKey parcel alignment
+        let hat = HardwareAuthToken {
+            challenge: 123,
+            user_id: 456,
+            authenticator_id: 789,
+            authenticator_type: 1,
+            timestamp_ms: 999_000,
+            mac: [0xAB; 32],
+        };
         let km_req = encode_keymint_begin_decrypt(
             BINDER_HEADER_SYSTEM,
             b"blob",
             Some(b"appid"),
             &[0x11; 12],
-            None,
+            Some(&hat),
         );
         assert_eq!(km_req.data.len() % 4, 0);
-        assert!(km_req.data.len() > 120);
+        assert!(km_req.data.len() > 200);
 
-        let wv_req = encode_weaver_read(BINDER_HEADER_SYSTEM, 3, &[0x22; 16]);
-        assert_eq!(wv_req.data.len() % 4, 0);
+        let upg = encode_keymint_upgrade_key(BINDER_HEADER_SYSTEM, b"oldblob", Some(b"appid"));
+        assert_eq!(upg.data.len() % 4, 0);
         Ok(())
     }
 }

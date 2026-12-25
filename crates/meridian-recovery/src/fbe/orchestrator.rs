@@ -1,17 +1,17 @@
 //! Asynchronous FBEv2 decryption orchestrator & lifecycle manager.
 //!
-//! Runs off the 120Hz UI thread (mirroring `wifi.rs`):
-//! 1. Probes `/data` + `fstab` + `/metadata` at boot.
-//! 2. Unlocks `dm-default-key` metadata encryption & mounts `/data` if needed.
-//! 3. Installs DE fscrypt key, inspects `locksettings.db` + `spblob/`.
-//! 4. Silently auto-unlocks CE if no screen lock is set, or transitions to
-//!    `FbeState::LockedNeedsCredential` for `Page::Decrypt`.
-//! 5. On successful unlock, binds `/sdcard`, marks UI dirty, and tears down ephemeral HALs.
+//! Runs completely off the 120Hz UI thread (mirroring `wifi.rs`):
+//! - Probes `/data` + `fstab` + `/metadata` at boot.
+//! - Unlocks `dm-default-key` metadata encryption & mounts `/data` if needed.
+//! - Loads DE keys across user 0 & auxiliary spaces (Dual Apps / Private Space / Secure Folder).
+//! - Silently auto-unlocks CE if no lockscreen credential is set, or prompts via `Page::Decrypt`.
+//! - Processes credentials asynchronously (`0ms` UI stall) with Android 10–17 multi-variant CE
+//!   key derivation, binds `/sdcard`, and tears down ephemeral HALs + APEX mounts immediately.
 
 use anyhow::{bail, Result};
 use meridian_core::fbe::fstab::DataCryptoConfig;
 use meridian_core::fbe::hal::{
-    decrypt_vold_key, unwrap_ce_secret_with_hal, CryptoHal, SpUnlockContext,
+    decrypt_vold_key, unwrap_ce_secret_candidates_with_hal, CryptoHal, SpUnlockContext,
 };
 use meridian_core::fbe::keyblob::VoldKeyBlob;
 use meridian_core::fbe::spblob::{PwdMetadata, SpBlob};
@@ -19,7 +19,7 @@ use meridian_core::fbe::sqlite_ro::{read_keystore2_blob, read_locksettings_db};
 use meridian_core::fbe::{CredentialType, FbeState, UnlockPrompt, UnlockResult, UserCredential};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -29,14 +29,16 @@ use crate::fbe::dm_default_key::{
     map_userdata_default_key, unmap_userdata_default_key, DefaultKeyTargetSpec,
 };
 use crate::fbe::fscrypt::{add_encryption_key, is_data_ce_unlocked};
-use crate::fbe::hal_runner::{discover_data_crypto_config, EphemeralHalSession};
+use crate::fbe::hal_runner::{
+    collect_diagnostic_snapshot, discover_data_crypto_config, EphemeralHalSession,
+};
 use crate::lp_dm;
 
 enum FbeCmd {
     Probe,
     Submit {
         cred: UserCredential,
-        reply: mpsc::Sender<UnlockResult>,
+        reply: Option<mpsc::Sender<UnlockResult>>,
     },
     Teardown {
         unmap_userdata: bool,
@@ -49,6 +51,8 @@ struct FbeWorker {
     tx: mpsc::Sender<FbeCmd>,
     ui_dirty: Arc<AtomicBool>,
     just_unlocked: Arc<AtomicBool>,
+    verifying: Arc<AtomicBool>,
+    pending_result: Arc<Mutex<Option<UnlockResult>>>,
 }
 
 static WORKER: OnceLock<FbeWorker> = OnceLock::new();
@@ -85,6 +89,7 @@ pub fn current_state() -> FbeState {
         })
 }
 
+/// Synchronous credential submission (used by tests / CLI helpers).
 pub fn submit_credential(cred: UserCredential) -> UnlockResult {
     let worker = ensure_worker();
     let (reply_tx, reply_rx) = mpsc::channel();
@@ -92,7 +97,7 @@ pub fn submit_credential(cred: UserCredential) -> UnlockResult {
         .tx
         .send(FbeCmd::Submit {
             cred,
-            reply: reply_tx,
+            reply: Some(reply_tx),
         })
         .is_err()
     {
@@ -101,6 +106,31 @@ pub fn submit_credential(cred: UserCredential) -> UnlockResult {
     reply_rx
         .recv_timeout(Duration::from_secs(30))
         .unwrap_or_else(|_| UnlockResult::Error("验证超时，请重试".into()))
+}
+
+/// Non-blocking credential submission for 120Hz UI (returns immediately; result arrives
+/// via `take_unlock_result()` once `take_ui_dirty()` fires).
+pub fn submit_credential_async(cred: UserCredential) {
+    let worker = ensure_worker();
+    worker.verifying.store(true, Ordering::Relaxed);
+    if let Ok(mut g) = worker.pending_result.lock() {
+        *g = None;
+    }
+    let _ = worker.tx.send(FbeCmd::Submit { cred, reply: None });
+    worker.ui_dirty.store(true, Ordering::Relaxed);
+}
+
+pub fn is_verifying() -> bool {
+    WORKER
+        .get()
+        .map(|w| w.verifying.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+pub fn take_unlock_result() -> Option<UnlockResult> {
+    WORKER
+        .get()
+        .and_then(|w| w.pending_result.lock().ok().and_then(|mut g| g.take()))
 }
 
 pub fn take_ui_dirty() -> bool {
@@ -117,7 +147,19 @@ pub fn take_just_unlocked() -> bool {
         .unwrap_or(false)
 }
 
-/// Tear down temporary HAL daemons and remove `dm-default-key` userdata mapping before Fastbootd.
+/// Build a full diagnostic snapshot for `export_logs()` / ADB debugging.
+pub fn diagnostic_report() -> String {
+    let mut s = collect_diagnostic_snapshot();
+    s.push_str(&format!(
+        "fbe_state: {:?}\nce_unlocked: {}\nverifying: {}\n",
+        current_state(),
+        is_data_ce_unlocked(),
+        is_verifying()
+    ));
+    s
+}
+
+/// Tear down temporary HAL daemons, APEX mounts, and `dm-default-key` userdata mapping before Fastbootd.
 pub fn teardown_for_fastbootd() {
     if let Some(w) = WORKER.get() {
         let (tx, rx) = mpsc::channel();
@@ -131,7 +173,7 @@ pub fn teardown_for_fastbootd() {
     }
 }
 
-/// Tear down temporary HAL daemons cleanly before reboot/poweroff.
+/// Tear down temporary HAL daemons & APEX mounts cleanly before reboot/poweroff.
 pub fn teardown_for_reboot() {
     if let Some(w) = WORKER.get() {
         let (tx, rx) = mpsc::channel();
@@ -153,11 +195,15 @@ fn ensure_worker() -> &'static FbeWorker {
         let state = Arc::new(Mutex::new(initial));
         let ui_dirty = Arc::new(AtomicBool::new(false));
         let just_unlocked = Arc::new(AtomicBool::new(false));
+        let verifying = Arc::new(AtomicBool::new(false));
+        let pending_result = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel::<FbeCmd>();
 
         let state_bg = Arc::clone(&state);
         let dirty_bg = Arc::clone(&ui_dirty);
         let unlocked_bg = Arc::clone(&just_unlocked);
+        let verifying_bg = Arc::clone(&verifying);
+        let result_bg = Arc::clone(&pending_result);
 
         std::thread::spawn(move || {
             let mut active_hal: Option<EphemeralHalSession> = None;
@@ -171,7 +217,6 @@ fn ensure_worker() -> &'static FbeWorker {
                         let is_now_unlocked = next.is_unlocked();
                         if is_now_unlocked {
                             bind_sdcard_if_ready();
-                            // Ephemeral HAL policy: release HALs immediately once CE is unlocked!
                             if let Some(mut h) = active_hal.take() {
                                 h.teardown();
                             }
@@ -183,6 +228,7 @@ fn ensure_worker() -> &'static FbeWorker {
                         dirty_bg.store(true, Ordering::Relaxed);
                     }
                     FbeCmd::Submit { cred, reply } => {
+                        verifying_bg.store(true, Ordering::Relaxed);
                         let res = run_unlock_step(
                             &mut active_hal,
                             cached_cfg.as_ref(),
@@ -198,7 +244,6 @@ fn ensure_worker() -> &'static FbeWorker {
                                 *g = FbeState::Unlocked;
                             }
                             unlocked_bg.store(true, Ordering::Relaxed);
-                            dirty_bg.store(true, Ordering::Relaxed);
                         } else if let UnlockResult::WrongCredential { throttle_ms, .. }
                         | UnlockResult::Throttled { throttle_ms } = &res
                         {
@@ -208,9 +253,14 @@ fn ensure_worker() -> &'static FbeWorker {
                                     p.throttle_remaining_ms = *throttle_ms;
                                 }
                             }
-                            dirty_bg.store(true, Ordering::Relaxed);
                         }
-                        let _ = reply.send(res);
+                        verifying_bg.store(false, Ordering::Relaxed);
+                        if let Some(ch) = reply {
+                            let _ = ch.send(res);
+                        } else if let Ok(mut g) = result_bg.lock() {
+                            *g = Some(res);
+                        }
+                        dirty_bg.store(true, Ordering::Relaxed);
                     }
                     FbeCmd::Teardown {
                         unmap_userdata,
@@ -233,6 +283,8 @@ fn ensure_worker() -> &'static FbeWorker {
             tx,
             ui_dirty,
             just_unlocked,
+            verifying,
+            pending_result,
         }
     })
 }
@@ -294,7 +346,6 @@ fn mount_data_block(dev: &str, cfg: &DataCryptoConfig) -> Result<()> {
             fbe_log(&format!("mounted {dev} ({fst}, {opt_str}) -> /data"));
             return Ok(());
         }
-        // Retry without inlinecrypt in case kernel build lacks option on ext4/f2fs
         if Command::new("mount")
             .args(["-t", fst, dev, "/data"])
             .status()
@@ -337,12 +388,30 @@ fn install_key_dir(
     add_encryption_key(Path::new("/data"), &to_install)
 }
 
+/// Collect `/data/unencrypted/key` + all user DE key directories (`/data/misc/vold/user_keys/de/*`),
+/// putting user `0` first while also unlocking Dual Apps / Private Space / Secure Folder DE dirs.
+fn collect_all_de_key_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/data/unencrypted/key"),
+        PathBuf::from("/data/misc/vold/user_keys/de/0"),
+    ];
+    if let Ok(rd) = fs::read_dir("/data/misc/vold/user_keys/de") {
+        let mut extras: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.file_name().and_then(|s| s.to_str()) != Some("0"))
+            .collect();
+        extras.sort();
+        dirs.extend(extras);
+    }
+    dirs
+}
+
 fn run_probe_step(
     active_hal: &mut Option<EphemeralHalSession>,
     cached_cfg: &mut Option<DataCryptoConfig>,
     cached_handle: &mut u64,
 ) -> FbeState {
-    // Fast path: already mounted and verified CE-unlocked (unencrypted/DFE or previously unlocked)
     if is_data_ce_unlocked() {
         fbe_log("probe: /data already mounted and CE-unlocked");
         return FbeState::Unlocked;
@@ -376,7 +445,6 @@ fn run_probe_step(
 
     mount_metadata_if_needed(&cfg);
 
-    // Start ephemeral HALs (KeyMint / Weaver / Gatekeeper) from super
     if active_hal.is_none() {
         match EphemeralHalSession::start() {
             Ok(sess) => *active_hal = Some(sess),
@@ -431,15 +499,16 @@ fn run_probe_step(
         }
     }
 
-    // 2. Install Device-Encrypted (DE) keys
+    // 2. Install Device-Encrypted (DE) keys across user 0 and auxiliary spaces
     let wrapped = cfg.uses_wrapped_keys();
-    for de_dir in [
-        Path::new("/data/unencrypted/key"),
-        Path::new("/data/misc/vold/user_keys/de/0"),
-    ] {
+    for de_dir in collect_all_de_key_dirs() {
         if de_dir.join("encrypted_key").is_file() {
-            match install_key_dir(&mut hal, de_dir, b"", wrapped) {
-                Ok(id) => fbe_log(&format!("installed DE key from {} (id={:02x?})", de_dir.display(), &id[..4])),
+            match install_key_dir(&mut hal, &de_dir, b"", wrapped) {
+                Ok(id) => fbe_log(&format!(
+                    "installed DE key from {} (id={:02x?})",
+                    de_dir.display(),
+                    &id[..4]
+                )),
                 Err(e) => fbe_log(&format!("warn: DE key {} failed: {e}", de_dir.display())),
             }
         }
@@ -451,10 +520,7 @@ fn run_probe_step(
 
     // 3. Read locksettings.db + spblob directory to determine credential type
     let ls_info = read_locksettings_db(Path::new("/data/system/locksettings.db"), 0).ok();
-    let handle = ls_info
-        .as_ref()
-        .and_then(|i| i.sp_handle)
-        .unwrap_or(0);
+    let handle = ls_info.as_ref().and_then(|i| i.sp_handle).unwrap_or(0);
     *cached_handle = handle;
 
     let cred_type = ls_info
@@ -478,7 +544,17 @@ fn run_probe_step(
     let enc_summary = format!(
         "{} · {}",
         cfg.summary(),
-        if uses_weaver { "Weaver" } else if hal.has_gatekeeper() { "Gatekeeper" } else { "KeyMint" }
+        if uses_weaver {
+            if hal.has_strongbox() {
+                "StrongBox / Weaver"
+            } else {
+                "Weaver"
+            }
+        } else if hal.has_gatekeeper() {
+            "Gatekeeper"
+        } else {
+            "KeyMint"
+        }
     );
 
     FbeState::LockedNeedsCredential(UnlockPrompt {
@@ -528,6 +604,19 @@ fn unlock_ce_with_connected_hal(
     handle: u64,
     cred: &UserCredential,
 ) -> UnlockResult {
+    let ce_dir = Path::new("/data/misc/vold/user_keys/ce/0/current");
+    let wrapped = cfg.uses_wrapped_keys();
+
+    // Fast check: if user 0 has no lockscreen and CE key is stored with `nopassword`, try directly
+    if matches!(cred, UserCredential::None)
+        && fs::read_to_string(ce_dir.join("stretching"))
+            .is_ok_and(|s| s.trim() == "nopassword")
+    {
+        if install_key_dir(hal, ce_dir, b"", wrapped).is_ok() && is_data_ce_unlocked() {
+            return UnlockResult::Success;
+        }
+    }
+
     let sp_dir = Path::new("/data/system_de/0/spblob");
     let hex_handle = format!("{handle:016x}");
     let sp_raw = match fs::read(sp_dir.join(format!("{hex_handle}.spblob"))) {
@@ -568,20 +657,28 @@ fn unlock_ce_with_connected_hal(
         ks_key_blob: &ks_entry.blob,
     };
 
-    let ce_secret = match unwrap_ce_secret_with_hal(hal, &ctx, cred) {
-        Ok(s) => s,
+    let candidates = match unwrap_ce_secret_candidates_with_hal(hal, &ctx, cred) {
+        Ok(c) => c,
         Err(unlock_err) => return unlock_err,
     };
 
-    let ce_dir = Path::new("/data/misc/vold/user_keys/ce/0/current");
-    let wrapped = cfg.uses_wrapped_keys();
-    if let Err(e) = install_key_dir(hal, ce_dir, &ce_secret[..], wrapped) {
-        return UnlockResult::Error(format!("CE 密钥安装至内核失败: {e}"));
+    let mut last_err = anyhow::anyhow!("未尝试任何 CE 密钥候选");
+    for (idx, secret) in candidates.iter().enumerate() {
+        match install_key_dir(hal, ce_dir, secret, wrapped) {
+            Ok(id) => {
+                fbe_log(&format!(
+                    "installed CE key (variant #{idx}, id={:02x?})",
+                    &id[..4]
+                ));
+                if is_data_ce_unlocked() {
+                    return UnlockResult::Success;
+                }
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
     }
 
-    if is_data_ce_unlocked() {
-        UnlockResult::Success
-    } else {
-        UnlockResult::Error("CE 密钥已安装，但内核 fscrypt 校验未通过".into())
-    }
+    UnlockResult::Error(format!("CE 密钥解封失败: {last_err}"))
 }

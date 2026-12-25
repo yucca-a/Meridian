@@ -730,6 +730,8 @@ impl PlatformBackend for AndroidBackend {
         if let Ok(ml) = std::fs::read_to_string("/tmp/meridian.log") {
             content.push_str(&ml);
         }
+        content.push_str("\n");
+        content.push_str(&fbe::diagnostic_report());
         content.push_str("\n=== DMESG ===\n");
         if let Ok(out) = Command::new("dmesg").output() {
             content.push_str(&String::from_utf8_lossy(&out.stdout));
@@ -1316,6 +1318,30 @@ impl PlatformBackend for AndroidBackend {
         let st = fbe::retry_probe();
         Self::refresh_dynamic_fields(&mut self.cached_info.borrow_mut().0);
         st
+    }
+
+    fn submit_fbe_credential_async(
+        &mut self,
+        cred: &meridian_core::fbe::UserCredential,
+    ) -> Option<meridian_core::fbe::UnlockResult> {
+        fbe::submit_credential_async(cred.clone());
+        None
+    }
+
+    fn take_fbe_unlock_result(&mut self) -> Option<meridian_core::fbe::UnlockResult> {
+        let res = fbe::take_unlock_result();
+        if matches!(res, Some(meridian_core::fbe::UnlockResult::Success)) {
+            Self::refresh_dynamic_fields(&mut self.cached_info.borrow_mut().0);
+        }
+        res
+    }
+
+    fn fbe_verifying(&self) -> bool {
+        fbe::is_verifying()
+    }
+
+    fn fbe_diagnostic_report(&self) -> String {
+        fbe::diagnostic_report()
     }
 }
 
@@ -2998,6 +3024,7 @@ fn run() -> Result<()> {
             dirty = true;
         }
         if fbe::take_ui_dirty() {
+            app.poll_fbe_unlock_result(&mut backend);
             if fbe::orchestrator::take_just_unlocked() {
                 load_persisted_settings(&mut app, &mut backend);
                 app.invalidate_caches();

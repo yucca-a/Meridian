@@ -335,5 +335,13 @@ fn main() -> anyhow::Result<()> {
         app.decrypt.error_msg = Some("密码错误，请重试".into());
         app.decrypt.throttle_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(28));
     })?;
+    render_variants(&out_dir, "43-decrypt-verifying", &fonts, &backend, |app| {
+        app.page = Page::Decrypt;
+        app.decrypt.mode = meridian_core::fbe::CredentialType::Pin { expected_len: Some(6) };
+        app.decrypt.summary = "FBEv2 (ICE wrappedkey) · StrongBox / Weaver".into();
+        app.decrypt.input = "258080".into();
+        app.decrypt.verifying = true;
+        app.decrypt.verify_spin_phase = 1.2;
+    })?;
     Ok(())
 }

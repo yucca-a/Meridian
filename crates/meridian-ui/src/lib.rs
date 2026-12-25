@@ -2040,18 +2040,12 @@ impl App {
         }
     }
 
-    fn submit_decrypt_credential(&mut self, backend: &mut dyn PlatformBackend) {
-        if self.decrypt.is_throttled() {
-            return;
-        }
-        let Some(cred) = self.decrypt.build_credential() else {
-            self.decrypt.trigger_error("请输入完整的锁屏凭据".into(), 0);
-            if self.haptic_enabled {
-                backend.vibrate(self.haptic_pct.min(60).max(28), 20);
-            }
-            return;
-        };
-        let res = backend.submit_fbe_credential(&cred);
+    fn apply_decrypt_result(
+        &mut self,
+        res: meridian_core::fbe::UnlockResult,
+        backend: &mut dyn PlatformBackend,
+    ) {
+        self.decrypt.verifying = false;
         match res {
             meridian_core::fbe::UnlockResult::Success => {
                 self.decrypt.clear_secret();
@@ -2090,6 +2084,34 @@ impl App {
                     backend.vibrate(self.haptic_pct.min(70).max(30), 24);
                 }
             }
+        }
+    }
+
+    pub fn poll_fbe_unlock_result(&mut self, backend: &mut dyn PlatformBackend) {
+        if let Some(res) = backend.take_fbe_unlock_result() {
+            self.apply_decrypt_result(res, backend);
+        } else {
+            self.decrypt.verifying = backend.fbe_verifying();
+        }
+    }
+
+    fn submit_decrypt_credential(&mut self, backend: &mut dyn PlatformBackend) {
+        if self.decrypt.is_throttled() || self.decrypt.verifying {
+            return;
+        }
+        let Some(cred) = self.decrypt.build_credential() else {
+            self.decrypt.trigger_error("请输入完整的锁屏凭据".into(), 0);
+            if self.haptic_enabled {
+                backend.vibrate(self.haptic_pct.min(60).max(28), 20);
+            }
+            return;
+        };
+        if let Some(immediate_res) = backend.submit_fbe_credential_async(&cred) {
+            self.apply_decrypt_result(immediate_res, backend);
+        } else {
+            // Real-device async path: keep 120Hz UI responsive with verifying animation
+            self.decrypt.verifying = true;
+            self.decrypt.error_msg = None;
         }
     }
 
@@ -2379,6 +2401,12 @@ impl App {
         if cmd == "pwd" {
             let cwd = self.term_cwd.display().to_string();
             self.push_term_line(cwd);
+            return;
+        }
+        if cmd == "fbe-diag" {
+            for line in backend.fbe_diagnostic_report().lines() {
+                self.push_term_line(line.to_string());
+            }
             return;
         }
         if self.async_shell {
@@ -2773,7 +2801,9 @@ impl App {
         let wifi_spinning = self.page == Page::Wifi && (self.wifi_is_busy || self.wifi_ptr_pull > 0.01);
         let flash_indeterminate = self.page == Page::FlashConsole && self.flash_running && self.flash_progress.is_none();
         let decrypt_anim = self.page == Page::Decrypt
-            && (self.decrypt.shake_phase > 0.005 || self.decrypt.is_throttled());
+            && (self.decrypt.shake_phase > 0.005
+                || self.decrypt.verifying
+                || self.decrypt.is_throttled());
         qp_moving || lock_moving || edge_moving || scroll_moving || page_moving || wifi_spinning || flash_indeterminate || decrypt_anim || self.page == Page::Splash
     }
 
@@ -2870,8 +2900,13 @@ impl App {
             changed = true;
         }
 
-        // Decrypt page error shake decay + throttle countdown expiry refresh
+        // Decrypt page error shake decay, async verifying pulse & throttle countdown refresh
         if self.page == Page::Decrypt {
+            if self.decrypt.verifying {
+                self.decrypt.verify_spin_phase =
+                    (self.decrypt.verify_spin_phase + dt * 5.0) % std::f32::consts::TAU;
+                changed = true;
+            }
             if self.decrypt.shake_phase > 0.005 {
                 self.decrypt.shake_phase = (self.decrypt.shake_phase - dt / 0.36).max(0.0);
                 changed = true;
@@ -7964,5 +7999,9 @@ mod tests {
         assert_eq!(app.page, Page::Home);
         app.execute_action(Action::OpenDecryptPage, &mut b);
         assert_eq!(app.page, Page::Decrypt);
+
+        // Built-in terminal `fbe-diag` outputs FBE diagnostic summary without touching shell
+        app.exec_terminal_command("fbe-diag", &mut b);
+        assert!(app.term_lines.iter().any(|l| l.contains("FBE State")));
     }
 }

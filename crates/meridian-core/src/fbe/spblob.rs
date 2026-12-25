@@ -37,6 +37,46 @@ pub const PERSONALIZATION_SP_KEY: &[u8] = b"synthetic_password_key";
 pub const PERSONALIZATION_CONTEXT: &[u8] = b"android-synthetic-password-personalization-context";
 pub const DEFAULT_PASSWORD: &[u8] = b"default-password";
 
+/// Decoded AOSP `HardwareAuthToken` (`android.hardware.security.keymint.HardwareAuthToken`)
+/// unpacked from Gatekeeper's 69-byte `hw_auth_token_t` wire struct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareAuthToken {
+    pub challenge: i64,
+    pub user_id: i64,
+    pub authenticator_id: i64,
+    pub authenticator_type: i32,
+    pub timestamp_ms: i64,
+    pub mac: [u8; 32],
+}
+
+impl HardwareAuthToken {
+    /// Decode 69-byte AOSP `hw_auth_token_t`:
+    /// `version(1) | challenge(8 LE) | user_id(8 LE) | authenticator_id(8 LE) | authenticator_type(4 BE) | timestamp(8 BE) | hmac(32)`.
+    pub fn from_gatekeeper_bytes(raw: &[u8]) -> Result<Self> {
+        ensure!(
+            raw.len() == 69,
+            "hw_auth_token_t 长度应为 69 字节，实际 {} 字节",
+            raw.len()
+        );
+        ensure!(raw[0] == 0, "不支持的 hw_auth_token_t 版本: {}", raw[0]);
+        let challenge = i64::from_le_bytes(raw[1..9].try_into().unwrap());
+        let user_id = i64::from_le_bytes(raw[9..17].try_into().unwrap());
+        let authenticator_id = i64::from_le_bytes(raw[17..25].try_into().unwrap());
+        let authenticator_type = u32::from_be_bytes(raw[25..29].try_into().unwrap()) as i32;
+        let timestamp_ms = u64::from_be_bytes(raw[29..37].try_into().unwrap()) as i64;
+        let mut mac = [0u8; 32];
+        mac.copy_from_slice(&raw[37..69]);
+        Ok(Self {
+            challenge,
+            user_id,
+            authenticator_id,
+            authenticator_type,
+            timestamp_ms,
+            mac,
+        })
+    }
+}
+
 /// Parsed header + payload of `/data/system_de/0/spblob/<handle>.spblob`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpBlob {
@@ -260,9 +300,58 @@ where
 /// Derive the CE storage unlock secret (`fbe-key`) from the unwrapped Synthetic Password.
 ///
 /// Matches AOSP `SyntheticPassword.deriveKeyStorePassword()` / `deriveFbeKey()`:
-/// `personalisedHash("fbe-key", sp)[..32]` (or hex-encoded when legacy string API used).
+/// `personalisedHash("fbe-key", sp)[..32]`.
 pub fn derive_ce_secret(synthetic_password: &[u8]) -> Zeroizing<[u8; 32]> {
     derive_aes256_key(PERSONALIZATION_FBE_KEY, &[synthetic_password])
+}
+
+/// Generate ordered CE unlock secret candidates covering Android 10–17 upgrade paths:
+/// 1. 32-byte raw `personalisedHash("fbe-key", sp)[..32]` (Android 14–17 V3 standard)
+/// 2. 64-byte full SHA-512 `personalisedHash("fbe-key", sp)` (Android 12–13 / OEM variants)
+/// 3. 64-byte lowercase ASCII hex encoding of (1) (legacy `deriveDiskEncryptionKey` string path)
+/// 4. If `sp` is 64-byte ASCII hex, also derive (1) from hex-decoded 32-byte raw SP.
+pub fn derive_ce_secret_candidates(synthetic_password: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let full = personalised_hash(PERSONALIZATION_FBE_KEY, &[synthetic_password]);
+    let raw32 = full[..32].to_vec();
+    let mut hex64 = Vec::with_capacity(64);
+    for &b in &raw32 {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        hex64.push(HEX[(b >> 4) as usize]);
+        hex64.push(HEX[(b & 0x0f) as usize]);
+    }
+
+    let mut out = vec![
+        Zeroizing::new(raw32),
+        Zeroizing::new(full.to_vec()),
+        Zeroizing::new(hex64),
+    ];
+
+    if synthetic_password.len() == 64 && synthetic_password.iter().all(|b| b.is_ascii_hexdigit()) {
+        if let Some(decoded) = decode_hex_bytes(synthetic_password) {
+            let dec_full = personalised_hash(PERSONALIZATION_FBE_KEY, &decoded.as_slice().chunks(decoded.len()).collect::<Vec<_>>());
+            out.push(Zeroizing::new(dec_full[..32].to_vec()));
+        }
+    }
+    out
+}
+
+fn decode_hex_bytes(hex: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Zeroizing::new(Vec::with_capacity(hex.len() / 2));
+    for pair in hex.chunks_exact(2) {
+        out.push((val(pair[0])? << 4) | val(pair[1])?);
+    }
+    Some(out)
 }
 
 /// Compute Linux kernel `fscrypt` policy v2 16-byte key identifier via RFC 5869 HKDF-SHA512.
@@ -357,8 +446,28 @@ mod tests {
 
         // Derive CE secret and fscrypt v2 key identifier
         let ce = derive_ce_secret(&recovered);
+        let cands = derive_ce_secret_candidates(&recovered);
+        assert_eq!(cands.len(), 4); // 64B hex SP triggers all 4 Android 10-17 candidates
+        assert_eq!(cands[0].as_slice(), &ce[..]);
+        assert_eq!(cands[1].len(), 64);
+        assert_eq!(cands[2].len(), 64);
         let key_id = compute_fscrypt_v2_key_id(&ce[..])?;
         assert_ne!(key_id, [0u8; 16]);
+
+        // Decode 69-byte Gatekeeper hw_auth_token_t
+        let mut raw_hat = [0u8; 69];
+        raw_hat[0] = 0;
+        raw_hat[1..9].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        raw_hat[9..17].copy_from_slice(&42u64.to_le_bytes());
+        raw_hat[25..29].copy_from_slice(&1u32.to_be_bytes()); // HW_AUTH_PASSWORD
+        raw_hat[29..37].copy_from_slice(&987654u64.to_be_bytes());
+        raw_hat[37..69].fill(0xEE);
+        let hat = HardwareAuthToken::from_gatekeeper_bytes(&raw_hat)?;
+        assert_eq!(hat.challenge, 0x1122_3344_5566_7788);
+        assert_eq!(hat.user_id, 42);
+        assert_eq!(hat.authenticator_type, 1);
+        assert_eq!(hat.timestamp_ms, 987654);
+        assert_eq!(hat.mac, [0xEEu8; 32]);
         Ok(())
     }
 }

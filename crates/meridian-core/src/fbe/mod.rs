@@ -6,6 +6,7 @@
 
 pub mod fstab;
 pub mod hal;
+pub mod init_rc;
 pub mod keyblob;
 pub mod spblob;
 pub mod sqlite_ro;

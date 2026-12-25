@@ -1,18 +1,24 @@
-//! Skyward-style ephemeral native Android HAL service runner.
+//! Clean-room Skyward-aligned native Android HAL service orchestrator.
 //!
-//! Dynamically mounts read-only partitions from `super` via `lp_dm`, prepares a clean
-//! recovery linker namespace, discovers the device's own TEE / KeyMint / Weaver / Gatekeeper
-//! binaries on `/vendor` & `/system`, starts them only while decryption is in progress, and
-//! deterministically terminates them on `teardown()` / `Drop`.
+//! Dynamically mounts read-only partitions from `super` + essential APEX containers
+//! (`/apex/com.android.runtime`, `vndk`, `i18n`), runs native `/system/bin/linkerconfig`
+//! (with permissive fallback), parses `/vendor/etc/init/*.rc` & VINTF manifests to launch
+//! exact TEE / eSE / KeyMint (TEE + StrongBox) / Weaver / Gatekeeper services with their
+//! real CLI arguments and env vars, and tears everything down cleanly on `teardown()` / `Drop`.
 
 use anyhow::Result;
 use meridian_core::fbe::fstab::{parse_fstab, DataCryptoConfig};
+use meridian_core::fbe::init_rc::{
+    parse_init_rc, parse_vintf_manifest, InitRcService, VintfHalEntry,
+};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::fbe::apex::MountedApexSession;
 use crate::fbe::binder_aidl::BinderCryptoHal;
 use crate::lp_dm;
 
@@ -25,7 +31,7 @@ fn hal_log(msg: &str) {
 
 /// Candidate fstab search paths ordered by priority (vendor/odm real device fstab first).
 pub fn discover_data_crypto_config() -> Option<(PathBuf, DataCryptoConfig)> {
-    let mut dirs = vec![
+    let dirs = [
         PathBuf::from("/vendor/etc"),
         PathBuf::from("/odm/etc"),
         PathBuf::from("/first_stage_ramdisk"),
@@ -33,8 +39,8 @@ pub fn discover_data_crypto_config() -> Option<(PathBuf, DataCryptoConfig)> {
         PathBuf::from("/etc"),
     ];
     let mut files: Vec<PathBuf> = Vec::new();
-    for dir in dirs.drain(..) {
-        if let Ok(rd) = fs::read_dir(&dir) {
+    for dir in &dirs {
+        if let Ok(rd) = fs::read_dir(dir) {
             let mut local: Vec<PathBuf> = rd
                 .flatten()
                 .map(|e| e.path())
@@ -67,10 +73,58 @@ pub fn discover_data_crypto_config() -> Option<(PathBuf, DataCryptoConfig)> {
     fallback
 }
 
-/// Build the permissive recovery linker config so vendor HALs launched out of `/vendor/bin/hw`
-/// resolve both `/vendor/lib64` and `/system/lib64` (including `/system_root/system/lib64`).
+/// Parse all `init.*.rc` service blocks across vendor/odm/system init directories.
+pub fn discover_init_rc_services(dirs: &[&Path]) -> Vec<InitRcService> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rc"))
+            .collect();
+        files.sort();
+        for f in files {
+            if let Ok(txt) = fs::read_to_string(&f) {
+                out.extend(parse_init_rc(&txt));
+            }
+        }
+    }
+    out
+}
+
+/// Parse VINTF manifests from `/vendor/etc/vintf` and `/odm/etc/vintf`.
+pub fn discover_vintf_hals() -> Vec<VintfHalEntry> {
+    let mut files = vec![
+        PathBuf::from("/vendor/etc/vintf/manifest.xml"),
+        PathBuf::from("/odm/etc/vintf/manifest.xml"),
+    ];
+    for dir in ["/vendor/etc/vintf/manifest", "/odm/etc/vintf/manifest"] {
+        if let Ok(rd) = fs::read_dir(dir) {
+            let mut local: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("xml"))
+                .collect();
+            local.sort();
+            files.extend(local);
+        }
+    }
+    let mut out = Vec::new();
+    for f in files {
+        if let Ok(xml) = fs::read_to_string(&f) {
+            out.extend(parse_vintf_manifest(&xml));
+        }
+    }
+    out
+}
+
+/// Build the permissive recovery linker config fallback when native `/system/bin/linkerconfig`
+/// cannot run.
 pub fn build_recovery_ld_config() -> String {
-    let mut paths = vec![
+    let paths = [
         "/system/lib64",
         "/system/lib64/bootstrap",
         "/system_root/system/lib64",
@@ -80,9 +134,8 @@ pub fn build_recovery_ld_config() -> String {
         "/vendor/lib64/hw",
         "/odm/lib64",
         "/apex/com.android.runtime/lib64/bionic",
-    ];
-    paths.dedup();
-    let joined = paths.join(":");
+    ]
+    .join(":");
     format!(
         "dir.recovery = /system/bin\n\
          dir.vendor = /vendor/bin\n\
@@ -90,34 +143,48 @@ pub fn build_recovery_ld_config() -> String {
          [recovery]\n\
          additional.namespaces = system\n\
          namespace.default.isolated = false\n\
-         namespace.default.search.paths = {joined}\n\
+         namespace.default.search.paths = {paths}\n\
          namespace.default.permitted.paths = /system:/system_root:/system_ext:/vendor:/odm:/apex\n\
          [vendor]\n\
          namespace.default.isolated = false\n\
-         namespace.default.search.paths = {joined}\n\
+         namespace.default.search.paths = {paths}\n\
          namespace.default.permitted.paths = /system:/system_root:/system_ext:/vendor:/odm:/apex\n\
          [odm]\n\
          namespace.default.isolated = false\n\
-         namespace.default.search.paths = {joined}\n\
+         namespace.default.search.paths = {paths}\n\
          namespace.default.permitted.paths = /system:/system_root:/system_ext:/vendor:/odm:/apex\n"
     )
 }
 
-/// Build `LD_LIBRARY_PATH` matching all mounted native partitions.
+/// Build `LD_LIBRARY_PATH` including dynamically mounted VNDK/runtime APEX directories.
 pub fn recovery_ld_library_path() -> String {
-    [
-        "/vendor/lib64",
-        "/vendor/lib64/hw",
-        "/odm/lib64",
-        "/system/lib64",
-        "/system_root/system/lib64",
-        "/system_ext/lib64",
-        "/apex/com.android.runtime/lib64/bionic",
-    ]
-    .join(":")
+    let mut dirs = vec![
+        "/vendor/lib64".to_string(),
+        "/vendor/lib64/hw".to_string(),
+        "/odm/lib64".to_string(),
+        "/system/lib64".to_string(),
+        "/system_root/system/lib64".to_string(),
+        "/system_ext/lib64".to_string(),
+        "/apex/com.android.runtime/lib64/bionic".to_string(),
+    ];
+    if let Ok(rd) = fs::read_dir("/apex") {
+        let mut extra: Vec<String> = rd
+            .flatten()
+            .map(|e| e.path().join("lib64"))
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        extra.sort();
+        for p in extra {
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs.join(":")
 }
 
-/// Match candidate HAL executables in `/vendor/bin/hw`, `/odm/bin/hw`, `/system/bin/hw`.
+/// Fallback filename-pattern HAL binary scanner (used only if `init/*.rc` lacks declarations).
 pub fn find_hal_binaries(dirs: &[&Path], patterns: &[&str]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for dir in dirs {
@@ -142,8 +209,94 @@ pub fn find_hal_binaries(dirs: &[&Path], patterns: &[&str]) -> Vec<PathBuf> {
     found
 }
 
-/// Manages temporary native Android HAL processes during FBEv2 decryption.
+/// Resolve an Android RC path (e.g. `/system/bin/...`) to an existing path in Recovery
+/// (checking `/system_root/system/...` if `/system/...` is not populated).
+fn resolve_service_binary(rc_bin: &str) -> Option<PathBuf> {
+    let p = Path::new(rc_bin);
+    if p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    if let Some(rest) = rc_bin.strip_prefix("/system/") {
+        let alt = PathBuf::from(format!("/system_root/system/{rest}"));
+        if alt.is_file() {
+            return Some(alt);
+        }
+    }
+    None
+}
+
+/// Generate a complete FBEv2 diagnostic report for `/tmp/meridian.log` and `fbe-diag`.
+pub fn collect_diagnostic_snapshot() -> String {
+    let mut out = String::from("=== MERIDIAN FBEv2 DIAGNOSTIC ===\n");
+    match discover_data_crypto_config() {
+        Some((p, cfg)) => {
+            out.push_str(&format!(
+                "fstab: {} -> {} (dev={}, fs={}, inlinecrypt={}, wrapped={})\n",
+                p.display(),
+                cfg.summary(),
+                cfg.userdata_dev,
+                cfg.data_fs_type,
+                cfg.inlinecrypt_mount_opt,
+                cfg.uses_wrapped_keys()
+            ));
+        }
+        None => out.push_str("fstab: <not found>\n"),
+    }
+
+    let dev_nodes: Vec<&str> = [
+        "/dev/binder",
+        "/dev/vndbinder",
+        "/dev/hwbinder",
+        "/dev/device-mapper",
+        "/dev/qseecom",
+        "/dev/smcinvoke",
+        "/dev/tee0",
+        "/dev/nq-nci",
+    ]
+    .into_iter()
+    .filter(|p| Path::new(p).exists())
+    .collect();
+    out.push_str(&format!("dev nodes: {}\n", dev_nodes.join(", ")));
+
+    if let Ok(rd) = fs::read_dir("/apex") {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        out.push_str(&format!("mounted /apex: {}\n", names.join(", ")));
+    }
+
+    let vintf = discover_vintf_hals();
+    let sec_vintf: Vec<String> = vintf
+        .iter()
+        .filter(|h| {
+            let l = h.name.to_ascii_lowercase();
+            l.contains("keymint") || l.contains("keymaster") || l.contains("weaver") || l.contains("gatekeeper")
+        })
+        .map(|h| format!("{}[{}]: {:?}", h.name, h.format, h.fqnames))
+        .collect();
+    out.push_str(&format!("vintf security HALs: {}\n", sec_vintf.join(" ; ")));
+
+    let rc_svcs = discover_init_rc_services(&[
+        Path::new("/vendor/etc/init"),
+        Path::new("/odm/etc/init"),
+    ]);
+    let sec_rc: Vec<String> = rc_svcs
+        .iter()
+        .filter(|s| s.is_keymint() || s.is_weaver() || s.is_gatekeeper() || s.is_tee_or_ese_dep())
+        .map(|s| format!("{} -> {} {:?}", s.name, s.binary, s.args))
+        .collect();
+    out.push_str(&format!("rc security services ({}):\n", sec_rc.len()));
+    for line in sec_rc {
+        out.push_str(&format!("  - {line}\n"));
+    }
+    out
+}
+
+/// Manages temporary APEX mounts + native Android HAL processes during FBEv2 decryption.
 pub struct EphemeralHalSession {
+    apex: MountedApexSession,
     children: Vec<(String, Child)>,
     created_ld_config: bool,
 }
@@ -151,100 +304,152 @@ pub struct EphemeralHalSession {
 impl EphemeralHalSession {
     pub fn empty() -> Self {
         Self {
+            apex: MountedApexSession::empty(),
             children: Vec::new(),
             created_ld_config: false,
         }
     }
 
-    /// Mount read-only `super` partitions, prepare linker environment, sync security patch
-    /// props, and spawn TEE + `servicemanager` + `KeyMint` / `Weaver` / `Gatekeeper`.
+    /// Mount read-only `super` partitions + essential APEXes, configure linkerconfig, sync
+    /// security patch props, and launch Binder managers + TEE/eSE + KeyMint/Weaver/Gatekeeper.
     pub fn start() -> Result<Self> {
         let mut sess = Self::empty();
         let mounted = lp_dm::mount_super_for_hal_reuse();
         hal_log(&format!("mounted super partitions for HAL reuse: {mounted:?}"));
 
-        // Mount /mnt/vendor/persist & /efs read-only if available (required by TEE/StrongBox)
-        for (dev, mp) in [
-            ("/dev/block/by-name/persist", "/mnt/vendor/persist"),
-            ("/dev/block/by-name/efs", "/mnt/vendor/efs"),
-        ] {
-            if Path::new(dev).exists() && !lp_dm::is_mounted(mp) {
-                let _ = lp_dm::mount_ro(dev, mp);
+        // Mount persist / efs / firmware_mnt read-only if present (required by QSEE/StrongBox/eSE)
+        let slot = Command::new("getprop")
+            .arg("ro.boot.slot_suffix")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let mut extra_mounts: Vec<(String, &'static str)> = vec![
+            ("/dev/block/by-name/persist".into(), "/mnt/vendor/persist"),
+            ("/dev/block/by-name/efs".into(), "/mnt/vendor/efs"),
+            ("/dev/block/by-name/modem".into(), "/vendor/firmware_mnt"),
+            ("/dev/block/by-name/apnhlos".into(), "/vendor/firmware_mnt"),
+        ];
+        if !slot.is_empty() {
+            extra_mounts.insert(2, (format!("/dev/block/by-name/modem{slot}"), "/vendor/firmware_mnt"));
+        }
+        for (dev, mp) in extra_mounts {
+            if Path::new(&dev).exists() && !lp_dm::is_mounted(mp) {
+                let _ = lp_dm::mount_ro(&dev, mp);
             }
         }
 
-        // Ensure /linkerconfig/ld.config.txt exists if stock recovery didn't generate one
+        // Mount essential APEX packages (com.android.runtime, vndk, i18n) so linker64 & bionic work
+        sess.apex = MountedApexSession::mount_essential();
+
+        // Ensure /linkerconfig/ld.config.txt: prefer native /system/bin/linkerconfig, else fallback
         let ld_cfg = Path::new("/linkerconfig/ld.config.txt");
         if !ld_cfg.exists() {
             let _ = fs::create_dir_all("/linkerconfig");
-            if fs::write(ld_cfg, build_recovery_ld_config()).is_ok() {
+            let native_lc = resolve_service_binary("/system/bin/linkerconfig");
+            let generated = native_lc.is_some_and(|lc| {
+                Command::new(&lc)
+                    .args(["--target", "/linkerconfig"])
+                    .env("LD_LIBRARY_PATH", recovery_ld_library_path())
+                    .status()
+                    .is_ok_and(|s| s.success())
+                    && ld_cfg.is_file()
+            });
+            if generated {
                 sess.created_ld_config = true;
-                hal_log("generated permissive /linkerconfig/ld.config.txt");
+                hal_log("generated /linkerconfig/ld.config.txt via native linkerconfig");
+            } else if fs::write(ld_cfg, build_recovery_ld_config()).is_ok() {
+                sess.created_ld_config = true;
+                hal_log("generated permissive fallback /linkerconfig/ld.config.txt");
             }
         }
 
         Self::sync_security_patch_props();
 
         let ld_path = recovery_ld_library_path();
+        let mut launched_bins: HashSet<PathBuf> = HashSet::new();
+
+        // 1. Binder managers (servicemanager + optional vndservicemanager / hwservicemanager)
+        for mgr in [
+            "/system/bin/servicemanager",
+            "/system/bin/vndservicemanager",
+            "/system/bin/hwservicemanager",
+        ] {
+            if let Some(bin) = resolve_service_binary(mgr) {
+                let name = bin.file_name().unwrap_or_default().to_string_lossy().to_string();
+                if name == "vndservicemanager" && !Path::new("/dev/vndbinder").exists() {
+                    continue;
+                }
+                if name == "hwservicemanager" && !Path::new("/dev/hwbinder").exists() {
+                    continue;
+                }
+                if !Self::process_running(&name) && launched_bins.insert(bin.clone()) {
+                    sess.spawn_daemon(&bin, &[], &[], &ld_path);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+
+        // 2. Discover exact RC services (preserving real args & setenv!)
+        let rc_services = discover_init_rc_services(&[
+            Path::new("/vendor/etc/init"),
+            Path::new("/odm/etc/init"),
+            Path::new("/system_root/system/etc/init"),
+        ]);
+
+        // 2a. TEE / QSEE / eSE prerequisite daemons first
+        for svc in rc_services.iter().filter(|s| s.is_tee_or_ese_dep()) {
+            if let Some(bin) = resolve_service_binary(&svc.binary) {
+                let cname = bin.file_name().unwrap_or_default().to_string_lossy().to_string();
+                if !Self::process_running(&cname) && launched_bins.insert(bin.clone()) {
+                    sess.spawn_daemon(&bin, &svc.args, &svc.env, &ld_path);
+                }
+            }
+        }
+        // Fallback TEE daemon scan if RC didn't declare any
+        let daemon_dirs = [Path::new("/vendor/bin"), Path::new("/odm/bin")];
+        for bin in find_hal_binaries(
+            &daemon_dirs,
+            &["qseecomd", "ssgtzd", "qteeconnector", "tzdaemon", "teegris", "tee-supplicant"],
+        ) {
+            let cname = bin.file_name().unwrap_or_default().to_string_lossy().to_string();
+            if !Self::process_running(&cname) && launched_bins.insert(bin.clone()) {
+                sess.spawn_daemon(&bin, &[], &[], &ld_path);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(160));
+
+        // 2b. Security HALs from RC (KeyMint TEE + StrongBox, Weaver, Gatekeeper)
+        for svc in rc_services
+            .iter()
+            .filter(|s| s.is_keymint() || s.is_weaver() || s.is_gatekeeper())
+        {
+            if let Some(bin) = resolve_service_binary(&svc.binary) {
+                let cname = bin.file_name().unwrap_or_default().to_string_lossy().to_string();
+                if !Self::process_running(&cname) && launched_bins.insert(bin.clone()) {
+                    sess.spawn_daemon(&bin, &svc.args, &svc.env, &ld_path);
+                }
+            }
+        }
+
+        // Fallback HAL binary scan if RC was empty/missing
         let hal_dirs = [
             Path::new("/vendor/bin/hw"),
             Path::new("/odm/bin/hw"),
             Path::new("/system/bin/hw"),
             Path::new("/system_root/system/bin/hw"),
         ];
-        let daemon_dirs = [
-            Path::new("/vendor/bin"),
-            Path::new("/odm/bin"),
-            Path::new("/system/bin"),
-            Path::new("/system_root/system/bin"),
-        ];
-
-        // 1. Binder servicemanager
-        for sm in [
-            "/system/bin/servicemanager",
-            "/system_root/system/bin/servicemanager",
-        ] {
-            if Path::new(sm).is_file() && !Self::process_running("servicemanager") {
-                sess.spawn_daemon(Path::new(sm), &ld_path);
-                std::thread::sleep(Duration::from_millis(120));
-                break;
-            }
-        }
-
-        // 2. Vendor TEE daemons (Qualcomm QSEE/SMCinoke, Samsung TZ/TEEgris, generic TEE)
-        let tee_bins = find_hal_binaries(
-            &daemon_dirs,
-            &[
-                "qseecomd",
-                "ssgtzd",
-                "qteeconnector",
-                "tzdaemon",
-                "teegris",
-                "mcdrivers",
-                "tee-supplicant",
-            ],
-        );
-        for bin in tee_bins {
-            let name = bin.file_name().unwrap_or_default().to_string_lossy().to_string();
-            if !Self::process_running(&name) {
-                sess.spawn_daemon(&bin, &ld_path);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(150));
-
-        // 3. KeyMint, Weaver, and Gatekeeper AIDL HALs
-        let sec_hals = find_hal_binaries(&hal_dirs, &["keymint", "weaver", "gatekeeper"]);
-        for bin in sec_hals {
-            let name = bin.file_name().unwrap_or_default().to_string_lossy().to_string();
-            if !Self::process_running(&name) {
-                sess.spawn_daemon(&bin, &ld_path);
+        for bin in find_hal_binaries(&hal_dirs, &["keymint", "weaver", "gatekeeper"]) {
+            let cname = bin.file_name().unwrap_or_default().to_string_lossy().to_string();
+            if !Self::process_running(&cname) && launched_bins.insert(bin.clone()) {
+                sess.spawn_daemon(&bin, &[], &[], &ld_path);
             }
         }
 
         Ok(sess)
     }
 
-    /// Wait up to `timeout` for `IKeyMintDevice` to become reachable on `/dev/binder`.
+    /// Wait up to `timeout` for `IKeyMintDevice` to register on `/dev/binder`.
     pub fn wait_for_keymint(&self, timeout: Duration) -> Result<BinderCryptoHal> {
         let deadline = Instant::now() + timeout;
         let mut last_err = anyhow::anyhow!("等待 KeyMint 服务超时");
@@ -252,7 +457,8 @@ impl EphemeralHalSession {
             match BinderCryptoHal::connect() {
                 Ok(hal) => {
                     hal_log(&format!(
-                        "connected KeyMint AIDL (weaver={}, gatekeeper={})",
+                        "connected KeyMint AIDL (strongbox={}, weaver={}, gatekeeper={})",
+                        hal.has_strongbox(),
                         hal.has_weaver(),
                         hal.has_gatekeeper()
                     ));
@@ -267,17 +473,26 @@ impl EphemeralHalSession {
         Err(last_err)
     }
 
-    fn spawn_daemon(&mut self, bin: &Path, ld_path: &str) {
+    fn spawn_daemon(
+        &mut self,
+        bin: &Path,
+        args: &[String],
+        envs: &[(String, String)],
+        ld_path: &str,
+    ) {
         let label = bin.file_name().unwrap_or_default().to_string_lossy().to_string();
-        match Command::new(bin)
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
             .env("LD_LIBRARY_PATH", ld_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        match cmd.spawn() {
             Ok(child) => {
-                hal_log(&format!("spawned {label} (pid={})", child.id()));
+                hal_log(&format!("spawned {label} {:?} (pid={})", args, child.id()));
                 self.children.push((label, child));
             }
             Err(e) => {
@@ -315,6 +530,7 @@ impl EphemeralHalSession {
             "ro.build.version.security_patch",
             "ro.vendor.build.security_patch",
             "ro.build.version.release",
+            "ro.build.version.sdk",
         ];
         let resetprop = ["/sbin/resetprop", "/system/bin/resetprop"]
             .into_iter()
@@ -339,7 +555,7 @@ impl EphemeralHalSession {
         }
     }
 
-    /// Gracefully stop all spawned ephemeral HAL processes in reverse startup order.
+    /// Gracefully stop all spawned HAL processes and unmount temporary APEX containers.
     pub fn teardown(&mut self) {
         while let Some((name, mut child)) = self.children.pop() {
             let pid = child.id() as libc::pid_t;
@@ -365,6 +581,7 @@ impl EphemeralHalSession {
             let _ = fs::remove_file("/linkerconfig/ld.config.txt");
             self.created_ld_config = false;
         }
+        self.apex.teardown();
     }
 }
 
@@ -402,6 +619,24 @@ mod tests {
         }
         let found = find_hal_binaries(&[dir.as_path()], &["keymint", "weaver", "gatekeeper"]);
         assert_eq!(found.len(), 3);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn discover_init_rc_services_reads_vendor_rc_files() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("meridian-rc-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("android.hardware.security.keymint.rc"),
+            "service keymint_sb /vendor/bin/hw/android.hardware.security.keymint-service.strongbox --sb\n    interface aidl android.hardware.security.keymint.IKeyMintDevice/strongbox\n",
+        )?;
+        let svcs = discover_init_rc_services(&[dir.as_path()]);
+        assert_eq!(svcs.len(), 1);
+        assert!(svcs[0].is_keymint());
+        assert!(svcs[0].is_strongbox());
+        assert_eq!(svcs[0].args, vec!["--sb"]);
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

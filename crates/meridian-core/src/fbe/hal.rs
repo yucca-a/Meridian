@@ -8,7 +8,8 @@ use zeroize::Zeroizing;
 use crate::fbe::keyblob::KeyMintDecryptInput;
 use crate::fbe::spblob::{
     self, aes256_gcm_decrypt, aes256_gcm_encrypt, combine_weaver_secret, decrypt_sp_blob,
-    derive_ce_secret, derive_weaver_key, transform_under_secdiscardable, PwdMetadata, SpBlob,
+    derive_ce_secret_candidates, derive_weaver_key, transform_under_secdiscardable,
+    HardwareAuthToken, PwdMetadata, SpBlob,
 };
 use crate::fbe::{UnlockResult, UserCredential};
 
@@ -38,7 +39,7 @@ pub trait CryptoHal {
         application_id: Option<&[u8]>,
         nonce: &[u8; 12],
         ciphertext_and_tag: &[u8],
-        auth_token: Option<&[u8]>,
+        auth_token: Option<&HardwareAuthToken>,
     ) -> Result<Zeroizing<Vec<u8>>>;
 
     /// Convert a long-term hardware-wrapped storage key (`wrappedkey_v0`) into an
@@ -91,11 +92,13 @@ pub struct SpUnlockContext<'a> {
     pub ks_key_blob: &'a [u8],
 }
 
-pub fn unwrap_ce_secret_with_hal(
+/// Unwrap Synthetic Password and return ordered CE unlock secret candidates
+/// (`derive_ce_secret_candidates`) covering Android 10–17 upgrade paths.
+pub fn unwrap_ce_secret_candidates_with_hal(
     hal: &mut dyn CryptoHal,
     ctx: &SpUnlockContext<'_>,
     cred: &UserCredential,
-) -> std::result::Result<Zeroizing<[u8; 32]>, UnlockResult> {
+) -> std::result::Result<Vec<Zeroizing<Vec<u8>>>, UnlockResult> {
     // 1. Default (no-password) protector fast path
     let (protector_secret, auth_token) = if ctx.spblob.is_default_empty() {
         (Zeroizing::new(spblob::DEFAULT_PASSWORD.to_vec()), None)
@@ -127,7 +130,10 @@ pub fn unwrap_ce_secret_with_hal(
             }
         } else if let Some(gk_handle) = ctx.gatekeeper_handle {
             match hal.gatekeeper_verify(0, 0, gk_handle, &stretched) {
-                Ok(GatekeeperVerifyOutcome::Ok { auth_token }) => (stretched, Some(auth_token)),
+                Ok(GatekeeperVerifyOutcome::Ok { auth_token }) => {
+                    let hat = HardwareAuthToken::from_gatekeeper_bytes(&auth_token).ok();
+                    (stretched, hat)
+                }
                 Ok(GatekeeperVerifyOutcome::Retry { throttle_ms }) => {
                     return Err(UnlockResult::WrongCredential {
                         throttle_ms,
@@ -147,14 +153,40 @@ pub fn unwrap_ce_secret_with_hal(
     // 2. Transform protector secret with secdiscardable and decrypt two-layer SP blob
     let app_id = transform_under_secdiscardable(&protector_secret, ctx.secdiscardable);
     let sp = decrypt_sp_blob(ctx.spblob, &app_id, |iv, ct_tag| {
-        hal.keymint_decrypt(ctx.ks_key_blob, None, iv, ct_tag, auth_token.as_deref())
+        // First try without APPLICATION_ID (Android 12–17 Keystore2 standard),
+        // then retry with app_id for Android versions binding APPLICATION_ID on SP key.
+        hal.keymint_decrypt(ctx.ks_key_blob, None, iv, ct_tag, auth_token.as_ref())
+            .or_else(|_| {
+                hal.keymint_decrypt(
+                    ctx.ks_key_blob,
+                    Some(&app_id),
+                    iv,
+                    ct_tag,
+                    auth_token.as_ref(),
+                )
+            })
     })
     .map_err(|_| UnlockResult::WrongCredential {
         throttle_ms: 0,
         message: "凭据验证失败，无法解封 Synthetic Password".into(),
     })?;
 
-    Ok(derive_ce_secret(&sp))
+    Ok(derive_ce_secret_candidates(&sp))
+}
+
+pub fn unwrap_ce_secret_with_hal(
+    hal: &mut dyn CryptoHal,
+    ctx: &SpUnlockContext<'_>,
+    cred: &UserCredential,
+) -> std::result::Result<Zeroizing<[u8; 32]>, UnlockResult> {
+    let cands = unwrap_ce_secret_candidates_with_hal(hal, ctx, cred)?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    if let Some(first) = cands.first() {
+        if first.len() >= 32 {
+            out.copy_from_slice(&first[..32]);
+        }
+    }
+    Ok(out)
 }
 
 /// Pure-software mock implementation of `CryptoHal` for offline integration tests & UI previews.
@@ -196,7 +228,7 @@ impl CryptoHal for MockCryptoHal {
         application_id: Option<&[u8]>,
         nonce: &[u8; 12],
         ciphertext_and_tag: &[u8],
-        _auth_token: Option<&[u8]>,
+        _auth_token: Option<&HardwareAuthToken>,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let (key, expected_app_id) = self
             .keys
@@ -247,7 +279,10 @@ impl CryptoHal for MockCryptoHal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fbe::spblob::{derive_aes256_key, PERSONALIZATION_APPLICATION_ID, SP_TYPE_PASSWORD, SP_VERSION_V3};
+    use crate::fbe::spblob::{
+        derive_aes256_key, derive_ce_secret, PERSONALIZATION_APPLICATION_ID, SP_TYPE_PASSWORD,
+        SP_VERSION_V3,
+    };
 
     #[test]
     fn end_to_end_synthetic_password_unlock_with_mock_weaver_and_keymint() -> Result<()> {
