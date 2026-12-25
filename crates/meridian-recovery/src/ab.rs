@@ -170,6 +170,114 @@ pub fn probe_flashable_partitions() -> Vec<meridian_core::FlashablePartition> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BcbSlotState {
+    pub active_slot: Option<String>,
+    /// AOSP MergeStatus: 0=NONE, 1=UNKNOWN, 2=SNAPSHOTTED, 3=MERGING, 4=CANCELLED
+    pub merge_status: u8,
+}
+
+impl BcbSlotState {
+    pub fn has_pending_merge(&self) -> bool {
+        matches!(self.merge_status, 2 | 3)
+    }
+}
+
+fn find_misc_block() -> Option<&'static str> {
+    [
+        "/dev/block/by-name/misc",
+        "/dev/block/bootdevice/by-name/misc",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).exists())
+}
+
+fn parse_bcb_control(raw: &[u8; 32]) -> Option<BootloaderControl> {
+    let bc: BootloaderControl =
+        unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const BootloaderControl) };
+    if bc.magic != BOOT_CTRL_MAGIC || bc.version != BOOT_CTRL_VERSION {
+        return None;
+    }
+    if crc32_ieee(&raw[..28]) != bc.crc32_le {
+        return None;
+    }
+    Some(bc)
+}
+
+/// Read the validated AOSP `bootloader_control` struct at `/misc` offset 2048.
+pub fn read_bcb_slot_state() -> Option<BcbSlotState> {
+    let misc_path = find_misc_block()?;
+    let mut f = OpenOptions::new().read(true).open(misc_path).ok()?;
+    f.seek(SeekFrom::Start(BCB_AB_OFFSET)).ok()?;
+    let mut raw = [0u8; 32];
+    f.read_exact(&mut raw).ok()?;
+    let bc = parse_bcb_control(&raw)?;
+    let s = std::str::from_utf8(&bc.slot_suffix)
+        .ok()
+        .map(|s| s.trim_end_matches('\0').to_string())
+        .filter(|s| s == "_a" || s == "_b");
+    Some(BcbSlotState {
+        active_slot: s,
+        merge_status: bc.merge_status,
+    })
+}
+
+fn prepare_bc_for_ota(
+    bc: &mut BootloaderControl,
+    running_idx: usize,
+    target_idx: usize,
+) -> Result<()> {
+    if matches!(bc.merge_status, 2 | 3) {
+        bail!("检测到未完成的 Virtual A/B 快照合并（merge_status={}），请先重启进入系统完成合并后再刷入 OTA", bc.merge_status);
+    }
+    bc.slot_suffix = if running_idx == 0 { *b"_a\0\0" } else { *b"_b\0\0" };
+    // Keep currently booted slot bootable at highest priority while overwriting target slot
+    let run_succ = bc.slot_info[running_idx].priority_tries_flags & (1 << 7);
+    bc.slot_info[running_idx].priority_tries_flags = 15 | (7 << 4) | run_succ;
+    // Mark inactive target slot unbootable (priority=0, tries=0, successful=0) during write
+    bc.slot_info[target_idx].priority_tries_flags = 0;
+    let bytes: [u8; 32] = unsafe { std::mem::transmute(*bc) };
+    bc.crc32_le = crc32_ieee(&bytes[..28]);
+    Ok(())
+}
+
+/// Guard `/misc` `bootloader_control` before fallback OTA writes to `target_slot`:
+/// 1. Reject if a Virtual A/B snapshot merge is pending (`SNAPSHOTTED` / `MERGING`).
+/// 2. Pin BCB active slot back to `running_slot` (in case user switched slot before rebooting)
+///    and mark `target_slot` unbootable so a mid-flash failure can never boot a half-written slot.
+pub fn prepare_inactive_slot_for_ota(running_slot: &str, target_slot: &str) -> Result<()> {
+    let (run_idx, tgt_idx) = match (running_slot, target_slot) {
+        ("_a", "_b") => (0usize, 1usize),
+        ("_b", "_a") => (1usize, 0usize),
+        _ => bail!("无效的 A/B 槽位组合: running={running_slot}, target={target_slot}"),
+    };
+    let Some(misc_path) = find_misc_block() else {
+        return Ok(());
+    };
+    let mut f = OpenOptions::new().read(true).write(true).open(misc_path)?;
+    f.seek(SeekFrom::Start(BCB_AB_OFFSET))?;
+    let mut raw = [0u8; 32];
+    f.read_exact(&mut raw)?;
+
+    let mut bc = parse_bcb_control(&raw).unwrap_or(BootloaderControl {
+        slot_suffix: if run_idx == 0 { *b"_a\0\0" } else { *b"_b\0\0" },
+        magic: BOOT_CTRL_MAGIC,
+        version: BOOT_CTRL_VERSION,
+        nb_slot: 2,
+        recovery_tries_remaining: 0,
+        merge_status: 0,
+        slot_info: [SlotMetadata::default(); 4],
+        reserved1: [0u8; 8],
+        crc32_le: 0,
+    });
+    prepare_bc_for_ota(&mut bc, run_idx, tgt_idx)?;
+    let final_bytes: [u8; 32] = unsafe { std::mem::transmute(bc) };
+    f.seek(SeekFrom::Start(BCB_AB_OFFSET))?;
+    f.write_all(&final_bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 /// Switch active A/B slot to `"_a"` or `"_b"` by updating AOSP `bootloader_control` in `/misc`
 /// (with `bootctl` fallback if present in ramdisk).
 pub fn set_active_slot(target: &str) -> Result<String> {
@@ -251,5 +359,38 @@ mod tests {
         assert_eq!(size_of::<BootloaderControl>(), 32);
         // Standard IEEE CRC32 check vector "123456789" -> 0xCBF43926
         assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn ota_bcb_guard_reverts_pre_switched_slot_and_rejects_pending_merge() {
+        // Simulate: booted on _a, user already switched BCB to _b before rebooting
+        let mut bc = BootloaderControl {
+            slot_suffix: *b"_b\0\0",
+            magic: BOOT_CTRL_MAGIC,
+            version: BOOT_CTRL_VERSION,
+            nb_slot: 2,
+            recovery_tries_remaining: 0,
+            merge_status: 0,
+            slot_info: [
+                SlotMetadata { priority_tries_flags: 14 | (3 << 4) | (1 << 7) },
+                SlotMetadata { priority_tries_flags: 15 | (7 << 4) },
+                SlotMetadata::default(),
+                SlotMetadata::default(),
+            ],
+            reserved1: [0u8; 8],
+            crc32_le: 0,
+        };
+        prepare_bc_for_ota(&mut bc, 0, 1).unwrap();
+        assert_eq!(&bc.slot_suffix, b"_a\0\0");
+        assert_eq!(bc.slot_info[1].priority_tries_flags, 0); // target _b marked unbootable
+        assert_eq!(bc.slot_info[0].priority_tries_flags & 0x0f, 15); // running _a highest priority
+        let raw: [u8; 32] = unsafe { std::mem::transmute(bc) };
+        assert!(parse_bcb_control(&raw).is_some());
+
+        // Pending Virtual A/B merge (SNAPSHOTTED=2 or MERGING=3) must be rejected
+        bc.merge_status = 2;
+        assert!(prepare_bc_for_ota(&mut bc, 0, 1).is_err());
+        bc.merge_status = 3;
+        assert!(prepare_bc_for_ota(&mut bc, 0, 1).is_err());
     }
 }

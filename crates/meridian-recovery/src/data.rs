@@ -1,18 +1,81 @@
 //! File-level Data snapshots. PAX RHT.security.selinux matches AOSP toybox
 //! toys/posix/tar.c --selinux. Never follow an archive path through a symlink.
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use flate2::read::MultiGzDecoder;
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::fs::{lchown, symlink, MetadataExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{lchown, symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 const LABEL: &str = "security.selinux";
 const PAX: &str = "RHT.security.selinux";
+const STAGE_PREFIX: &str = ".meridian-restore-old-";
+const SPACE_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
 
-pub fn ready() -> Result<()> {
+fn is_fscrypt_key_errno(errno: Option<i32>) -> bool {
+    matches!(
+        errno,
+        Some(libc::ENOKEY | libc::EKEYEXPIRED | libc::EKEYREVOKED | libc::EKEYREJECTED)
+    )
+}
+
+/// Probe an Android FBE directory via the kernel fscrypt driver: creating a temporary file
+/// or opening an existing file in a locked CE directory returns `ENOKEY` (126).
+fn probe_dir_unlocked(dir: &Path, require_writable: bool) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let probe = dir.join(format!(".meridian-fbe-probe-{}", std::process::id()));
+    match File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+        }
+        Err(e) if is_fscrypt_key_errno(e.raw_os_error()) => {
+            bail!(
+                "Data 处于 FBE 加密锁定状态（{} 无法解密，errno={}），已中止操作",
+                dir.display(),
+                e.raw_os_error().unwrap_or(0)
+            );
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EROFS) && !require_writable => {
+            // Read-only mount during backup: fall back to probing an existing regular file.
+            if let Ok(entries) = fs::read_dir(dir) {
+                for ent in entries.flatten().take(32) {
+                    let p = ent.path();
+                    if p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        if let Err(oe) = File::open(&p) {
+                            if is_fscrypt_key_errno(oe.raw_os_error()) {
+                                bail!(
+                                    "Data 处于 FBE 加密锁定状态（{} 无法读取），已中止操作",
+                                    p.display()
+                                );
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) if require_writable => {
+            return Err(e).with_context(|| format!("Data 目录不可写: {}", dir.display()));
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+/// Verify `/data` is mounted and actually decrypted (not FBE-locked where top-level
+/// `/data/media/0` and `/data/system` still exist as plaintext directories).
+pub fn ready(require_writable: bool) -> Result<()> {
     let mounts = fs::read_to_string("/proc/mounts")?;
     ensure!(
         mounts
@@ -24,12 +87,85 @@ pub fn ready() -> Result<()> {
         Path::new("/data/media/0").is_dir() && Path::new("/data/system").is_dir(),
         "无法确认 Data 已解密，已停止"
     );
+    // Probe CE-encrypted directories when FBE metadata is present (or always probe media/0 & system_ce/0).
+    probe_dir_unlocked(Path::new("/data/media/0"), require_writable)?;
+    for ce_dir in [
+        Path::new("/data/system_ce/0"),
+        Path::new("/data/user/0"),
+        Path::new("/data/misc_ce/0"),
+    ] {
+        probe_dir_unlocked(ce_dir, require_writable)?;
+    }
     Ok(())
+}
+
+/// Non-following `lgetxattr` wrapper so symlinks never leak or fail on their target's label.
+fn lget_selinux(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let cname = CString::new(LABEL).unwrap();
+    let sz = unsafe { libc::lgetxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+    if sz < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let mut buf = vec![0u8; sz as usize];
+    let n = unsafe {
+        libc::lgetxattr(
+            cpath.as_ptr(),
+            cname.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(n as usize);
+    Ok(Some(buf))
+}
+
+/// Non-following `lsetxattr` wrapper so restoring a symlink never modifies its target's label.
+fn lset_selinux(path: &Path, val: &[u8]) -> io::Result<()> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let cname = CString::new(LABEL).unwrap();
+    let rc = unsafe {
+        libc::lsetxattr(
+            cpath.as_ptr(),
+            cname.as_ptr(),
+            val.as_ptr() as *const libc::c_void,
+            val.len(),
+            0,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn available_bytes(path: &Path) -> Result<u64> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| anyhow::anyhow!("路径包含非法字符"))?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+    ensure!(rc == 0, "无法读取目标分区剩余空间");
+    Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
 fn excluded(path: &Path) -> bool {
     path.starts_with("media")
         || path.starts_with("lost+found")
+        || path
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|s| s.starts_with(STAGE_PREFIX))
         || path.components().any(|p| {
             matches!(
                 p.as_os_str().to_str(),
@@ -74,7 +210,7 @@ pub fn pack(root: &Path, writer: &mut dyn Write, line: &mut dyn FnMut(&str)) -> 
             if m.dev() != device || !(m.is_file() || m.is_symlink() || m.is_dir()) {
                 continue;
             }
-            match xattr::get(&path, LABEL) {
+            match lget_selinux(&path) {
                 Ok(Some(bytes)) => {
                     let value = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
                     tar.append_pax_extensions([(PAX, value)])?;
@@ -140,7 +276,7 @@ impl Attributes {
             }
         }
         if let Some(label) = &self.label {
-            if xattr::set(path, LABEL, label).is_err() {
+            if lset_selinux(path, label).is_err() {
                 *errors += 1;
             }
         }
@@ -148,6 +284,79 @@ impl Attributes {
     }
 }
 
+fn is_preserved_top_entry(name: &std::ffi::OsStr, stage_name: &std::ffi::OsStr) -> bool {
+    name == "media"
+        || name == "lost+found"
+        || name == stage_name
+        || name
+            .to_str()
+            .is_some_and(|s| s.starts_with(STAGE_PREFIX))
+}
+
+/// Move all non-media top-level entries of `root` into `stage_dir` (O(1) same-FS rename)
+/// so old SQLite `-wal`/`-shm` or stale app files never mix with the restored snapshot.
+fn stage_existing_entries(root: &Path, stage_dir: &Path, device: u64) -> Result<Vec<std::ffi::OsString>> {
+    fs::create_dir(stage_dir)?;
+    let stage_name = stage_dir.file_name().unwrap_or_default();
+    let mut moved = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if is_preserved_top_entry(&name, stage_name) {
+            continue;
+        }
+        let src = entry.path();
+        let meta = src.symlink_metadata()?;
+        if meta.dev() != device {
+            // Never disturb nested mount points
+            continue;
+        }
+        let dst = stage_dir.join(&name);
+        if let Err(e) = fs::rename(&src, &dst) {
+            // Roll back already-moved entries before returning error
+            for prev in moved.into_iter().rev() {
+                let _ = fs::rename(stage_dir.join(&prev), root.join(&prev));
+            }
+            let _ = fs::remove_dir(stage_dir);
+            return Err(e).with_context(|| format!("暂存旧目录失败: {}", src.display()));
+        }
+        moved.push(name);
+    }
+    Ok(moved)
+}
+
+/// Roll back a failed restore by removing newly-written non-media entries and moving
+/// every staged original entry back into `root`.
+fn rollback_staged_entries(root: &Path, stage_dir: &Path, moved: &[std::ffi::OsString], device: u64) {
+    let stage_name = stage_dir.file_name().unwrap_or_default();
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if is_preserved_top_entry(&name, stage_name) {
+                continue;
+            }
+            let p = entry.path();
+            if let Ok(m) = p.symlink_metadata() {
+                if m.dev() != device {
+                    continue;
+                }
+                if m.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    for name in moved.iter().rev() {
+        let _ = fs::rename(stage_dir.join(name), root.join(name));
+    }
+    let _ = fs::remove_dir(stage_dir);
+}
+
+/// Preflight (`apply == false`) validates the archive and checks free space;
+/// Apply (`apply == true`) stages existing non-media `/data` entries for atomic rollback,
+/// unpacks cleanly, syncs, and removes the staged old data only on full success.
 pub fn restore(
     root: &Path,
     source: &Path,
@@ -155,20 +364,64 @@ pub fn restore(
     apply: bool,
     line: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let file = BufReader::new(File::open(source)?);
-    if gz {
-        unpack(root, MultiGzDecoder::new(file), apply, line)
-    } else {
-        unpack(root, file, apply, line)
+    let required = {
+        let file = BufReader::new(File::open(source)?);
+        if gz {
+            unpack(root, MultiGzDecoder::new(file), false, line)?
+        } else {
+            unpack(root, file, false, line)?
+        }
+    };
+    let avail = available_bytes(root)?;
+    let need = required.saturating_add(SPACE_HEADROOM_BYTES);
+    ensure!(
+        avail >= need,
+        "Data 剩余空间不足以安全回滚恢复（需 {:.1} MB，可用 {:.1} MB）；请先清理空间或清除 Data 后重试",
+        need as f64 / 1_048_576.0,
+        avail as f64 / 1_048_576.0
+    );
+    if !apply {
+        return Ok(());
+    }
+
+    let device = root.metadata()?.dev();
+    let stage_dir = root.join(format!("{STAGE_PREFIX}{}", std::process::id()));
+    line("[Data] 正在暂存原有 Data（保留 /data/media）以支持失败自动回滚…");
+    let moved = stage_existing_entries(root, &stage_dir, device)?;
+
+    let res = (|| -> Result<u64> {
+        let file = BufReader::new(File::open(source)?);
+        if gz {
+            unpack(root, MultiGzDecoder::new(file), true, line)
+        } else {
+            unpack(root, file, true, line)
+        }
+    })();
+
+    match res {
+        Ok(_) => {
+            unsafe { libc::sync() };
+            line("[Data] 恢复成功，正在清理旧数据暂存区…");
+            let _ = fs::remove_dir_all(&stage_dir);
+            unsafe { libc::sync() };
+            Ok(())
+        }
+        Err(e) => {
+            line(&format!("[Data] 恢复中途出错 ({e})，正在回滚原有 Data…"));
+            rollback_staged_entries(root, &stage_dir, &moved, device);
+            unsafe { libc::sync() };
+            Err(e.context("Data 恢复失败，已自动回滚至恢复前状态"))
+        }
     }
 }
 
-fn unpack(root: &Path, src: impl Read, apply: bool, line: &mut dyn FnMut(&str)) -> Result<()> {
+fn unpack(root: &Path, src: impl Read, apply: bool, line: &mut dyn FnMut(&str)) -> Result<u64> {
     let device = root.metadata()?.dev();
     let mut archive = tar::Archive::new(src);
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
-    let (mut count, mut errors) = (0, 0);
+    let (mut count, mut errors) = (0usize, 0usize);
+    let mut total_bytes = 0u64;
     for entry in archive.entries()? {
         let mut entry = entry?;
         let rel = entry.path()?.into_owned();
@@ -208,12 +461,9 @@ fn unpack(root: &Path, src: impl Read, apply: bool, line: &mut dyn FnMut(&str)) 
         } else {
             None
         };
-        if let Ok(existing) = path.symlink_metadata() {
-            ensure!(
-                existing.is_dir() == kind.is_dir(),
-                "恢复目标类型冲突: {}",
-                rel.display()
-            );
+        if kind.is_file() {
+            let rounded = (entry.size().saturating_add(4095) / 4096) * 4096;
+            total_bytes = total_bytes.saturating_add(rounded);
         }
         count += 1;
         if !apply {
@@ -230,14 +480,12 @@ fn unpack(root: &Path, src: impl Read, apply: bool, line: &mut dyn FnMut(&str)) 
             }
             dirs.push((path, attrs));
         } else {
-            // Replace individual files atomically; never truncate a destination hard link.
             let temp =
                 path.with_file_name(format!(".meridian-restore-{}-{count}", std::process::id()));
             let mut file = if let Some(target) = target {
                 symlink(target, &temp)?;
                 None
             } else {
-                use std::os::unix::fs::OpenOptionsExt;
                 Some(
                     File::options()
                         .create_new(true)
@@ -250,7 +498,6 @@ fn unpack(root: &Path, src: impl Read, apply: bool, line: &mut dyn FnMut(&str)) 
                 if let Some(dst) = file.as_mut() {
                     let len = entry.size();
                     ensure!(io::copy(&mut entry, dst)? == len, "Data 条目截断");
-                    dst.sync_all()?;
                 }
                 attrs.apply(&temp, kind.is_symlink(), &mut errors)?;
                 fs::rename(&temp, &path)?;
@@ -274,7 +521,7 @@ fn unpack(root: &Path, src: impl Read, apply: bool, line: &mut dyn FnMut(&str)) 
     if apply {
         report(errors, count, line);
     }
-    Ok(())
+    Ok(total_bytes)
 }
 
 #[cfg(test)]
@@ -284,42 +531,93 @@ mod tests {
     #[test]
     fn data_roundtrip_exclusions_owner_mode_and_symlink() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("meridian-data-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let src = dir.join("src");
         let dst = dir.join("dst");
         fs::create_dir_all(src.join("user/0/example/cache"))?;
         fs::create_dir_all(src.join("media/0"))?;
-        fs::create_dir_all(&dst)?;
+        fs::create_dir_all(dst.join("media/0"))?;
+        // Stale file & SQLite WAL in dst must be cleaned by clean-then-restore, while media survives!
+        fs::write(dst.join("media/0/photo.jpg"), b"keep-me")?;
+        fs::create_dir_all(dst.join("user/0/example"))?;
+        fs::write(dst.join("user/0/example/app.db-wal"), b"stale-wal")?;
         fs::write(src.join("user/0/example/cache/skip"), b"cache")?;
         fs::write(src.join("media/0/skip"), b"media")?;
         let rel = "user/0/example/test";
         fs::write(src.join(rel), b"hello")?;
         fs::set_permissions(src.join(rel), fs::Permissions::from_mode(0o640))?;
         symlink("test", src.join("user/0/example/link"))?;
-        let mut buf = Vec::new();
+
         let gzip = dir.join("data.tar.gz");
         crate::archive::write_backup(&gzip, true, None, |out| pack(&src, out, &mut |_| {}))?;
         restore(&dst, &gzip, true, false, &mut |_| {})?;
-        let mut broken = fs::read(&gzip)?;
-        broken.pop();
-        fs::write(&gzip, broken)?;
-        assert!(restore(&dst, &gzip, true, false, &mut |_| {}).is_err());
-        pack(&src, &mut buf, &mut |_| {})?;
-        unpack(&dst, &buf[..], false, &mut |_| {})?;
-        assert!(!dst.join("user").exists());
-        unpack(&dst, &buf[..], true, &mut |_| {})?;
-        assert!(!dst.join("media").exists());
+        // Preflight must not disturb existing dst files
+        assert!(dst.join("user/0/example/app.db-wal").exists());
+
+        restore(&dst, &gzip, true, true, &mut |_| {})?;
+        // Stale WAL removed, media preserved, restored content & perms intact
+        assert!(!dst.join("user/0/example/app.db-wal").exists());
+        assert_eq!(fs::read(dst.join("media/0/photo.jpg"))?, b"keep-me");
         assert!(!dst.join("user/0/example/cache").exists());
         assert_eq!(fs::read(dst.join("user/0/example/link"))?, b"hello");
         let a = src.join(rel).metadata()?;
         let b = dst.join(rel).metadata()?;
         assert_eq!((a.mode(), a.uid(), a.gid()), (b.mode(), b.uid(), b.gid()));
+
+        // Corrupted archive must fail during preflight without altering dst
+        let mut broken = fs::read(&gzip)?;
+        broken.pop();
+        fs::write(&gzip, broken)?;
+        assert!(restore(&dst, &gzip, true, true, &mut |_| {}).is_err());
+        assert_eq!(fs::read(dst.join(rel))?, b"hello");
+        assert_eq!(fs::read(dst.join("media/0/photo.jpg"))?, b"keep-me");
+
         fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[test]
+    fn rollback_restores_original_data_on_failure() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("meridian-data-rb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        fs::create_dir_all(root.join("system"))?;
+        fs::create_dir_all(root.join("media/0"))?;
+        fs::write(root.join("system/packages.xml"), b"original-state")?;
+        fs::write(root.join("media/0/keep"), b"media-ok")?;
+
+        let device = root.metadata()?.dev();
+        let stage = root.join(format!("{STAGE_PREFIX}test"));
+        let moved = stage_existing_entries(&root, &stage, device)?;
+        assert!(!root.join("system").exists());
+        assert!(root.join("media/0/keep").exists());
+
+        // Simulate partial failed write
+        fs::create_dir_all(root.join("system"))?;
+        fs::write(root.join("system/partial"), b"half")?;
+
+        rollback_staged_entries(&root, &stage, &moved, device);
+        assert_eq!(fs::read(root.join("system/packages.xml"))?, b"original-state");
+        assert!(!root.join("system/partial").exists());
+        assert_eq!(fs::read(root.join("media/0/keep"))?, b"media-ok");
+        assert!(!stage.exists());
+
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fscrypt_key_errnos_detected() {
+        assert!(is_fscrypt_key_errno(Some(libc::ENOKEY)));
+        assert!(is_fscrypt_key_errno(Some(libc::EKEYREVOKED)));
+        assert!(!is_fscrypt_key_errno(Some(libc::EACCES)));
+        assert!(!is_fscrypt_key_errno(None));
+    }
+
+    #[test]
     fn refuse_escape_media_and_symlink_parent() -> Result<()> {
         let root = std::env::temp_dir().join(format!("meridian-data-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root)?;
         symlink("/", root.join("redirect"))?;
         for path in [

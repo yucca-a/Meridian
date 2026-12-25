@@ -114,6 +114,7 @@ pub struct BackupSnapshot {
     pub summary: String,
     pub partitions: Vec<(String, u64)>,
     pub has_sha256: bool,
+    pub source_slot: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -462,6 +463,7 @@ pub trait PlatformBackend {
                     ("recovery".into(), 52),
                 ],
                 has_sha256: true,
+                source_slot: None,
             },
             BackupSnapshot {
                 name: "20261220-093015_StockEFS".into(),
@@ -469,6 +471,7 @@ pub trait PlatformBackend {
                 summary: "efs, sec_efs (16 MB · SHA256)".into(),
                 partitions: vec![("efs".into(), 10), ("sec_efs".into(), 6)],
                 has_sha256: true,
+                source_slot: None,
             },
         ]
     }

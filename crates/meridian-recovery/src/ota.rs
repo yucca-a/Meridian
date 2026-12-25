@@ -427,13 +427,31 @@ pub fn try_flash(path: &Path, emit: &mut dyn FnMut(String)) -> Result<bool> {
     let mut buf = vec![0; len];
     src.read_exact(&mut buf)?;
     let m = manifest(&buf)?;
-    let slot = match super::ab::current_slot_suffix().as_deref() {
-        Some("_a") => "_b",
-        Some("_b") => "_a",
+    let (running, slot) = match super::ab::current_slot_suffix().as_deref() {
+        Some("_a") => ("_a", "_b"),
+        Some("_b") => ("_b", "_a"),
         _ => bail!("非 A/B 设备或当前槽位未知，已拒绝写入"),
     };
-    emit(format!("[OTA] A/B 整包，目标槽位 {slot}"));
+    if let Some(bcb) = super::ab::read_bcb_slot_state() {
+        ensure!(
+            !bcb.has_pending_merge(),
+            "检测到未完成的 Virtual A/B 快照合并（merge_status={}），请先重启进入系统完成合并后再刷入 OTA",
+            bcb.merge_status
+        );
+        if bcb.active_slot.as_deref() == Some(slot) {
+            emit(format!(
+                "[OTA] 警告：BCB 下次启动槽位已指向目标槽位 {slot}，写入前将先保护并锁定回当前槽位 {running}"
+            ));
+        }
+    }
+    emit(format!("[OTA] A/B 整包，当前运行 {running} -> 目标槽位 {slot}"));
     if let Some(bin) = tool("update_engine_sideload") {
+        let (unmapped, remaining) = super::lp_dm::unmap_all_super_partitions();
+        if unmapped > 0 {
+            emit(format!(
+                "[OTA] 已释放 {unmapped} 个 super 动态分区映射（剩余占用 {remaining}）"
+            ));
+        }
         engine(&bin, path, offset, &props, emit)?;
         emit(format!("[OTA] 请核对下次启动槽位为 {slot}"));
     } else {
@@ -452,6 +470,8 @@ pub fn try_flash(path: &Path, emit: &mut dyn FnMut(String)) -> Result<bool> {
         );
         let data_len = m.signatures_offset.unwrap_or(size - start);
         ensure!(data_len <= size - start, "签名偏移越界");
+        super::ab::prepare_inactive_slot_for_ota(running, slot)
+            .context("写入前保护 /misc BCB 槽位失败")?;
         fallback(&mut src, &m, offset + start, data_len, slot, emit)
             .map_err(|e| anyhow::anyhow!("{e:#}，请勿切槽"))?;
     }

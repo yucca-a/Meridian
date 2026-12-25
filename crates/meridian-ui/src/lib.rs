@@ -723,10 +723,24 @@ impl App {
                     return true;
                 }
                 let joined = rp.selected_parts.join(", ");
+                let has_block = rp.selected_parts.iter().any(|p| p != "data");
+                let slot_note = if has_block && backend.is_ab_device() {
+                    let cur = backend.active_slot().unwrap_or_else(|| "_a".into());
+                    let cur_lbl = if cur == "_b" { "Slot B" } else { "Slot A" };
+                    match rp.snapshot.source_slot.as_deref() {
+                        Some(src) if src != cur => {
+                            let src_lbl = if src == "_b" { "Slot B" } else { "Slot A" };
+                            format!(" 警告：跨槽恢复（来源 {src_lbl} -> 当前 {cur_lbl}），可能导致版本错配无法开机！")
+                        }
+                        _ => format!(" 目标槽位：{cur_lbl}。"),
+                    }
+                } else {
+                    String::new()
+                };
                 self.confirm_dialog = Some(ConfirmDialog {
                     title: format!("确认恢复 {} 个分区？", rp.selected_parts.len()),
                     message: format!(
-                        "将从快照「{}」校验并恢复：{joined}。请勿中途断电或重启。",
+                        "将从快照「{}」校验并恢复：{joined}。{slot_note}请勿中途断电或重启。",
                         rp.snapshot.name
                     ),
                     confirm_label: "立即恢复".into(),

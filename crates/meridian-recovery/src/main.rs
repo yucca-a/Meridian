@@ -1858,12 +1858,7 @@ fn start_adb_sideload_cancelable_impl(
 }
 
 fn backup_partitions_info_impl() -> Vec<BackupPartition> {
-    let slot = Command::new("getprop")
-        .arg("ro.boot.slot_suffix")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let slot = ab::current_slot_suffix().unwrap_or_default();
     let candidates = [
         ("boot", "Boot"),
         ("init_boot", "Init Boot"),
@@ -1958,14 +1953,28 @@ fn list_backups_impl() -> Vec<BackupSnapshot> {
                 part_entries.sort_by(|a, b| a.0.cmp(&b.0));
                 let names: Vec<&str> = part_entries.iter().map(|(n, _)| n.as_str()).collect();
                 let has_sha = p.join("backup.sha256").exists();
+                let source_slot = std::fs::read_to_string(p.join("backup.meta"))
+                    .ok()
+                    .and_then(|txt| {
+                        txt.lines()
+                            .find_map(|l| l.strip_prefix("slot="))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| s == "_a" || s == "_b")
+                    });
                 let tag = if base.starts_with("/usb_otg") { "[OTG] " } else { "" };
+                let slot_tag = match source_slot.as_deref() {
+                    Some("_a") => "Slot A · ",
+                    Some("_b") => "Slot B · ",
+                    _ => "",
+                };
                 let sha_tag = if has_sha { " · SHA256" } else { "" };
                 out.push(BackupSnapshot {
                     name: format!("{tag}{name}"),
                     path: p,
-                    summary: format!("{} ({} MB{})", names.join(", "), total_mb, sha_tag),
+                    summary: format!("{slot_tag}{} ({} MB{})", names.join(", "), total_mb, sha_tag),
                     partitions: part_entries,
                     has_sha256: has_sha,
+                    source_slot,
                 });
             }
         }
@@ -2003,7 +2012,7 @@ fn create_backup_stream_named_impl(
         anyhow::bail!("请先选择至少一个分区");
     }
     if names.iter().any(|n| n == "data") {
-        data::ready()?;
+        data::ready(false)?;
         on_line("[Data] 备份未加密，请妥善保存。跳过媒体和缓存目录");
     }
     let clean_name = backup_name.trim();
@@ -2107,6 +2116,9 @@ fn create_backup_stream_named_impl(
     if !sha_lines.is_empty() {
         std::fs::write(root.join("backup.sha256"), sha_lines.join("\n") + "\n")?;
     }
+    if let Some(slot) = ab::current_slot_suffix() {
+        let _ = std::fs::write(root.join("backup.meta"), format!("slot={slot}\n"));
+    }
     let _ = Command::new("sync").status();
     std::fs::remove_file(root.join(".incomplete"))?;
     let summary = format!(
@@ -2169,7 +2181,24 @@ fn restore_backup_stream_impl(
     if selected_parts.iter().any(|p| p == "data") {
         anyhow::ensure!(to_restore.iter().all(|item| expected_sha.contains_key(&item.2)),
             "包含 Data 的恢复必须有完整的 SHA-256 清单");
-        data::ready()?;
+        data::ready(true)?;
+    }
+    if let Some(cur_slot) = ab::current_slot_suffix() {
+        let has_block = to_restore.iter().any(|item| item.0 != "data");
+        if has_block {
+            let src_slot = std::fs::read_to_string(dir.join("backup.meta"))
+                .ok()
+                .and_then(|t| t.lines().find_map(|l| l.strip_prefix("slot=")).map(|s| s.trim().to_string()));
+            if let Some(src) = src_slot.as_deref() {
+                if src != cur_slot {
+                    on_line(&format!("[警告] 跨槽恢复：备份来源为 {src}，当前写入槽位为 {cur_slot}"));
+                } else {
+                    on_line(&format!("[恢复] 目标槽位核对一致: {cur_slot}"));
+                }
+            } else {
+                on_line(&format!("[恢复] A/B 设备当前写入目标槽位: {cur_slot}"));
+            }
+        }
     }
 
     // Phase 1: Verify SHA-256 of every selected partition before writing a single byte to flash!
@@ -2207,7 +2236,7 @@ fn restore_backup_stream_impl(
             block_path.display()
         ));
         if stem == "data" {
-            on_line("[Data] 正在逐文件覆盖，保留媒体及其余现有文件");
+            on_line("[Data] 正在暂存旧数据并洁净恢复（保留 /data/media）");
             data::restore(block_path, fp, *is_gz, true, on_line)?;
         } else if *is_gz {
             let gzip = ota::tool("gzip");
