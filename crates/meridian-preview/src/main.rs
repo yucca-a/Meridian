@@ -30,6 +30,22 @@ fn render_shot(
     Ok(())
 }
 
+fn render_variants(
+    out_dir: &std::path::Path, name: &str, fonts: &FontPack, backend: &MockBackend,
+    setup: impl Fn(&mut App),
+) -> anyhow::Result<()> {
+    for (skin, brand) in [(SkinStyle::OneUi, "oneui"), (SkinStyle::HyperOs, "hyperos")] {
+        for (mode, tone) in [(ColorMode::Light, "light"), (ColorMode::Dark, "dark")] {
+            let mut app = App { skin, mode, ..App::default() };
+            setup(&mut app);
+            let mut pixmap = Pixmap::new(1080, 2316).unwrap();
+            app.render(&mut pixmap, fonts, backend);
+            pixmap.save_png(out_dir.join(format!("{name}-{brand}-{tone}.png")))?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let out_dir = std::env::args()
         .nth(1)
@@ -134,5 +150,12 @@ fn main() -> anyhow::Result<()> {
     qp_app.render(&mut qp_pixmap, &fonts, &backend);
     qp_pixmap.save_png(out_dir.join("05-quick-panel-oneui9-light.png"))?;
     println!("Rendered {}", out_dir.join("05-quick-panel-oneui9-light.png").display());
+    render_variants(&out_dir, "20-sideload", &fonts, &backend, |app| {
+        app.page = Page::FlashConsole;
+        app.flash_running = true;
+        app.flash_is_sideload = true;
+        app.flash_title = "ADB Sideload".into();
+        app.flash_logs = vec!["[Sideload] 请在电脑执行: adb sideload <刷机包.zip>".into()];
+    })?;
     Ok(())
 }

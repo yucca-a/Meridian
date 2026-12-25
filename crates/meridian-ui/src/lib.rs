@@ -5498,7 +5498,7 @@ impl App {
         let cw = w - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
-        let top_y = c.dp(92.0);
+        let top_y = self.sub_content_y(c);
         // 1. Progress & Elapsed Timer Status Card
         let card_h = c.dp(106.0);
         self.fill_surface(c, pad, top_y, cw, card_h, r, pal.card);

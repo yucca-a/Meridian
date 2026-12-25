@@ -4,6 +4,7 @@ mod display;
 mod input;
 mod lp_dm;
 mod mtp;
+mod sideload;
 mod wifi;
 
 use anyhow::Result;
@@ -658,7 +659,7 @@ impl PlatformBackend for AndroidBackend {
 
     fn start_adb_sideload(&self, on_line: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
         let cancel = AtomicBool::new(false);
-        start_adb_sideload_cancelable_impl(&cancel, on_line)
+        start_adb_sideload_cancelable_impl(&cancel, || {}, on_line)
     }
 
     fn start_adb_sideload_cancelable(
@@ -666,7 +667,7 @@ impl PlatformBackend for AndroidBackend {
         cancel: &AtomicBool,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<Vec<String>> {
-        start_adb_sideload_cancelable_impl(cancel, on_line)
+        start_adb_sideload_cancelable_impl(cancel, || {}, on_line)
     }
 
     fn wipe_target(&mut self, target: &str) -> Result<String> {
@@ -1957,6 +1958,7 @@ fn flash_image_to_partition_slot_impl(
 
 fn start_adb_sideload_cancelable_impl(
     cancel: &AtomicBool,
+    mut on_install: impl FnMut(),
     on_line: &mut dyn FnMut(&str),
 ) -> Result<Vec<String>> {
     let mut logs = Vec::new();
@@ -1970,59 +1972,17 @@ fn start_adb_sideload_cancelable_impl(
     }
     emit("[Sideload] 正在切换至 minadbd 接收模式...".into());
     emit("[Sideload] 请在电脑执行: adb sideload <刷机包.zip>".into());
-    let _ = Command::new("setprop").args(["ctl.stop", "adbd"]).status();
-    let _ = Command::new("setprop").args(["sys.usb.config", "sideload"]).status();
-    std::thread::sleep(Duration::from_millis(350));
-
-    let mut child = Command::new("/system/bin/minadbd")
-        .arg("--sideload")
-        .spawn()?;
-
-    let mut was_cancelled = false;
-    let exit_status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            was_cancelled = true;
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
-                let _ = Command::new("setprop").args(["ctl.start", "adbd"]).status();
-                anyhow::bail!("监控 minadbd 失败: {e}");
-            }
-        }
-    };
-
-    // Always restore normal ADB immediately after sideload ends or is cancelled
-    let _ = Command::new("setprop").args(["sys.usb.config", "adb"]).status();
-    let _ = Command::new("setprop").args(["ctl.start", "adbd"]).status();
-
-    if was_cancelled {
-        emit("[Sideload] 已取消 ADB Sideload，正常 ADB 已恢复".into());
-        return Ok(logs);
-    }
-
-    match exit_status {
-        Some(st) if st.success() => {
-            let pkg = Path::new("/sideload/package.zip");
-            if pkg.exists() {
-                emit("[Sideload] 已接收到刷机包，开始刷入...".into());
-                let flash_logs = flash_package_stream_impl(pkg, on_line)?;
-                logs.extend(flash_logs);
-            } else {
-                emit("[Sideload] minadbd 已退出（未收到包）".into());
-            }
-        }
-        Some(st) => {
-            emit(format!("[Sideload] 已退出 ({st})，ADB 已恢复"));
-        }
-        None => {}
+    let flashed = sideload::run(cancel, &mut |path| {
+        on_install();
+        on_line("[Sideload] FUSE 已就绪，开始刷入，写入期间无法取消");
+        flash_package_stream_impl(path, on_line)
+    })?;
+    if let Some(lines) = flashed {
+        logs.extend(lines);
+    } else {
+        let msg = "[Sideload] 已取消 ADB Sideload";
+        on_line(msg);
+        logs.push(msg.into());
     }
     Ok(logs)
 }
@@ -2714,6 +2674,7 @@ fn run_bg_job(job: BgJob, on_line: &mut dyn FnMut(&str)) -> std::result::Result<
 }
 
 enum FlashWorkerEvent {
+    Installing,
     Line(String),
     Progress(f32),
     Done(std::result::Result<String, String>),
@@ -3107,6 +3068,7 @@ fn run() -> Result<()> {
                 dirty = true;
                 last_activity = Instant::now();
                 match ev {
+                    FlashWorkerEvent::Installing => app.flash_is_sideload = false,
                     FlashWorkerEvent::Line(line) => {
                         if let Some(p) = parse_progress_from_line(&line) {
                             app.flash_progress = Some(p);
@@ -3298,12 +3260,16 @@ fn run() -> Result<()> {
                 app.flash_started_at = Some(Instant::now());
                 app.flash_elapsed_secs = 0;
                 std::thread::spawn(move || {
-                    let res = start_adb_sideload_cancelable_impl(&cancel_flag, &mut |line| {
+                    let mut installing = false;
+                    let res = start_adb_sideload_cancelable_impl(&cancel_flag, || {
+                        installing = true;
+                        let _ = tx.send(FlashWorkerEvent::Installing);
+                    }, &mut |line| {
                         let _ = tx.send(FlashWorkerEvent::Line(line.to_string()));
                     });
                     match res {
                         Ok(_) => {
-                            let msg = if cancel_flag.load(Ordering::Relaxed) {
+                            let msg = if !installing && cancel_flag.load(Ordering::Relaxed) {
                                 "ADB Sideload 已取消，ADB 已恢复".into()
                             } else {
                                 "ADB Sideload 已结束".into()
