@@ -386,6 +386,35 @@ fn query_obj_prop_id(fd: i32, obj_id: u32, obj_type: u32, target_name: &str) -> 
     0
 }
 
+fn connector_priority(is_dsi: bool, has_active_crtc: bool, has_encoder: bool) -> u8 {
+    match (is_dsi, has_active_crtc, has_encoder) {
+        (true, true, _) => 4,
+        (true, false, true) => 3,
+        (true, false, false) => 2,
+        (false, true, _) => 1,
+        (false, false, _) => 0,
+    }
+}
+
+fn connector_has_active_crtc(fd: i32, encoder_id: u32) -> bool {
+    if encoder_id == 0 {
+        return false;
+    }
+    let mut enc = DrmModeGetEncoder {
+        encoder_id,
+        ..Default::default()
+    };
+    if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETENCODER as _, &mut enc) } != 0 || enc.crtc_id == 0
+    {
+        return false;
+    }
+    let mut crtc = DrmModeCrtc {
+        crtc_id: enc.crtc_id,
+        ..Default::default()
+    };
+    unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETCRTC as _, &mut crtc) == 0 && crtc.mode_valid != 0 }
+}
+
 pub struct DrmDisplay {
     file: File,
     connector_id: u32,
@@ -471,9 +500,11 @@ impl DrmDisplay {
             );
         }
 
-        // 2. Select connected DSI connector and keep native bootloader resolution (same hdisplay x vdisplay)
-        //    so Samsung cont_splash DSC stays 100% intact; prefer 60Hz at that exact native resolution.
-        let mut chosen: Option<(u32, u32, DrmModeModeInfo, Vec<u32>, bool)> = None;
+        // 2. Select connected DSI connector, preferring the panel currently driven by an active
+        //    bootloader CRTC (`encoder_id != 0` + `mode_valid != 0`) so dual-DSI foldables
+        //    (e.g. Galaxy Z Fold6 inner 2160x1856 vs cover 968x2376) light up whichever panel
+        //    is facing the user while keeping Samsung cont_splash DSC 100% intact.
+        let mut chosen: Option<(u32, u32, DrmModeModeInfo, Vec<u32>, u8)> = None;
         for &conn_id in &connectors {
             let mut conn = DrmModeGetConnector {
                 connector_id: conn_id,
@@ -509,9 +540,12 @@ impl DrmDisplay {
                 .find(|m| (m.type_ & DRM_MODE_TYPE_PREFERRED) != 0)
                 .unwrap_or(modes[0]);
             let is_dsi = conn.connector_type == DRM_MODE_CONNECTOR_DSI;
-            if is_dsi || chosen.is_none() {
-                chosen = Some((conn_id, conn.encoder_id, mode, conn_encs, is_dsi));
-                if is_dsi {
+            let has_encoder = conn.encoder_id != 0;
+            let has_active_crtc = connector_has_active_crtc(fd, conn.encoder_id);
+            let score = connector_priority(is_dsi, has_active_crtc, has_encoder);
+            if chosen.as_ref().is_none_or(|c| score > c.4) {
+                chosen = Some((conn_id, conn.encoder_id, mode, conn_encs, score));
+                if score == 4 {
                     break;
                 }
             }
@@ -1380,5 +1414,16 @@ mod tests {
         assert_eq!(size_of::<DrmModeObjGetProperties>(), 32);
         assert_eq!(size_of::<DrmModeGetProperty>(), 64);
         assert_eq!(size_of::<DrmModeAtomic>(), 56);
+    }
+
+    #[test]
+    fn dual_dsi_foldable_prefers_active_bootloader_panel() {
+        let inactive_dsi = connector_priority(true, false, false);
+        let bound_dsi = connector_priority(true, false, true);
+        let active_dsi = connector_priority(true, true, true);
+        let active_hdmi = connector_priority(false, true, true);
+        assert!(active_dsi > bound_dsi);
+        assert!(bound_dsi > inactive_dsi);
+        assert!(inactive_dsi > active_hdmi);
     }
 }
