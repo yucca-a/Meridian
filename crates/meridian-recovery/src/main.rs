@@ -9,6 +9,7 @@ mod lp_dm;
 mod mtp;
 mod ota;
 mod sideload;
+mod web_server;
 mod wifi;
 
 use anyhow::Result;
@@ -16,7 +17,8 @@ use display::{set_backlight_percent, Display};
 use input::{Haptics, HardwareKey, InputAction, TouchInput};
 use meridian_core::{
     BackupPartition, BackupSnapshot, DeviceInfo, FileEntry, FlashablePartition, ModuleEntry,
-    PartitionEntry, PlatformBackend, RebootTarget, WifiNetwork, WifiStatus,
+    PartitionEntry, PlatformBackend, RebootTarget, SuperLayoutInfo, WebServerStatus, WifiNetwork,
+    WifiStatus,
 };
 use meridian_ui::canvas::FontPack;
 use meridian_ui::theme::{ColorMode, SkinStyle};
@@ -1271,6 +1273,24 @@ impl PlatformBackend for AndroidBackend {
 
     fn wifi_connect(&mut self, ssid: &str, password: &str) -> Result<String> {
         wifi::connect_network(ssid, password)
+    }
+
+    fn web_server_status(&self) -> WebServerStatus {
+        web_server::status()
+    }
+
+    fn toggle_web_server(&mut self) -> Result<WebServerStatus> {
+        let st = web_server::toggle()?;
+        log_line(&format!("web_server toggled: running={} url={}", st.running, st.url));
+        Ok(st)
+    }
+
+    fn super_layout_info(&self) -> Option<SuperLayoutInfo> {
+        lp_dm::inspect_super_layout()
+    }
+
+    fn sync_recovery_to_inactive_slot(&self, on_line: &mut dyn FnMut(&str)) -> Result<String> {
+        ab::sync_recovery_to_inactive_slot(on_line)
     }
 }
 
@@ -2729,6 +2749,9 @@ fn run_bg_job(job: BgJob, on_line: &mut dyn FnMut(&str)) -> std::result::Result<
             let msg = export_current_recovery_impl().map_err(|e| e.to_string())?;
             on_line(&msg);
             Ok(msg)
+        }
+        BgJob::SyncRecoverySlot => {
+            ab::sync_recovery_to_inactive_slot(on_line).map_err(|e| e.to_string())
         }
     }
 }

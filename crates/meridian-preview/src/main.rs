@@ -248,5 +248,65 @@ fn main() -> anyhow::Result<()> {
         app.scroll_y = 450.0;
         app.backup_selected = vec!["data".into()];
     })?;
+
+    // Mount page with Super Dynamic Partition Layout card (scrolled to showcase Super card)
+    render_shot(&out_dir, "34-mount-super-oneui9-light.png", &fonts, &backend, Page::Mount, SkinStyle::OneUi, ColorMode::Light, None)?;
+    {
+        let mut pix = Pixmap::new(1080, 2316).unwrap();
+        let mut app = App { page: Page::Mount, skin: SkinStyle::HyperOs, mode: ColorMode::Dark, scroll_y: 420.0, ..App::default() };
+        app.render(&mut pix, &fonts, &backend);
+        pix.save_png(out_dir.join("35-mount-super-hyperos-dark.png"))?;
+        println!("Rendered {}", out_dir.join("35-mount-super-hyperos-dark.png").display());
+    }
+
+    // Connected Wi-Fi + Active HTTP Web Server + A/B Slot Recovery Sync previews
+    struct ConnectedAbMock(MockBackend);
+    impl PlatformBackend for ConnectedAbMock {
+        fn device_info(&self) -> meridian_core::DeviceInfo { self.0.device_info() }
+        fn partitions(&self) -> Vec<meridian_core::PartitionEntry> { self.0.partitions() }
+        fn toggle_mount(&mut self, mp: &str) -> anyhow::Result<bool> { self.0.toggle_mount(mp) }
+        fn list_dir(&self, d: &std::path::Path) -> anyhow::Result<Vec<meridian_core::FileEntry>> { self.0.list_dir(d) }
+        fn flash_package(&mut self, p: &std::path::Path) -> anyhow::Result<Vec<String>> { self.0.flash_package(p) }
+        fn wipe_target(&mut self, t: &str) -> anyhow::Result<String> { self.0.wipe_target(t) }
+        fn reboot(&mut self, t: meridian_core::RebootTarget) -> anyhow::Result<String> { self.0.reboot(t) }
+        fn is_ab_device(&self) -> bool { true }
+        fn active_slot(&self) -> Option<String> { Some("_a".into()) }
+        fn wifi_status(&self) -> meridian_core::WifiStatus {
+            meridian_core::WifiStatus {
+                available: true,
+                connected: true,
+                ssid: "Meridian-WiFi7-5G".into(),
+                ip: "192.168.1.88".into(),
+                detail: String::new(),
+            }
+        }
+        fn wifi_cached_networks(&self) -> Vec<meridian_core::WifiNetwork> {
+            vec![
+                meridian_core::WifiNetwork { ssid: "Office_6G".into(), rssi: -52, secured: true },
+                meridian_core::WifiNetwork { ssid: "Guest_2.4G".into(), rssi: -68, secured: false },
+            ]
+        }
+        fn web_server_status(&self) -> meridian_core::WebServerStatus {
+            meridian_core::WebServerStatus {
+                running: true,
+                url: "http://192.168.1.88:8080".into(),
+                root_dir: "/sdcard".into(),
+                uploads: 2,
+                downloads: 5,
+            }
+        }
+    }
+    let ab_wifi = ConnectedAbMock(MockBackend::default());
+    for (name, page, skin, mode) in [
+        ("36-wifi-http-oneui9-light.png", Page::Wifi, SkinStyle::OneUi, ColorMode::Light),
+        ("37-wifi-http-hyperos-dark.png", Page::Wifi, SkinStyle::HyperOs, ColorMode::Dark),
+        ("38-reboot-ab-sync-hyperos-light.png", Page::Reboot, SkinStyle::HyperOs, ColorMode::Light),
+    ] {
+        let mut pix = Pixmap::new(1080, 2316).unwrap();
+        let mut app = App { page, skin, mode, ..App::default() };
+        app.render(&mut pix, &fonts, &ab_wifi);
+        pix.save_png(out_dir.join(name))?;
+        println!("Rendered {}", out_dir.join(name).display());
+    }
     Ok(())
 }

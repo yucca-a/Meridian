@@ -9,7 +9,7 @@ use crate::keyboard::{keyboard_height_px, render_soft_keyboard, SoftKeyboardStat
 use crate::theme::{ColorMode, Palette, SkinStyle};
 use meridian_core::{
     BackupPartition, BackupSnapshot, DeviceInfo, FileEntry, FlashablePartition, ModuleEntry,
-    NoonAdvice, PartitionEntry, PlatformBackend, RebootTarget,
+    NoonAdvice, PartitionEntry, PlatformBackend, RebootTarget, SuperLayoutInfo,
 };
 use std::rc::Rc;
 use std::path::{Component, Path, PathBuf};
@@ -60,6 +60,7 @@ pub enum BgJob {
     ExtractZip(PathBuf),
     Paste { items: Vec<PathBuf>, dst: PathBuf, is_move: bool },
     ExportRecovery,
+    SyncRecoverySlot,
 }
 
 /// Short-lived render cache so pages never hit the filesystem / `getprop` on every frame.
@@ -74,6 +75,7 @@ pub struct UiCache {
     avb: Option<(Option<u32>, Rc<Vec<(String, String)>>)>,
     flashable: Option<Rc<Vec<FlashablePartition>>>,
     partitions: Option<Rc<Vec<PartitionEntry>>>,
+    super_layout: Option<Option<Rc<SuperLayoutInfo>>>,
     ab: Option<(bool, Option<String>)>,
     samsung: Option<bool>,
     mtp: Option<bool>,
@@ -103,8 +105,8 @@ impl TextInputModal {
     pub fn restore_data(path: PathBuf, selected: Vec<String>) -> Self {
         Self {
             kind: TextModalKind::RestoreData(path, selected),
-            title: "覆盖 Data 文件？".into(),
-            subtitle: "输入 restore 覆盖同名文件。仅限本机可信备份，保留媒体及其他文件。".into(),
+            title: "恢复 Data 应用数据？".into(),
+            subtitle: "输入 restore 清理旧应用数据并恢复备份（保留 /data/media 内置存储）。".into(),
             placeholder: "输入 restore".into(),
             confirm_label: "确认恢复".into(),
             destructive: true,
@@ -205,6 +207,7 @@ pub enum Action {
     ExportLogs,
     ToggleSelinux,
     ToggleMtp,
+    ToggleWebServer,
     ToggleModule(String),
     RemoveModule(String),
     ModulesSafeMode,
@@ -221,6 +224,7 @@ pub enum Action {
     RestoreBackup(PathBuf),
     StartAdbSideload,
     SwitchSlot(String),
+    SyncRecoveryToInactiveSlot,
     WifiScan,
     WifiToggle,
     WifiSelect(String),
@@ -765,6 +769,16 @@ impl App {
                     title: "启用一键安全模式？".into(),
                     message: "将禁用所有已安装的 Magisk / KernelSU / APatch 模块（仅写入 disable 标记，不删除文件），用于解决模块冲突导致的卡米问题。".into(),
                     confirm_label: "全部禁用".into(),
+                    destructive: true,
+                    action,
+                });
+                return true;
+            }
+            Action::SyncRecoveryToInactiveSlot => {
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: "保留 Meridian 到另一槽位？".into(),
+                    message: "将把当前槽位的独立 recovery 分区镜像同步写入非活动槽位，并执行 SHA-256 回读校验。不会修改 vendor_boot / boot，避免覆盖新 OTA 内核。".into(),
+                    confirm_label: "开始同步".into(),
                     destructive: true,
                     action,
                 });
@@ -1457,6 +1471,16 @@ impl App {
                 }
                 Err(e) => self.toast = Some(format!("MTP 切换失败: {e}")),
             },
+            Action::ToggleWebServer => match backend.toggle_web_server() {
+                Ok(st) => {
+                    self.toast = Some(if st.running {
+                        format!("无线文件服务已开启：{}", st.url)
+                    } else {
+                        "无线文件服务已关闭".into()
+                    });
+                }
+                Err(e) => self.toast = Some(format!("无线文件服务切换失败: {e}")),
+            },
             Action::ToggleModule(id) => match backend.toggle_module(&id) {
                 Ok(en) => self.toast = Some(format!("模块 {} {}", id, if en { "已启用" } else { "已禁用" })),
                 Err(e) => self.toast = Some(format!("操作失败: {e}")),
@@ -1569,6 +1593,15 @@ impl App {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("槽位切换失败: {e}")),
             },
+            Action::SyncRecoveryToInactiveSlot if self.async_jobs => {
+                self.start_bg_job("同步 Recovery 到另一槽位".into(), BgJob::SyncRecoverySlot);
+            }
+            Action::SyncRecoveryToInactiveSlot => {
+                match backend.sync_recovery_to_inactive_slot(&mut |_| {}) {
+                    Ok(msg) => self.toast = Some(msg),
+                    Err(e) => self.toast = Some(format!("同步失败: {e}")),
+                }
+            }
             Action::WifiScan => {
                 let _ = backend.wifi_scan();
             }
@@ -2023,6 +2056,13 @@ impl App {
 
     fn c_partitions(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<PartitionEntry>> {
         self.ui_cache.partitions.get_or_insert_with(|| Rc::new(b.partitions())).clone()
+    }
+
+    fn c_super_layout(&mut self, b: &dyn PlatformBackend) -> Option<Rc<SuperLayoutInfo>> {
+        self.ui_cache
+            .super_layout
+            .get_or_insert_with(|| b.super_layout_info().map(Rc::new))
+            .clone()
     }
 
     fn c_ab(&mut self, b: &dyn PlatformBackend) -> (bool, Option<String>) {
@@ -4841,6 +4881,12 @@ impl App {
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let mtp_sub = if self.c_mtp(backend) { "已开启" } else { "已关闭" };
+        let web_st = backend.web_server_status();
+        let web_sub = if web_st.running {
+            web_st.url.as_str()
+        } else {
+            "已关闭"
+        };
 
         y = self.render_settings_group(
             c,
@@ -4852,6 +4898,7 @@ impl App {
                 (IconKind::Shield, Color::from_rgba8(99, 102, 241, 255), "模块管理", "", Action::Navigate(Page::Modules)),
                 (IconKind::Wipe, Color::from_rgba8(239, 68, 68, 255), "清除锁屏密码", "", Action::ClearLockCredentials),
                 (IconKind::Mount, Color::from_rgba8(14, 165, 233, 255), "MTP 文件传输", mtp_sub, Action::ToggleMtp),
+                (IconKind::Info, Color::from_rgba8(16, 185, 129, 255), "无线文件传输 (HTTP)", web_sub, Action::ToggleWebServer),
                 (IconKind::Info, Color::from_rgba8(34, 197, 94, 255), "Wi-Fi", "", Action::Navigate(Page::Wifi)),
                 (IconKind::Tools, Color::from_rgba8(75, 85, 99, 255), "终端", "", Action::Navigate(Page::Terminal)),
                 (IconKind::Files, Color::from_rgba8(59, 130, 246, 255), "文件管理器", "", Action::Navigate(Page::Files)),
@@ -6021,7 +6068,7 @@ impl App {
         }
         let fy = y + row_h * parts.len() as f32 + c.dp(16.0);
         c.draw_text("文件系统修复", pad + c.dp(14.0), fy, c.dp(12.5), pal.text_muted, false);
-        let end_y = self.render_settings_group(
+        let mut end_y = self.render_settings_group(
             c,
             pal,
             pad,
@@ -6032,6 +6079,102 @@ impl App {
                 (IconKind::Tools, Color::from_rgba8(245, 158, 11, 255), "修复 /cache", "", Action::FsckPartition("/cache".into())),
             ],
         );
+
+        // Super Dynamic Partition Layout Card (parsed from LP metadata)
+        if let Some(sup) = self.c_super_layout(backend) {
+            let sy = end_y + c.dp(6.0);
+            c.draw_text("Super 动态分区布局", pad + c.dp(14.0), sy, c.dp(12.5), pal.text_muted, false);
+            let cy = sy + c.dp(22.0);
+            let hdr_h = c.dp(74.0);
+            let item_h = c.dp(42.0);
+            let card_h = hdr_h + item_h * sup.partitions.len() as f32 + c.dp(8.0);
+            c.fill_round_rect(pad, cy, cw, card_h, r, pal.card);
+
+            let total_gb = sup.total_bytes as f64 / 1_073_741_824.0;
+            let used_gb = sup.used_bytes as f64 / 1_073_741_824.0;
+            let free_gb = sup.total_bytes.saturating_sub(sup.used_bytes) as f64 / 1_073_741_824.0;
+            let pct = if sup.total_bytes > 0 {
+                (sup.used_bytes as f32 / sup.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            c.draw_text(
+                &format!("已分配 {:.2} GB / {:.2} GB", used_gb, total_gb),
+                pad + c.dp(18.0),
+                cy + c.dp(15.0),
+                c.dp(14.5),
+                pal.text_primary,
+                true,
+            );
+            c.draw_text_right(
+                &format!("剩余 {:.2} GB · {} 槽", free_gb, sup.slot_count),
+                pad + cw - c.dp(18.0),
+                cy + c.dp(16.0),
+                c.dp(12.0),
+                pal.text_secondary,
+                false,
+            );
+
+            let bar_x = pad + c.dp(18.0);
+            let bar_y = cy + c.dp(44.0);
+            let bar_w = cw - c.dp(36.0);
+            let bar_h = c.dp(8.0);
+            c.fill_round_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, pal.card_alt);
+            let fw = (bar_w * pct).max(if pct > 0.0 { bar_h } else { 0.0 });
+            if fw > 0.5 {
+                c.fill_round_rect(bar_x, bar_y, fw, bar_h, bar_h * 0.5, pal.accent);
+            }
+
+            for (i, lp) in sup.partitions.iter().enumerate() {
+                let ry = cy + hdr_h + i as f32 * item_h;
+                c.fill_round_rect(pad + c.dp(18.0), ry, cw - c.dp(36.0), 1.0, 0.0, pal.divider);
+                c.draw_text(
+                    &lp.name,
+                    pad + c.dp(18.0),
+                    ry + c.dp(12.0),
+                    c.dp(13.5),
+                    pal.text_primary,
+                    false,
+                );
+                let sz_lbl = if lp.size_bytes >= 1_073_741_824 {
+                    format!("{:.2} GB", lp.size_bytes as f64 / 1_073_741_824.0)
+                } else {
+                    format!("{:.0} MB", lp.size_bytes as f64 / 1_048_576.0)
+                };
+                c.draw_text_right(
+                    &sz_lbl,
+                    pad + cw - c.dp(18.0),
+                    ry + c.dp(12.5),
+                    c.dp(12.5),
+                    pal.text_secondary,
+                    false,
+                );
+                if lp.mapped {
+                    let nw = c.measure_text(&lp.name, c.dp(13.5), false);
+                    let bx = pad + c.dp(26.0) + nw;
+                    let bw = c.dp(46.0);
+                    let bh = c.dp(19.0);
+                    c.fill_round_rect(
+                        bx,
+                        ry + c.dp(11.0),
+                        bw,
+                        bh,
+                        c.dp(9.5),
+                        Color::from_rgba8(16, 185, 129, 32),
+                    );
+                    c.draw_text_centered(
+                        "已映射",
+                        bx + bw * 0.5,
+                        ry + c.dp(14.5),
+                        c.dp(10.0),
+                        Color::from_rgba8(16, 185, 129, 255),
+                        true,
+                    );
+                }
+            }
+            end_y = cy + card_h + c.dp(16.0);
+        }
+
         self.finish_scroll_bounds(c, end_y);
         self.render_sub_header_overlay(c, pal, "分区挂载");
     }
@@ -6042,11 +6185,12 @@ impl App {
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
-        // A/B Slot Card (shows live slot switcher on A/B devices; informational on Non-A/B)
+        // A/B Slot Card (shows live slot switcher + Recovery preservation on A/B devices)
         let (is_ab_dev, slot_now) = self.c_ab(backend);
         if is_ab_dev {
             let cur = slot_now.unwrap_or_else(|| "_a".into());
-            let card_h = c.dp(92.0);
+            let other_lbl = if cur == "_b" { "Slot A" } else { "Slot B" };
+            let card_h = c.dp(138.0);
             c.fill_round_rect(pad, y, cw, card_h, r, pal.card);
             c.draw_text(
                 &format!("A/B 活动槽位：Slot {}", if cur == "_b" { "B" } else { "A" }),
@@ -6073,6 +6217,24 @@ impl App {
                 );
                 self.hitboxes.push(HitBox { x: bx, y: by, w: bw, h: bh, action: Action::SwitchSlot((*val).into()) });
             }
+            let sync_y = by + bh + c.dp(10.0);
+            let sync_w = cw - c.dp(36.0);
+            c.fill_round_rect(pad + c.dp(18.0), sync_y, sync_w, bh, bh * 0.5, pal.card_alt);
+            c.draw_text_centered(
+                &format!("保留 Meridian Recovery 到 {other_lbl}"),
+                pad + c.dp(18.0) + sync_w * 0.5,
+                sync_y + c.dp(9.0),
+                c.dp(12.5),
+                pal.accent,
+                true,
+            );
+            self.hitboxes.push(HitBox {
+                x: pad + c.dp(18.0),
+                y: sync_y,
+                w: sync_w,
+                h: bh,
+                action: Action::SyncRecoveryToInactiveSlot,
+            });
             y += card_h + c.dp(14.0);
         }
 
@@ -6237,7 +6399,7 @@ impl App {
             return;
         }
 
-        // 2. If connected, show clean One UI 9 "当前网络" card
+        // 2. If connected, show clean One UI 9 "当前网络" card + LAN HTTP File Server card
         if st.connected && !st.ssid.is_empty() {
             c.draw_text("当前网络", pad + c.dp(18.0), y, c.dp(13.0), pal.text_muted, false);
             y += c.dp(24.0);
@@ -6251,7 +6413,49 @@ impl App {
                 "已连接".to_string()
             };
             c.draw_text(&sub, pad + c.dp(62.0), y + c.dp(40.0), c.dp(12.5), pal.accent, false);
-            y += ch + c.dp(20.0);
+            y += ch + c.dp(14.0);
+
+            // LAN HTTP File Server Card (zero-driver Wi-Fi ROM & backup transfer)
+            let ws = backend.web_server_status();
+            let wh = c.dp(74.0);
+            c.fill_round_rect(pad, y, cw, wh, r, pal.card);
+            let wtitle = if ws.running {
+                ws.url.as_str()
+            } else {
+                "无线文件传输 (HTTP)"
+            };
+            let wsub = if ws.running {
+                format!("浏览器访问 · 共享 {} · 上传 {} / 下载 {}", ws.root_dir, ws.uploads, ws.downloads)
+            } else {
+                "开启后可用电脑或手机浏览器直传 ROM 与备份".to_string()
+            };
+            c.draw_text(
+                wtitle,
+                pad + c.dp(20.0),
+                y + c.dp(15.0),
+                c.dp(15.5),
+                if ws.running { pal.accent } else { pal.text_primary },
+                true,
+            );
+            c.draw_text(
+                &Self::truncate_with_ellipsis(c, &wsub, cw - c.dp(100.0), c.dp(12.0), false),
+                pad + c.dp(20.0),
+                y + c.dp(42.0),
+                c.dp(12.0),
+                pal.text_secondary,
+                false,
+            );
+            self.draw_oneui_switch(c, pal, pad + cw - c.dp(20.0), y + wh * 0.5, ws.running);
+            if self.wifi_selected_ssid.is_none() {
+                self.hitboxes.push(HitBox {
+                    x: pad,
+                    y,
+                    w: cw,
+                    h: wh,
+                    action: Action::ToggleWebServer,
+                });
+            }
+            y += wh + c.dp(18.0);
         }
 
         // 3. Authentic One UI 9 "可用的网络" card (with smooth Pull-to-Refresh offset + floating white circular 4-dot spinner!)
@@ -6347,7 +6551,7 @@ impl App {
         y += row_h * total_rows as f32 + c.dp(20.0);
 
         self.finish_scroll_bounds(c, y);
-        self.render_sub_header_overlay(c, pal, "Wi-Fi");
+        self.render_sub_header_overlay(c, pal, if self.is_hyperos() { "WLAN" } else { "Wi-Fi" });
 
         // Bottom-Docked Password Sheet + Unified Multi-Page Soft Keyboard Overlay
         if let Some(sel_ssid) = self.wifi_selected_ssid.clone() {
@@ -7457,5 +7661,20 @@ mod tests {
         app.invalidate_caches();
         let c = app.c_sorted_dir(&backend);
         assert!(!Rc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn web_server_toggle_and_sync_recovery_slot_actions() {
+        let mut b = MockBackend::default();
+        let mut app = App { async_jobs: true, ..App::default() };
+
+        app.execute_action(Action::ToggleWebServer, &mut b);
+        assert!(app.toast.as_deref().unwrap_or("").contains("http://"));
+
+        app.execute_action(Action::SyncRecoveryToInactiveSlot, &mut b);
+        assert_eq!(app.page, Page::FlashConsole);
+        assert!(matches!(app.pending_job, Some(BgJob::SyncRecoverySlot)));
+
+        assert!(app.c_super_layout(&b).is_some());
     }
 }

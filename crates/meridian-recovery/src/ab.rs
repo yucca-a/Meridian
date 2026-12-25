@@ -2,8 +2,9 @@
 //! slot switcher (updates `bootloader_control` at offset 2048 of `/misc` with CRC32-LE,
 //! zero dependency on external `bootctl` binaries).
 
-use anyhow::{bail, Result};
-use std::fs::OpenOptions;
+use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
@@ -241,16 +242,61 @@ fn prepare_bc_for_ota(
     Ok(())
 }
 
-/// Guard `/misc` `bootloader_control` before fallback OTA writes to `target_slot`:
-/// 1. Reject if a Virtual A/B snapshot merge is pending (`SNAPSHOTTED` / `MERGING`).
-/// 2. Pin BCB active slot back to `running_slot` (in case user switched slot before rebooting)
-///    and mark `target_slot` unbootable so a mid-flash failure can never boot a half-written slot.
+fn bootctl_bin() -> Option<&'static str> {
+    ["/system/bin/bootctl", "/sbin/bootctl"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+}
+
+/// Guard boot-control slot state before fallback OTA writes to `target_slot`:
+/// 1. Reject if `/misc` reports a pending Virtual A/B snapshot merge (`SNAPSHOTTED`/`MERGING`).
+/// 2. Prefer Vendor `bootctl` HAL (covers both GPT-attribute Qualcomm devices and misc-bootctrl):
+///    mark `target_slot` unbootable and pin active slot back to `running_slot` if pre-switched.
+/// 3. Fall back to `/misc` `BCAB` ONLY when `/misc` already contains a valid `BCAB` header
+///    (avoiding writing unused `BCAB` bytes onto GPT-only bootloaders).
 pub fn prepare_inactive_slot_for_ota(running_slot: &str, target_slot: &str) -> Result<()> {
     let (run_idx, tgt_idx) = match (running_slot, target_slot) {
         ("_a", "_b") => (0usize, 1usize),
         ("_b", "_a") => (1usize, 0usize),
         _ => bail!("无效的 A/B 槽位组合: running={running_slot}, target={target_slot}"),
     };
+
+    // 1. Always check Virtual A/B merge_status if /misc has valid BCAB
+    if let Some(bcb) = read_bcb_slot_state() {
+        if bcb.has_pending_merge() {
+            bail!(
+                "检测到未完成的 Virtual A/B 快照合并（merge_status={}），请先重启进入系统完成合并后再刷入 OTA",
+                bcb.merge_status
+            );
+        }
+    }
+
+    // 2. Prefer Vendor bootctl HAL (works on Qualcomm GPT-attribute A/B devices)
+    if let Some(bc_bin) = bootctl_bin() {
+        let mut hal_ok = false;
+        if let Ok(st) = Command::new(bc_bin)
+            .args(["set-slot-as-unbootable", &tgt_idx.to_string()])
+            .status()
+        {
+            if st.success() {
+                hal_ok = true;
+            }
+        }
+        // Only reset active boot slot if bootctl reports next active slot differs from running_slot
+        if let Ok(out) = Command::new(bc_bin).arg("get-active-boot-slot").output() {
+            let cur_active = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if cur_active == tgt_idx.to_string() {
+                let _ = Command::new(bc_bin)
+                    .args(["set-active-boot-slot", &run_idx.to_string()])
+                    .status();
+            }
+        }
+        if hal_ok {
+            return Ok(());
+        }
+    }
+
+    // 3. Fallback: update /misc BCAB only if this device actually uses /misc BCAB
     let Some(misc_path) = find_misc_block() else {
         return Ok(());
     };
@@ -259,23 +305,106 @@ pub fn prepare_inactive_slot_for_ota(running_slot: &str, target_slot: &str) -> R
     let mut raw = [0u8; 32];
     f.read_exact(&mut raw)?;
 
-    let mut bc = parse_bcb_control(&raw).unwrap_or(BootloaderControl {
-        slot_suffix: if run_idx == 0 { *b"_a\0\0" } else { *b"_b\0\0" },
-        magic: BOOT_CTRL_MAGIC,
-        version: BOOT_CTRL_VERSION,
-        nb_slot: 2,
-        recovery_tries_remaining: 0,
-        merge_status: 0,
-        slot_info: [SlotMetadata::default(); 4],
-        reserved1: [0u8; 8],
-        crc32_le: 0,
-    });
+    let Some(mut bc) = parse_bcb_control(&raw) else {
+        // Device uses GPT partition attributes (no BCAB in /misc); do not fabricate one.
+        return Ok(());
+    };
     prepare_bc_for_ota(&mut bc, run_idx, tgt_idx)?;
     let final_bytes: [u8; 32] = unsafe { std::mem::transmute(bc) };
     f.seek(SeekFrom::Start(BCB_AB_OFFSET))?;
     f.write_all(&final_bytes)?;
     f.sync_all()?;
     Ok(())
+}
+
+/// Stream-copy `src_path` to `dst_path` in 1 MiB chunks and verify the written bytes via SHA-256.
+fn copy_and_verify_partition(
+    src_path: &Path,
+    dst_path: &Path,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<(u64, String)> {
+    let mut src = File::open(src_path).with_context(|| format!("打开源分区失败: {}", src_path.display()))?;
+    let total = src.seek(SeekFrom::End(0))?;
+    src.seek(SeekFrom::Start(0))?;
+    if total == 0 {
+        bail!("源分区大小为 0");
+    }
+
+    let mut dst = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dst_path)
+        .with_context(|| format!("打开目标分区失败: {}", dst_path.display()))?;
+    let dst_len = dst.seek(SeekFrom::End(0))?;
+    if dst_len < total {
+        bail!("目标分区容量 ({dst_len}) 小于源分区 ({total})");
+    }
+    dst.seek(SeekFrom::Start(0))?;
+
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut written = 0u64;
+    let mut src_hasher = Sha256::new();
+    let mut last_pct = 999u64;
+    while written < total {
+        let want = ((total - written) as usize).min(buf.len());
+        let n = src.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        src_hasher.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+        written += n as u64;
+        let pct = (written * 80) / total;
+        if pct != last_pct && pct % 10 == 0 {
+            last_pct = pct;
+            on_line(&format!("[进度] {pct}%"));
+        }
+    }
+    dst.sync_all()?;
+    let expected = src_hasher.finalize();
+
+    // Read-back SHA-256 verification on target partition
+    on_line("[Meridian] 正在回读校验目标槽位 SHA-256…");
+    dst.seek(SeekFrom::Start(0))?;
+    let mut dst_hasher = Sha256::new();
+    let mut verified = 0u64;
+    while verified < written {
+        let want = ((written - verified) as usize).min(buf.len());
+        let n = dst.read(&mut buf[..want])?;
+        if n == 0 {
+            bail!("目标分区校验读取提前结束");
+        }
+        dst_hasher.update(&buf[..n]);
+        verified += n as u64;
+    }
+    let actual = dst_hasher.finalize();
+    if actual != expected {
+        bail!("目标槽位回读校验失败（SHA-256 不匹配）");
+    }
+    let hex: String = expected.iter().map(|b| format!("{b:02x}")).collect();
+    on_line("[进度] 100%");
+    Ok((written, hex))
+}
+
+/// Preserve Meridian Recovery after an A/B OTA by mirroring the active slot's dedicated
+/// `recovery_{a,b}` partition to the inactive slot (with SHA-256 read-back verification).
+/// Refuses to copy `vendor_boot`/`boot` since those carry OTA-version-specific kernels/DTBs.
+pub fn sync_recovery_to_inactive_slot(on_line: &mut dyn FnMut(&str)) -> Result<String> {
+    let running = current_slot_suffix()
+        .ok_or_else(|| anyhow::anyhow!("当前设备非 A/B 分区，无需同步 Recovery 槽位"))?;
+    let target = if running == "_a" { "_b" } else { "_a" };
+    let src = format!("/dev/block/by-name/recovery{running}");
+    let dst = format!("/dev/block/by-name/recovery{target}");
+    if !Path::new(&src).exists() || !Path::new(&dst).exists() {
+        bail!(
+            "当前设备无独立 recovery_a/recovery_b 分区（Recovery 与 vendor_boot/boot 共用）；为避免覆盖新 OTA 内核，请刷入匹配新版本的 Recovery 镜像"
+        );
+    }
+    on_line(&format!("[Meridian] 同步 Recovery: recovery{running} -> recovery{target}"));
+    let (bytes, sha) = copy_and_verify_partition(Path::new(&src), Path::new(&dst), on_line)?;
+    let mb = bytes as f64 / 1_048_576.0;
+    on_line(&format!("[Meridian] 同步完成 ({mb:.1} MB · SHA256 {}…)", &sha[..12]));
+    Ok(format!("已将 Meridian Recovery 同步到槽位 {target}（{mb:.1} MB，校验通过）"))
 }
 
 /// Switch active A/B slot to `"_a"` or `"_b"` by updating AOSP `bootloader_control` in `/misc`
@@ -392,5 +521,27 @@ mod tests {
         assert!(prepare_bc_for_ota(&mut bc, 0, 1).is_err());
         bc.merge_status = 3;
         assert!(prepare_bc_for_ota(&mut bc, 0, 1).is_err());
+    }
+
+    #[test]
+    fn copy_and_verify_partition_checks_sha256() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("meridian-ab-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let src = dir.join("recovery_a");
+        let dst = dir.join("recovery_b");
+        let payload = vec![0x5Au8; 256 * 1024 + 137];
+        std::fs::write(&src, &payload)?;
+        std::fs::write(&dst, vec![0u8; payload.len()])?;
+
+        let mut logs = Vec::new();
+        let (bytes, sha) = copy_and_verify_partition(&src, &dst, &mut |l| logs.push(l.to_string()))?;
+        assert_eq!(bytes as usize, payload.len());
+        assert_eq!(sha.len(), 64);
+        assert_eq!(std::fs::read(&dst)?, payload);
+        assert!(logs.iter().any(|l| l.contains("100%")));
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

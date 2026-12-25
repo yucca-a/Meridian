@@ -53,10 +53,6 @@ fn lp_log(msg: &str) {
     }
 }
 
-fn read_u16_le(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-
 fn read_u32_le(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
@@ -369,6 +365,53 @@ pub fn read_super_partitions(super_dev: &str) -> Result<Vec<LogicalPartition>> {
         }
     }
     Ok(out)
+}
+
+/// Inspect the `super` block device LP metadata and return total/used size + logical partitions.
+pub fn inspect_super_layout() -> Option<meridian_core::SuperLayoutInfo> {
+    let super_dev = find_super_block_dev()?;
+    let mut f = File::open(&super_dev).ok()?;
+    let total_bytes = f.seek(SeekFrom::End(0)).unwrap_or(0);
+
+    let mut geom = [0u8; 64];
+    f.seek(SeekFrom::Start(LP_GEOMETRY_OFFSET)).ok()?;
+    f.read_exact(&mut geom).ok()?;
+    if read_u32_le(&geom, 0) != LP_GEOMETRY_MAGIC {
+        f.seek(SeekFrom::Start(LP_GEOMETRY_OFFSET + LP_GEOMETRY_SIZE)).ok()?;
+        f.read_exact(&mut geom).ok()?;
+        if read_u32_le(&geom, 0) != LP_GEOMETRY_MAGIC {
+            return None;
+        }
+    }
+    let slot_count = read_u32_le(&geom, 44).max(1);
+    let logical = read_super_partitions(&super_dev).ok()?;
+
+    let mut used_bytes = 0u64;
+    let mut partitions: Vec<meridian_core::SuperPartitionEntry> = logical
+        .into_iter()
+        .map(|p| {
+            let sz: u64 = p
+                .extents
+                .iter()
+                .map(|e| e.num_sectors.saturating_mul(512))
+                .sum();
+            used_bytes = used_bytes.saturating_add(sz);
+            let mapped = Path::new(&format!("/dev/block/mapper/{}", p.name)).exists();
+            meridian_core::SuperPartitionEntry {
+                name: p.name,
+                size_bytes: sz,
+                mapped,
+            }
+        })
+        .collect();
+    partitions.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+
+    Some(meridian_core::SuperLayoutInfo {
+        total_bytes,
+        used_bytes,
+        slot_count,
+        partitions,
+    })
 }
 
 fn init_dm_buf(buf: &mut [u8], name: &str, flags: u32, target_count: u32) {

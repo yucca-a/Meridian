@@ -133,6 +133,30 @@ pub struct WifiNetwork {
     pub secured: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct WebServerStatus {
+    pub running: bool,
+    pub url: String,
+    pub root_dir: String,
+    pub uploads: u64,
+    pub downloads: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SuperPartitionEntry {
+    pub name: String,
+    pub size_bytes: u64,
+    pub mapped: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SuperLayoutInfo {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub slot_count: u32,
+    pub partitions: Vec<SuperPartitionEntry>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoonAdvice {
     /// 11:30 - 13:30: Prime flashing window ("午时已到，宜刷机")
@@ -510,6 +534,43 @@ pub trait PlatformBackend {
     }
     fn wifi_connect(&mut self, ssid: &str, _password: &str) -> anyhow::Result<String> {
         Ok(format!("已尝试连接 {ssid}（模拟模式）"))
+    }
+    fn web_server_status(&self) -> WebServerStatus {
+        WebServerStatus {
+            running: false,
+            url: "http://192.168.1.88:8080".into(),
+            root_dir: "/sdcard".into(),
+            uploads: 0,
+            downloads: 0,
+        }
+    }
+    fn toggle_web_server(&mut self) -> anyhow::Result<WebServerStatus> {
+        Ok(WebServerStatus {
+            running: true,
+            url: "http://192.168.1.88:8080".into(),
+            root_dir: "/sdcard".into(),
+            uploads: 0,
+            downloads: 0,
+        })
+    }
+    fn super_layout_info(&self) -> Option<SuperLayoutInfo> {
+        Some(SuperLayoutInfo {
+            total_bytes: 11_744_051_200,
+            used_bytes: 8_921_030_656,
+            slot_count: 2,
+            partitions: vec![
+                SuperPartitionEntry { name: "system_a".into(), size_bytes: 4_120_000_000, mapped: true },
+                SuperPartitionEntry { name: "vendor_a".into(), size_bytes: 1_850_000_000, mapped: true },
+                SuperPartitionEntry { name: "product_a".into(), size_bytes: 2_310_000_000, mapped: false },
+                SuperPartitionEntry { name: "system_ext_a".into(), size_bytes: 520_000_000, mapped: false },
+                SuperPartitionEntry { name: "odm_a".into(), size_bytes: 121_030_656, mapped: true },
+            ],
+        })
+    }
+    fn sync_recovery_to_inactive_slot(&self, on_line: &mut dyn FnMut(&str)) -> anyhow::Result<String> {
+        let msg = "已将 Meridian Recovery 同步到非活动槽位（模拟模式）".to_string();
+        on_line(&msg);
+        Ok(msg)
     }
 }
 
