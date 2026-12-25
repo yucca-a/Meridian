@@ -432,17 +432,8 @@ pub fn try_flash(path: &Path, emit: &mut dyn FnMut(String)) -> Result<bool> {
         Some("_b") => ("_b", "_a"),
         _ => bail!("非 A/B 设备或当前槽位未知，已拒绝写入"),
     };
-    if let Some(bcb) = super::ab::read_bcb_slot_state() {
-        ensure!(
-            !bcb.has_pending_merge(),
-            "检测到未完成的 Virtual A/B 快照合并（merge_status={}），请先重启进入系统完成合并后再刷入 OTA",
-            bcb.merge_status
-        );
-        if bcb.active_slot.as_deref() == Some(slot) {
-            emit(format!(
-                "[OTA] 警告：BCB 下次启动槽位已指向目标槽位 {slot}，写入前将先保护并锁定回当前槽位 {running}"
-            ));
-        }
+    if super::ab::check_slot_state()? == Some(slot) {
+        emit(format!("[OTA] 注意：BCB 下次启动已指向目标槽位 {slot}"));
     }
     emit(format!("[OTA] A/B 整包，当前运行 {running} -> 目标槽位 {slot}"));
     if let Some(bin) = tool("update_engine_sideload") {

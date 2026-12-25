@@ -343,5 +343,17 @@ fn main() -> anyhow::Result<()> {
         app.decrypt.verifying = true;
         app.decrypt.verify_spin_phase = 1.2;
     })?;
+    render_variants(&out_dir, "44-switch-slot", &fonts, &backend, |app| {
+        app.page = Page::FlashConsole;
+        app.flash_title = "切换启动槽位".into();
+        app.flash_progress = Some(0.0);
+        app.flash_post_actions = false;
+        app.flash_finished_ok = Some(false);
+        app.flash_logs = vec![
+            "[Meridian] 任务已开始，正在后台执行…".into(),
+            "[Meridian] 正在检查快照状态，目标槽位 _b".into(),
+            "[错误] 槽位切换失败: 检测到未完成的 Virtual A/B 快照合并，请先重启进入系统完成合并。".into(),
+        ];
+    })?;
     Ok(())
 }

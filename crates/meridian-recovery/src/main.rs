@@ -2801,6 +2801,12 @@ fn run_bg_job(job: BgJob, on_line: &mut dyn FnMut(&str)) -> std::result::Result<
             on_line(&msg);
             Ok(msg)
         }
+        BgJob::SwitchSlot(slot) => {
+            on_line(&format!("[Meridian] 正在检查快照状态，目标槽位 {slot}"));
+            let msg = ab::set_active_slot(&slot).map_err(|e| format!("槽位切换失败: {e:#}"))?;
+            log_line(&format!("A/B slot switch: {msg}"));
+            Ok(msg)
+        }
         BgJob::SyncRecoverySlot => {
             ab::sync_recovery_to_inactive_slot(on_line).map_err(|e| e.to_string())
         }

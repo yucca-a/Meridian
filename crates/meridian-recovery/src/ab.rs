@@ -1,6 +1,4 @@
-//! Clean-room AOSP A/B (Virtual A/B) slot detection and Bootloader Control Block (BCB)
-//! slot switcher (updates `bootloader_control` at offset 2048 of `/misc` with CRC32-LE,
-//! zero dependency on external `bootctl` binaries).
+//! A/B slot detection and guarded bootctl / AOSP bootloader_control updates.
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -13,24 +11,108 @@ const BOOT_CTRL_MAGIC: u32 = 0x4241_4342; // "BCAB" little-endian
 const BOOT_CTRL_VERSION: u8 = 1;
 const BCB_AB_OFFSET: u64 = 2048; // offsetof(bootloader_message_ab, slot_suffix)
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct SlotMetadata {
-    priority_tries_flags: u16, // priority:4 | tries_remaining:3 | successful_boot:1 | verity_corrupted:1 | reserved:7
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BootloaderControl([u8; 32]);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct BootloaderControl {
-    slot_suffix: [u8; 4],
-    magic: u32,
-    version: u8,
-    nb_slot: u8,
-    recovery_tries_remaining: u8,
-    merge_status: u8,
-    slot_info: [SlotMetadata; 4],
-    reserved1: [u8; 8],
-    crc32_le: u32,
+impl BootloaderControl {
+    const SUFFIX_A: [u8; 4] = *b"_a\0\0";
+    const SUFFIX_B: [u8; 4] = *b"_b\0\0";
+
+    fn parse(raw: [u8; 32]) -> Result<Self> {
+        let magic = u32::from_le_bytes(raw[4..8].try_into().context("读取魔数失败")?);
+        if magic != BOOT_CTRL_MAGIC {
+            bail!(
+                "无效的 BootloaderControl 魔数: 0x{magic:08x}（期望 0x{BOOT_CTRL_MAGIC:08x}）"
+            );
+        }
+
+        let version = raw[8];
+        if version != BOOT_CTRL_VERSION {
+            bail!("不支持的 BootloaderControl 版本: {version}（期望 {BOOT_CTRL_VERSION}）");
+        }
+
+        let stored_crc = u32::from_le_bytes(raw[28..32].try_into().context("读取 CRC32 失败")?);
+        let calc_crc = crc32_ieee(&raw[..28]);
+        if stored_crc != calc_crc {
+            bail!(
+                "BootloaderControl CRC32 校验失败: 存储值 0x{stored_crc:08x}，计算值 0x{calc_crc:08x}"
+            );
+        }
+
+        let flags = u16::from_le_bytes([raw[9], raw[10]]);
+        let slot_count = flags & 0x07;
+        if slot_count != 2 {
+            bail!("不支持的槽位数量: {slot_count}（期望 2）");
+        }
+
+        Ok(Self(raw))
+    }
+
+    fn active_slot(&self) -> Option<&'static str> {
+        match &self.0[0..4] {
+            b"_a\0\0" => Some("_a"),
+            b"_b\0\0" => Some("_b"),
+            _ => None,
+        }
+    }
+
+    // AOSP boot_control_definition.h: three consecutive packed 3-bit fields.
+    fn merge_status(&self) -> u8 {
+        let flags = u16::from_le_bytes([self.0[9], self.0[10]]);
+        ((flags >> 6) & 0x07) as u8
+    }
+
+    fn prepare_ota(&mut self, running: usize, target: usize) -> Result<()> {
+        check_merge(self.merge_status())?;
+        if running >= 2 || target >= 2 || running == target {
+            bail!("无效的 OTA 槽位组合: running={running}, target={target}（必须为互补的 0/1）");
+        }
+
+        self.set_suffix(running);
+
+        let running_b0 = &mut self.0[12 + 2 * running];
+        *running_b0 = (*running_b0 & 0x80) | (7 << 4) | 15;
+
+        self.0[12 + 2 * target] = 0;
+
+        self.update_crc();
+        Ok(())
+    }
+
+    fn set_active(&mut self, target: usize) -> Result<()> {
+        check_merge(self.merge_status())?;
+        if target >= 2 {
+            bail!("无效的目标槽位索引: {target}（必须为 0 或 1）");
+        }
+
+        let other = 1 - target;
+        self.set_suffix(target);
+
+        self.0[12 + 2 * target] = (7 << 4) | 15;
+        self.0[13 + 2 * target] &= !0x01;
+
+        let other_b0 = &mut self.0[12 + 2 * other];
+        if (*other_b0 & 0x0f) == 15 {
+            *other_b0 = (*other_b0 & 0xf0) | 14;
+        }
+
+        self.update_crc();
+        Ok(())
+    }
+
+    fn set_suffix(&mut self, slot: usize) {
+        let suffix = if slot == 0 {
+            Self::SUFFIX_A
+        } else {
+            Self::SUFFIX_B
+        };
+        self.0[0..4].copy_from_slice(&suffix);
+    }
+
+    fn update_crc(&mut self) {
+        let crc = crc32_ieee(&self.0[..28]);
+        self.0[28..32].copy_from_slice(&crc.to_le_bytes());
+    }
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {
@@ -171,19 +253,6 @@ pub fn probe_flashable_partitions() -> Vec<meridian_core::FlashablePartition> {
     out
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BcbSlotState {
-    pub active_slot: Option<String>,
-    /// AOSP MergeStatus: 0=NONE, 1=UNKNOWN, 2=SNAPSHOTTED, 3=MERGING, 4=CANCELLED
-    pub merge_status: u8,
-}
-
-impl BcbSlotState {
-    pub fn has_pending_merge(&self) -> bool {
-        matches!(self.merge_status, 2 | 3)
-    }
-}
-
 fn find_misc_block() -> Option<&'static str> {
     [
         "/dev/block/by-name/misc",
@@ -193,128 +262,121 @@ fn find_misc_block() -> Option<&'static str> {
     .find(|p| Path::new(p).exists())
 }
 
-fn parse_bcb_control(raw: &[u8; 32]) -> Option<BootloaderControl> {
-    let bc: BootloaderControl =
-        unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const BootloaderControl) };
-    if bc.magic != BOOT_CTRL_MAGIC || bc.version != BOOT_CTRL_VERSION {
-        return None;
-    }
-    if crc32_ieee(&raw[..28]) != bc.crc32_le {
-        return None;
-    }
-    Some(bc)
-}
-
-/// Read the validated AOSP `bootloader_control` struct at `/misc` offset 2048.
-pub fn read_bcb_slot_state() -> Option<BcbSlotState> {
-    let misc_path = find_misc_block()?;
-    let mut f = OpenOptions::new().read(true).open(misc_path).ok()?;
-    f.seek(SeekFrom::Start(BCB_AB_OFFSET)).ok()?;
-    let mut raw = [0u8; 32];
-    f.read_exact(&mut raw).ok()?;
-    let bc = parse_bcb_control(&raw)?;
-    let s = std::str::from_utf8(&bc.slot_suffix)
-        .ok()
-        .map(|s| s.trim_end_matches('\0').to_string())
-        .filter(|s| s == "_a" || s == "_b");
-    Some(BcbSlotState {
-        active_slot: s,
-        merge_status: bc.merge_status,
-    })
-}
-
-fn prepare_bc_for_ota(
-    bc: &mut BootloaderControl,
-    running_idx: usize,
-    target_idx: usize,
-) -> Result<()> {
-    if matches!(bc.merge_status, 2 | 3) {
-        bail!("检测到未完成的 Virtual A/B 快照合并（merge_status={}），请先重启进入系统完成合并后再刷入 OTA", bc.merge_status);
-    }
-    bc.slot_suffix = if running_idx == 0 { *b"_a\0\0" } else { *b"_b\0\0" };
-    // Keep currently booted slot bootable at highest priority while overwriting target slot
-    let run_succ = bc.slot_info[running_idx].priority_tries_flags & (1 << 7);
-    bc.slot_info[running_idx].priority_tries_flags = 15 | (7 << 4) | run_succ;
-    // Mark inactive target slot unbootable (priority=0, tries=0, successful=0) during write
-    bc.slot_info[target_idx].priority_tries_flags = 0;
-    let bytes: [u8; 32] = unsafe { std::mem::transmute(*bc) };
-    bc.crc32_le = crc32_ieee(&bytes[..28]);
-    Ok(())
-}
-
 fn bootctl_bin() -> Option<&'static str> {
     ["/system/bin/bootctl", "/sbin/bootctl"]
         .into_iter()
         .find(|p| Path::new(p).exists())
 }
 
-/// Guard boot-control slot state before fallback OTA writes to `target_slot`:
-/// 1. Reject if `/misc` reports a pending Virtual A/B snapshot merge (`SNAPSHOTTED`/`MERGING`).
-/// 2. Prefer Vendor `bootctl` HAL (covers both GPT-attribute Qualcomm devices and misc-bootctrl):
-///    mark `target_slot` unbootable and pin active slot back to `running_slot` if pre-switched.
-/// 3. Fall back to `/misc` `BCAB` ONLY when `/misc` already contains a valid `BCAB` header
-///    (avoiding writing unused `BCAB` bytes onto GPT-only bootloaders).
-pub fn prepare_inactive_slot_for_ota(running_slot: &str, target_slot: &str) -> Result<()> {
-    let (run_idx, tgt_idx) = match (running_slot, target_slot) {
-        ("_a", "_b") => (0usize, 1usize),
-        ("_b", "_a") => (1usize, 0usize),
-        _ => bail!("无效的 A/B 槽位组合: running={running_slot}, target={target_slot}"),
-    };
+// AOSP bootloader_message.h: misc_system_space_layout starts with the
+// independent, packed 64-byte misc_virtual_ab_message (also on GPT devices).
+const VIRTUAL_AB_OFFSET: u64 = 32 * 1024;
+const VIRTUAL_AB_MAGIC: u32 = 0x5674_0ab0;
 
-    // 1. Always check Virtual A/B merge_status if /misc has valid BCAB
-    if let Some(bcb) = read_bcb_slot_state() {
-        if bcb.has_pending_merge() {
-            bail!(
-                "检测到未完成的 Virtual A/B 快照合并（merge_status={}），请先重启进入系统完成合并后再刷入 OTA",
-                bcb.merge_status
-            );
+fn check_merge(status: u8) -> Result<()> {
+    match status {
+        0 | 4 => Ok(()), // NONE or CANCELLED
+        2 | 3 => bail!("检测到未完成的 Virtual A/B 快照合并，请先重启进入系统完成合并。"),
+        _ => bail!("快照合并状态未知（{status}），已拒绝写入"),
+    }
+}
+
+fn read_control(f: &mut (impl Read + Seek)) -> Result<Option<BootloaderControl>> {
+    f.seek(SeekFrom::Start(VIRTUAL_AB_OFFSET))?;
+    let mut msg = [0; 64];
+    f.read_exact(&mut msg).context("读取 Virtual A/B 状态失败")?;
+    if msg[1..5] == VIRTUAL_AB_MAGIC.to_le_bytes() {
+        if msg[0] != 2 {
+            bail!("无法识别 Virtual A/B 记录版本 {}", msg[0]);
         }
+        check_merge(msg[5])?;
     }
 
-    // 2. Prefer Vendor bootctl HAL (works on Qualcomm GPT-attribute A/B devices)
-    if let Some(bc_bin) = bootctl_bin() {
-        let mut hal_ok = false;
-        if let Ok(st) = Command::new(bc_bin)
-            .args(["set-slot-as-unbootable", &tgt_idx.to_string()])
-            .status()
+    f.seek(SeekFrom::Start(BCB_AB_OFFSET))?;
+    let mut raw = [0; 32];
+    f.read_exact(&mut raw)?;
+    // The bootloader may use a private format or GPT instead of BCAB.
+    if raw[4..8] != BOOT_CTRL_MAGIC.to_le_bytes() {
+        return Ok(None);
+    }
+    let bc = BootloaderControl::parse(raw)?;
+    check_merge(bc.merge_status())?;
+    Ok(Some(bc))
+}
+
+fn check_hal_merge(bin: &str) -> Result<()> {
+    let out = Command::new(bin).arg("get-snapshot-merge-status").output()?;
+    if !out.status.success() {
+        // Only the 1.0 HAL lacks the snapshot API. A failure on a newer
+        // HAL must not be treated as evidence that no merge is happening.
+        let info = Command::new(bin).arg("hal-info").output()?;
+        if info.status.success()
+            && String::from_utf8_lossy(&info.stdout).trim()
+                == "HAL Version: android.hardware.boot@1.0::IBootControl"
         {
-            if st.success() {
-                hal_ok = true;
-            }
-        }
-        // Only reset active boot slot if bootctl reports next active slot differs from running_slot
-        if let Ok(out) = Command::new(bc_bin).arg("get-active-boot-slot").output() {
-            let cur_active = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if cur_active == tgt_idx.to_string() {
-                let _ = Command::new(bc_bin)
-                    .args(["set-active-boot-slot", &run_idx.to_string()])
-                    .status();
-            }
-        }
-        if hal_ok {
             return Ok(());
         }
+        bail!("bootctl 无法查询快照合并状态");
     }
+    check_merge(match String::from_utf8_lossy(&out.stdout).trim() {
+        "none" => 0,
+        "snapshotted" => 2,
+        "merging" => 3,
+        "cancelled" => 4,
+        _ => 1,
+    })
+}
 
-    // 3. Fallback: update /misc BCAB only if this device actually uses /misc BCAB
-    let Some(misc_path) = find_misc_block() else {
-        return Ok(());
-    };
-    let mut f = OpenOptions::new().read(true).write(true).open(misc_path)?;
-    f.seek(SeekFrom::Start(BCB_AB_OFFSET))?;
-    let mut raw = [0u8; 32];
-    f.read_exact(&mut raw)?;
+/// Check both sources before engine unmapping, HAL calls or direct writes.
+pub fn check_slot_state() -> Result<Option<&'static str>> {
+    let mut active = None;
+    if let Some(path) = find_misc_block() {
+        active = read_control(&mut File::open(path)?)?.and_then(|bc| bc.active_slot());
+    }
+    if let Some(bin) = bootctl_bin() {
+        check_hal_merge(bin)?;
+    }
+    Ok(active)
+}
 
-    let Some(mut bc) = parse_bcb_control(&raw) else {
-        // Device uses GPT partition attributes (no BCAB in /misc); do not fabricate one.
-        return Ok(());
-    };
-    prepare_bc_for_ota(&mut bc, run_idx, tgt_idx)?;
-    let final_bytes: [u8; 32] = unsafe { std::mem::transmute(bc) };
+fn update_control(change: impl FnOnce(&mut BootloaderControl) -> Result<()>) -> Result<()> {
+    let path = find_misc_block().context("未找到 /misc，无法保护启动槽位")?;
+    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut bc = read_control(&mut f)?.context("缺少有效的 BCAB 或 bootctl，已拒绝写入")?;
+    change(&mut bc)?;
     f.seek(SeekFrom::Start(BCB_AB_OFFSET))?;
-    f.write_all(&final_bytes)?;
+    f.write_all(&bc.0)?;
     f.sync_all()?;
     Ok(())
+}
+
+fn set_hal_slot(bin: &str, command: &str, idx: usize) -> Result<()> {
+    let st = Command::new(bin).args([command, &idx.to_string()]).status()?;
+    if !st.success() {
+        bail!("bootctl {command} {idx} 失败，已中止操作");
+    }
+    Ok(())
+}
+
+/// Recheck after the large payload hash, before modifying either slot.
+pub fn prepare_inactive_slot_for_ota(running_slot: &str, target_slot: &str) -> Result<()> {
+    let (running, target) = match (running_slot, target_slot) {
+        ("_a", "_b") => (0, 1),
+        ("_b", "_a") => (1, 0),
+        _ => bail!("无效的 A/B 槽位组合: running={running_slot}, target={target_slot}"),
+    };
+    if let Some(bin) = bootctl_bin() {
+        check_slot_state()?;
+        let active = Command::new(bin).arg("get-active-boot-slot").output()?;
+        // Older HALs can't report the next slot. Explicitly pin the current
+        // one before invalidating the target, and never mix HAL and raw writes.
+        if !active.status.success() || String::from_utf8_lossy(&active.stdout).trim() != running.to_string() {
+            set_hal_slot(bin, "set-active-boot-slot", running)?;
+        }
+        set_hal_slot(bin, "set-slot-as-unbootable", target)
+    } else {
+        update_control(|bc| bc.prepare_ota(running, target))
+    }
 }
 
 /// Stream-copy `src_path` to `dst_path` in 1 MiB chunks and verify the written bytes via SHA-256.
@@ -407,8 +469,7 @@ pub fn sync_recovery_to_inactive_slot(on_line: &mut dyn FnMut(&str)) -> Result<S
     Ok(format!("已将 Meridian Recovery 同步到槽位 {target}（{mb:.1} MB，校验通过）"))
 }
 
-/// Switch active A/B slot to `"_a"` or `"_b"` by updating AOSP `bootloader_control` in `/misc`
-/// (with `bootctl` fallback if present in ramdisk).
+/// Prefer the vendor HAL. Only edit an existing validated BCAB without it.
 pub fn set_active_slot(target: &str) -> Result<String> {
     let target_idx: usize = match target {
         "_a" | "a" | "A" => 0,
@@ -419,58 +480,12 @@ pub fn set_active_slot(target: &str) -> Result<String> {
         bail!("当前设备为 Non-A/B 分区架构，无需切换槽位");
     }
 
-    // Prefer bootctl HAL if available in ramdisk
-    if Path::new("/system/bin/bootctl").exists() {
-        let st = Command::new("/system/bin/bootctl")
-            .args(["set-active-boot-slot", &target_idx.to_string()])
-            .status();
-        if matches!(st, Ok(s) if s.success()) {
-            return Ok(format!("已通过 bootctl 将活动槽位切换为 Slot {}", if target_idx == 0 { "A" } else { "B" }));
-        }
+    if let Some(bin) = bootctl_bin() {
+        check_slot_state()?;
+        set_hal_slot(bin, "set-active-boot-slot", target_idx)?;
+    } else {
+        update_control(|bc| bc.set_active(target_idx))?;
     }
-
-    // Direct clean-room AOSP misc bootloader_control update (works on every A/B device without bootctl)
-    let misc_path = ["/dev/block/by-name/misc", "/dev/block/bootdevice/by-name/misc"]
-        .into_iter()
-        .find(|p| Path::new(p).exists())
-        .ok_or_else(|| anyhow::anyhow!("未找到 /misc 分区块设备"))?;
-
-    let mut f = OpenOptions::new().read(true).write(true).open(misc_path)?;
-    f.seek(SeekFrom::Start(BCB_AB_OFFSET))?;
-    let mut raw = [0u8; 32];
-    f.read_exact(&mut raw)?;
-
-    let mut bc: BootloaderControl = unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const BootloaderControl) };
-    if bc.magic != BOOT_CTRL_MAGIC || bc.version != BOOT_CTRL_VERSION {
-        bc = BootloaderControl {
-            slot_suffix: *b"_a\0\0",
-            magic: BOOT_CTRL_MAGIC,
-            version: BOOT_CTRL_VERSION,
-            nb_slot: 2,
-            recovery_tries_remaining: 0,
-            merge_status: 0,
-            slot_info: [SlotMetadata::default(); 4],
-            reserved1: [0u8; 8],
-            crc32_le: 0,
-        };
-    }
-
-    let other_idx = 1 - target_idx;
-    bc.slot_suffix = if target_idx == 0 { *b"_a\0\0" } else { *b"_b\0\0" };
-    // priority=15, tries=7, successful_boot=0 (bootloader will verify on next boot)
-    bc.slot_info[target_idx].priority_tries_flags = 15 | (7 << 4);
-    // Keep other slot bootable at lower priority=14
-    let other_succ = bc.slot_info[other_idx].priority_tries_flags & (1 << 7);
-    bc.slot_info[other_idx].priority_tries_flags = 14 | (3 << 4) | other_succ;
-
-    let bytes: [u8; 32] = unsafe { std::mem::transmute(bc) };
-    let crc = crc32_ieee(&bytes[..28]);
-    bc.crc32_le = crc;
-    let final_bytes: [u8; 32] = unsafe { std::mem::transmute(bc) };
-
-    f.seek(SeekFrom::Start(BCB_AB_OFFSET))?;
-    f.write_all(&final_bytes)?;
-    f.sync_all()?;
 
     Ok(format!(
         "已将活动槽位切换为 Slot {}（重启生效）",
@@ -481,46 +496,88 @@ pub fn set_active_slot(target: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::size_of;
+
+    // AArch64 Clang packed bitfield layout, CRC fixtures computed independently
+    // with zlib.crc32. Slot B selected, recovery tries=5, reserved byte 11=0xa5.
+    const CONTROL: [u8; 32] = [
+        0x5f, 0x62, 0, 0, 0x42, 0x43, 0x41, 0x42, 1, 0x2a, 0, 0xa5, 0xbe, 0xd2, 0x7f, 0x80,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x71, 0xb9, 0x93, 0x33,
+    ];
 
     #[test]
-    fn bootloader_control_abi_and_crc32() {
-        assert_eq!(size_of::<BootloaderControl>(), 32);
-        // Standard IEEE CRC32 check vector "123456789" -> 0xCBF43926
+    fn packed_merge_crosses_bytes_and_blocks_both_writers() {
+        assert_eq!(std::mem::size_of::<BootloaderControl>(), 32);
         assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        for (flags, crc, status) in [
+            ([0x6a, 0], [0x59, 0x55, 0x9b, 0x7e], 1),
+            ([0xaa, 0], [0x21, 0x61, 0x82, 0xa9], 2),
+            ([0xea, 0], [0x09, 0x8d, 0x8a, 0xe4], 3),
+            ([0x2a, 1], [0x90, 0x0f, 0xc1, 0xdc], 4),
+        ] {
+            let mut raw = CONTROL;
+            raw[9..11].copy_from_slice(&flags);
+            raw[28..].copy_from_slice(&crc);
+            let mut bc = BootloaderControl::parse(raw).unwrap();
+            assert_eq!(bc.merge_status(), status);
+            if status == 4 {
+                assert!(bc.prepare_ota(0, 1).is_ok());
+            } else {
+                assert!(bc.prepare_ota(0, 1).is_err());
+                assert!(bc.set_active(1).is_err());
+                assert_eq!(bc.0, raw);
+            }
+        }
     }
 
     #[test]
-    fn ota_bcb_guard_reverts_pre_switched_slot_and_rejects_pending_merge() {
-        // Simulate: booted on _a, user already switched BCB to _b before rebooting
-        let mut bc = BootloaderControl {
-            slot_suffix: *b"_b\0\0",
-            magic: BOOT_CTRL_MAGIC,
-            version: BOOT_CTRL_VERSION,
-            nb_slot: 2,
-            recovery_tries_remaining: 0,
-            merge_status: 0,
-            slot_info: [
-                SlotMetadata { priority_tries_flags: 14 | (3 << 4) | (1 << 7) },
-                SlotMetadata { priority_tries_flags: 15 | (7 << 4) },
-                SlotMetadata::default(),
-                SlotMetadata::default(),
-            ],
-            reserved1: [0u8; 8],
-            crc32_le: 0,
-        };
-        prepare_bc_for_ota(&mut bc, 0, 1).unwrap();
-        assert_eq!(&bc.slot_suffix, b"_a\0\0");
-        assert_eq!(bc.slot_info[1].priority_tries_flags, 0); // target _b marked unbootable
-        assert_eq!(bc.slot_info[0].priority_tries_flags & 0x0f, 15); // running _a highest priority
-        let raw: [u8; 32] = unsafe { std::mem::transmute(bc) };
-        assert!(parse_bcb_control(&raw).is_some());
+    fn ota_protects_running_slot_and_preserves_reserved_bytes() -> Result<()> {
+        let mut bc = BootloaderControl::parse(CONTROL)?;
+        assert_eq!(bc.active_slot(), Some("_b"));
+        bc.prepare_ota(0, 1)?;
+        assert_eq!(bc.active_slot(), Some("_a"));
+        assert_eq!(&bc.0[4..12], &CONTROL[4..12]);
+        assert_eq!(&bc.0[12..16], &[0xff, 0xd2, 0, 0x80]);
+        assert_eq!(&bc.0[16..28], &CONTROL[16..28]);
+        let mut bc = BootloaderControl::parse(bc.0)?;
+        bc.set_active(0)?;
+        assert_eq!(bc.0[14], 0);
+        bc.set_active(1)?;
+        assert_eq!(bc.0[12] & 15, 14);
+        assert_eq!(bc.0[14], 0x7f);
+        BootloaderControl::parse(bc.0)?;
+        Ok(())
+    }
 
-        // Pending Virtual A/B merge (SNAPSHOTTED=2 or MERGING=3) must be rejected
-        bc.merge_status = 2;
-        assert!(prepare_bc_for_ota(&mut bc, 0, 1).is_err());
-        bc.merge_status = 3;
-        assert!(prepare_bc_for_ota(&mut bc, 0, 1).is_err());
+    #[test]
+    fn invalid_bcab_cannot_be_edited() {
+        for (index, value) in [(4, 0), (8, 2), (9, 1), (9, 3), (28, 0)] {
+            let mut raw = CONTROL;
+            raw[index] = value;
+            if index != 28 {
+                let crc = crc32_ieee(&raw[..28]);
+                raw[28..].copy_from_slice(&crc.to_le_bytes());
+            }
+            assert!(BootloaderControl::parse(raw).is_err());
+        }
+    }
+
+    #[test]
+    fn virtual_ab_message_is_checked_independently_of_bcab() {
+        use std::io::Cursor;
+        let mut misc = vec![0; 32768 + 64];
+        assert!(read_control(&mut Cursor::new(&misc)).unwrap().is_none());
+        misc[32768..32774].copy_from_slice(&[2, 0xb0, 0x0a, 0x74, 0x56, 3]);
+        assert!(read_control(&mut Cursor::new(&misc)).is_err());
+        misc[2048..2080].copy_from_slice(&CONTROL);
+        for status in [1, 2, 3, 5] {
+            misc[32773] = status;
+            assert!(read_control(&mut Cursor::new(&misc)).is_err());
+        }
+        misc[32773] = 0;
+        assert!(read_control(&mut Cursor::new(&misc)).unwrap().is_some());
+        misc[32768] = 7;
+        assert!(read_control(&mut Cursor::new(&misc)).is_err());
+        assert!(read_control(&mut Cursor::new(&misc[..32780])).is_err());
     }
 
     #[test]

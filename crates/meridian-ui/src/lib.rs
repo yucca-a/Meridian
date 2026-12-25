@@ -63,6 +63,7 @@ pub enum BgJob {
     ExtractZip(PathBuf),
     Paste { items: Vec<PathBuf>, dst: PathBuf, is_move: bool },
     ExportRecovery,
+    SwitchSlot(String),
     SyncRecoverySlot,
 }
 
@@ -1600,6 +1601,9 @@ impl App {
                     true,
                 );
                 self.pending_sideload = true;
+            }
+            Action::SwitchSlot(slot) if self.async_jobs => {
+                self.start_bg_job("切换启动槽位".into(), BgJob::SwitchSlot(slot));
             }
             Action::SwitchSlot(slot) => match backend.set_active_slot(&slot) {
                 Ok(msg) => self.toast = Some(msg),
@@ -6021,10 +6025,11 @@ impl App {
         let view_top = log_y + c.dp(12.0);
         let view_h = (log_h - c.dp(24.0)).max(line_h);
 
-        let mut wrapped: Vec<String> = Vec::with_capacity(self.flash_logs.len() * 2);
+        let mut wrapped = Vec::with_capacity(self.flash_logs.len() * 2);
         for raw in &self.flash_logs {
+            let error = raw.contains("错误") || raw.starts_with("STDERR:") || raw.starts_with('!');
             for seg in c.wrap_text(raw, text_max_w, text_size, false) {
-                wrapped.push(seg);
+                wrapped.push((seg, error));
             }
         }
         let total_h = wrapped.len() as f32 * line_h;
@@ -6041,8 +6046,8 @@ impl App {
             if ly < view_top - c.dp(2.0) || ly + line_h > view_top + view_h + c.dp(4.0) {
                 continue;
             }
-            let line = &wrapped[idx];
-            let col = if line.contains("错误") || line.starts_with("STDERR:") || line.starts_with('!') {
+            let (line, error) = &wrapped[idx];
+            let col = if *error {
                 Color::from_rgba8(248, 113, 113, 255)
             } else if line.contains("完成") || line.contains("成功") {
                 Color::from_rgba8(74, 222, 128, 255)
@@ -7831,6 +7836,15 @@ mod tests {
         assert!(app.toast.as_deref().unwrap_or("").contains("安全模式"));
         app.execute_action(Action::PatchVbmetaFlags(3), &mut backend);
         assert!(app.toast.as_deref().unwrap_or("").contains("0x03"));
+    }
+
+    #[test]
+    fn switch_slot_queues_worker_without_post_flash_actions() {
+        let mut app = App { page: Page::Reboot, async_jobs: true, ..App::default() };
+        app.execute_action(Action::SwitchSlot("_b".into()), &mut MockBackend::default());
+        assert_eq!(app.page, Page::FlashConsole);
+        assert!(matches!(app.pending_job, Some(BgJob::SwitchSlot(ref slot)) if slot == "_b"));
+        assert!(!app.flash_post_actions);
     }
 
     #[test]
