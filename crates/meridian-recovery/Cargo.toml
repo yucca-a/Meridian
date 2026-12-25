@@ -11,3 +11,9 @@ libc = { workspace = true }
 tiny-skia = { workspace = true, features = ["png-format"] }
 meridian-core = { path = "../meridian-core" }
 meridian-ui = { path = "../meridian-ui" }
+zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
+prost = "0.14"
+sha2 = "0.10"
+base64 = "0.22"

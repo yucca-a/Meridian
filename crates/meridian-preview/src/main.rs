@@ -157,5 +157,17 @@ fn main() -> anyhow::Result<()> {
         app.flash_title = "ADB Sideload".into();
         app.flash_logs = vec!["[Sideload] 请在电脑执行: adb sideload <刷机包.zip>".into()];
     })?;
+    render_variants(&out_dir, "21-ota", &fonts, &backend, |app| {
+        app.page = Page::FlashConsole;
+        app.flash_running = true;
+        app.flash_title = "A/B OTA".into();
+        app.flash_progress = Some(0.7);
+        app.flash_logs = vec![
+            "[OTA] A/B 整包，目标槽位 _b".into(),
+            "[OTA] 缺少 update_engine_sideload，使用内置写入，校验 SHA-256，不验证发布者签名".into(),
+            "[OTA] 正在写入 boot_b".into(),
+            "[进度] 70%".into(),
+        ];
+    })?;
     Ok(())
 }

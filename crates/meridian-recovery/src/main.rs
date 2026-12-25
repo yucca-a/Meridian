@@ -4,6 +4,7 @@ mod display;
 mod input;
 mod lp_dm;
 mod mtp;
+mod ota;
 mod sideload;
 mod wifi;
 
@@ -1825,6 +1826,9 @@ fn flash_package_stream_impl(
     }
 
     if ext == "zip" {
+        if ota::try_flash(path, &mut emit)? {
+            return Ok(logs);
+        }
         let ub = Path::new("/tmp/meridian_update_binary");
         emit("[Meridian] 正在从 ZIP 提取 update-binary...".into());
         let ext_out = Command::new("unzip")
