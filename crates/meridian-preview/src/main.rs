@@ -308,5 +308,32 @@ fn main() -> anyhow::Result<()> {
         pix.save_png(out_dir.join(name))?;
         println!("Rendered {}", out_dir.join(name).display());
     }
+
+    // FBEv2 Decryption UI previews (PIN / Pattern / Password / Hardware Throttle) across One UI 9 & HyperOS
+    render_variants(&out_dir, "39-decrypt-pin", &fonts, &backend, |app| {
+        app.page = Page::Decrypt;
+        app.decrypt.mode = meridian_core::fbe::CredentialType::Pin { expected_len: Some(6) };
+        app.decrypt.summary = "FBEv2 (ICE wrappedkey) · Weaver".into();
+        app.decrypt.input = "2580".into();
+    })?;
+    render_variants(&out_dir, "40-decrypt-pattern", &fonts, &backend, |app| {
+        app.page = Page::Decrypt;
+        app.decrypt.mode = meridian_core::fbe::CredentialType::Pattern { grid_size: 3 };
+        app.decrypt.summary = "FBEv2 · KeyMint / Weaver".into();
+        app.decrypt.pattern_nodes = vec![0, 3, 6, 7, 8];
+    })?;
+    render_variants(&out_dir, "41-decrypt-password", &fonts, &backend, |app| {
+        app.page = Page::Decrypt;
+        app.decrypt.mode = meridian_core::fbe::CredentialType::Password;
+        app.decrypt.summary = "FBEv2 · KeyMint / Gatekeeper".into();
+        app.decrypt.input = "Meridian2026".into();
+    })?;
+    render_variants(&out_dir, "42-decrypt-throttle", &fonts, &backend, |app| {
+        app.page = Page::Decrypt;
+        app.decrypt.mode = meridian_core::fbe::CredentialType::Pin { expected_len: Some(6) };
+        app.decrypt.summary = "FBEv2 (ICE wrappedkey) · Weaver".into();
+        app.decrypt.error_msg = Some("密码错误，请重试".into());
+        app.decrypt.throttle_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(28));
+    })?;
     Ok(())
 }

@@ -1,9 +1,11 @@
 pub mod canvas;
+pub mod decrypt;
 pub mod icons;
 pub mod keyboard;
 pub mod theme;
 
 use crate::canvas::{Canvas, FontPack};
+use crate::decrypt::{render_decrypt, DecryptUiState};
 use crate::icons::{draw_icon, IconKind};
 use crate::keyboard::{keyboard_height_px, render_soft_keyboard, SoftKeyboardState};
 use crate::theme::{ColorMode, Palette, SkinStyle};
@@ -18,6 +20,7 @@ use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Transform};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
     Splash,
+    Decrypt,
     Home,
     Install,
     FlashConsole,
@@ -235,6 +238,13 @@ pub enum Action {
     KbShift,
     KbToggleSymMain,
     KbToggleSymPage,
+    OpenDecryptPage,
+    DecryptSetMode(meridian_core::fbe::CredentialType),
+    DecryptPinDigit(&'static str),
+    DecryptClear,
+    DecryptTogglePlaintext,
+    DecryptSubmit,
+    DecryptSkip,
     Noop,
     TermExec,
     TermQuickCmd(&'static str),
@@ -313,6 +323,7 @@ pub struct App {
     pub term_scroll_offset: f32,
     pub term_max_scroll: f32,
     pub kb: SoftKeyboardState,
+    pub decrypt: DecryptUiState,
     pub async_shell: bool,
     pub async_jobs: bool,
     pub term_running: bool,
@@ -458,6 +469,7 @@ impl Default for App {
             term_scroll_offset: 0.0,
             term_max_scroll: 0.0,
             kb: SoftKeyboardState::default(),
+            decrypt: DecryptUiState::default(),
             async_shell: false,
             async_jobs: false,
             term_running: false,
@@ -1650,6 +1662,12 @@ impl App {
                         self.wifi_password.push_str(s);
                         self.kb.on_char_inserted();
                     }
+                } else if self.page == Page::Decrypt {
+                    if self.decrypt.input.len() < 64 {
+                        self.decrypt.input.push_str(s);
+                        self.decrypt.error_msg = None;
+                        self.kb.on_char_inserted();
+                    }
                 } else if self.page == Page::Terminal && self.term_input.len() < 256 {
                     self.term_input.push_str(s);
                     self.kb.on_char_inserted();
@@ -1660,6 +1678,9 @@ impl App {
                     modal.text.pop();
                 } else if self.wifi_selected_ssid.is_some() {
                     self.wifi_password.pop();
+                } else if self.page == Page::Decrypt {
+                    self.decrypt.input.pop();
+                    self.decrypt.error_msg = None;
                 } else if self.page == Page::Terminal {
                     self.term_input.pop();
                 }
@@ -1672,6 +1693,48 @@ impl App {
             }
             Action::KbToggleSymPage => {
                 self.kb.toggle_symbols_page();
+            }
+            Action::OpenDecryptPage => {
+                if let meridian_core::fbe::FbeState::LockedNeedsCredential(p) = backend.fbe_state() {
+                    self.decrypt.apply_prompt(&p);
+                }
+                self.decrypt.clear_secret();
+                self.decrypt.error_msg = None;
+                self.kb.reset();
+                self.page_stack.push(self.page.clone());
+                self.page = Page::Decrypt;
+                self.scroll_y = 0.0;
+            }
+            Action::DecryptSetMode(mode) => {
+                self.decrypt.mode = mode;
+                self.decrypt.clear_secret();
+                self.decrypt.error_msg = None;
+                self.kb.reset();
+            }
+            Action::DecryptPinDigit(d) => {
+                if !self.decrypt.is_throttled() && self.decrypt.input.len() < 16 {
+                    self.decrypt.input.push_str(d);
+                    self.decrypt.error_msg = None;
+                }
+            }
+            Action::DecryptClear => {
+                self.decrypt.clear_secret();
+                self.decrypt.error_msg = None;
+            }
+            Action::DecryptTogglePlaintext => {
+                self.decrypt.show_plaintext = !self.decrypt.show_plaintext;
+            }
+            Action::DecryptSubmit => {
+                self.submit_decrypt_credential(backend);
+            }
+            Action::DecryptSkip => {
+                self.decrypt.clear_secret();
+                self.decrypt.skipped = true;
+                self.kb.reset();
+                self.page_stack.clear();
+                self.page = Page::Home;
+                self.scroll_y = 0.0;
+                self.toast = Some("已跳过解密，可在「分区挂载」随时解锁 Data".into());
             }
             Action::Noop => {}
             Action::WifiConnect => {
@@ -1948,6 +2011,85 @@ impl App {
             }
             Action::ConfirmDialog | Action::CancelDialog => {}
             Action::DismissToast => self.toast = None,
+        }
+    }
+
+    /// Synchronize UI page with backend FBEv2 state (auto-enters `Page::Decrypt` when locked
+    /// unless the user explicitly skipped; returns to `Page::Home` once unlocked).
+    pub fn sync_fbe_from_backend(&mut self, backend: &dyn PlatformBackend) {
+        match backend.fbe_state() {
+            meridian_core::fbe::FbeState::LockedNeedsCredential(prompt) => {
+                self.decrypt.apply_prompt(&prompt);
+                if !self.decrypt.skipped && self.page == Page::Home {
+                    self.page = Page::Decrypt;
+                    self.scroll_y = 0.0;
+                }
+            }
+            meridian_core::fbe::FbeState::Unlocked | meridian_core::fbe::FbeState::Unencrypted => {
+                if self.page == Page::Decrypt {
+                    self.decrypt.clear_secret();
+                    self.decrypt.error_msg = None;
+                    self.kb.reset();
+                    self.page_stack.clear();
+                    self.page = Page::Home;
+                    self.scroll_y = 0.0;
+                    self.toast = Some("Data 已成功解密".into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_decrypt_credential(&mut self, backend: &mut dyn PlatformBackend) {
+        if self.decrypt.is_throttled() {
+            return;
+        }
+        let Some(cred) = self.decrypt.build_credential() else {
+            self.decrypt.trigger_error("请输入完整的锁屏凭据".into(), 0);
+            if self.haptic_enabled {
+                backend.vibrate(self.haptic_pct.min(60).max(28), 20);
+            }
+            return;
+        };
+        let res = backend.submit_fbe_credential(&cred);
+        match res {
+            meridian_core::fbe::UnlockResult::Success => {
+                self.decrypt.clear_secret();
+                self.decrypt.error_msg = None;
+                self.decrypt.throttle_until = None;
+                self.kb.reset();
+                self.invalidate_caches();
+                self.page_stack.clear();
+                self.page = Page::Home;
+                self.scroll_y = 0.0;
+                self.toast = Some("Data 解密成功，已挂载内置存储".into());
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(55).max(24), 18);
+                }
+            }
+            meridian_core::fbe::UnlockResult::WrongCredential {
+                throttle_ms,
+                message,
+            } => {
+                self.decrypt.failed_attempts = self.decrypt.failed_attempts.saturating_add(1);
+                self.decrypt.trigger_error(message, throttle_ms);
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(80).max(36), 28);
+                }
+            }
+            meridian_core::fbe::UnlockResult::Throttled { throttle_ms } => {
+                self.decrypt
+                    .trigger_error("硬件防爆破冷却中，请稍后重试".into(), throttle_ms);
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(75).max(32), 26);
+                }
+            }
+            meridian_core::fbe::UnlockResult::Error(msg) => {
+                self.decrypt.trigger_error(msg, 0);
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(70).max(30), 24);
+                }
+            }
         }
     }
 
@@ -2415,8 +2557,32 @@ impl App {
             return true;
         }
 
+        // Pattern unlock drawing on Page::Decrypt (consumes drag inside grid before edge-back/scroll)
+        if self.page == Page::Decrypt {
+            if let Some((gx, gy, gw, gh)) = self.decrypt.pattern_grid_rect {
+                let pad = dp * 18.0;
+                let inside = start_x >= gx - pad
+                    && start_x <= gx + gw + pad
+                    && start_y >= gy - pad
+                    && start_y <= gy + gh + pad;
+                if inside || self.decrypt.pattern_dragging {
+                    if !self.decrypt.pattern_dragging {
+                        self.decrypt.pattern_nodes.clear();
+                        self.decrypt.error_msg = None;
+                        self.decrypt.pattern_dragging = true;
+                        let _ = self.decrypt.hit_pattern_point(start_x, start_y);
+                    }
+                    self.decrypt.pattern_cursor = (x, y);
+                    if self.decrypt.hit_pattern_point(x, y) && self.haptic_enabled {
+                        backend.vibrate(self.haptic_pct.min(48).max(18), 10);
+                    }
+                    return true;
+                }
+            }
+        }
+
         // Full-screen gesture 2: Live 1:1 One UI 9 Predictive Edge-Back (ONLY on subpages!)
-        if self.page != Page::Home {
+        if self.page != Page::Home && self.page != Page::Decrypt {
             let from_left_edge = start_x < dp * 28.0 && x >= start_x;
             let from_right_edge = start_x > self.last_screen_w - dp * 28.0 && x <= start_x;
             if !self.gesture_fired && (from_left_edge || from_right_edge) && (y - start_y).abs() < dp * 140.0 {
@@ -2520,6 +2686,18 @@ impl App {
             }
             return false;
         }
+        if self.page == Page::Decrypt && self.decrypt.pattern_dragging {
+            self.decrypt.pattern_dragging = false;
+            if self.decrypt.pattern_nodes.len() >= 4 {
+                self.submit_decrypt_credential(backend);
+            } else if !self.decrypt.pattern_nodes.is_empty() {
+                self.decrypt.trigger_error("请至少连接 4 个点".into(), 0);
+                if self.haptic_enabled {
+                    backend.vibrate(self.haptic_pct.min(65).max(30), 22);
+                }
+            }
+            return true;
+        }
         if self.qp_dragging {
             self.qp_dragging = false;
             let should_open = if self.quick_panel_open {
@@ -2594,7 +2772,9 @@ impl App {
         let page_moving = self.page_trans_dir != 0;
         let wifi_spinning = self.page == Page::Wifi && (self.wifi_is_busy || self.wifi_ptr_pull > 0.01);
         let flash_indeterminate = self.page == Page::FlashConsole && self.flash_running && self.flash_progress.is_none();
-        qp_moving || lock_moving || edge_moving || scroll_moving || page_moving || wifi_spinning || flash_indeterminate || self.page == Page::Splash
+        let decrypt_anim = self.page == Page::Decrypt
+            && (self.decrypt.shake_phase > 0.005 || self.decrypt.is_throttled());
+        qp_moving || lock_moving || edge_moving || scroll_moving || page_moving || wifi_spinning || flash_indeterminate || decrypt_anim || self.page == Page::Splash
     }
 
     pub fn tick_animation(&mut self, dt_secs: f32) -> bool {
@@ -2688,6 +2868,22 @@ impl App {
         if self.page == Page::FlashConsole && self.flash_running && self.flash_progress.is_none() {
             self.flash_anim_phase = (self.flash_anim_phase + dt * 0.85) % 1.0;
             changed = true;
+        }
+
+        // Decrypt page error shake decay + throttle countdown expiry refresh
+        if self.page == Page::Decrypt {
+            if self.decrypt.shake_phase > 0.005 {
+                self.decrypt.shake_phase = (self.decrypt.shake_phase - dt / 0.36).max(0.0);
+                changed = true;
+            }
+            if let Some(until) = self.decrypt.throttle_until {
+                if std::time::Instant::now() >= until {
+                    self.decrypt.throttle_until = None;
+                    changed = true;
+                } else {
+                    changed = true;
+                }
+            }
         }
 
         // Smooth 120Hz One UI 9 Page Push/Pop transition (300ms quartic ease-out, zero Frame-0 dt jump!)
@@ -3311,6 +3507,7 @@ impl App {
             // Layer 1: Page content + opaque top app bar
             match self.page {
                 Page::Splash => unreachable!(),
+                Page::Decrypt => render_decrypt(self, &mut c, &pal),
                 Page::Home => self.render_home(&mut c, &pal, &info, backend),
                 Page::Install => self.render_install(&mut c, &pal, backend),
                 Page::FlashConsole => self.render_flash_console(&mut c, &pal),
@@ -6031,6 +6228,20 @@ impl App {
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
+        if !backend.device_info().data_decrypted {
+            let dec_h = c.dp(66.0);
+            self.fill_surface(c, pad, y, cw, dec_h, r, pal.card);
+            let icx = pad + c.dp(30.0);
+            let icy = y + dec_h * 0.5;
+            c.fill_circle(icx, icy, c.dp(17.0), pal.accent_soft);
+            draw_icon(c, IconKind::Lock, icx, icy, c.dp(17.0), pal.accent);
+            c.draw_text("Data 处于加密锁定状态", pad + c.dp(58.0), y + c.dp(14.0), c.dp(15.5), pal.text_primary, true);
+            c.draw_text("点击输入锁屏凭据解密（FBEv2）", pad + c.dp(58.0), y + c.dp(37.0), c.dp(12.2), pal.text_secondary, false);
+            draw_icon(c, IconKind::ChevronRight, pad + cw - c.dp(20.0), icy, c.dp(14.0), pal.text_muted);
+            self.hitboxes.push(HitBox { x: pad, y, w: cw, h: dec_h, action: Action::OpenDecryptPage });
+            y += dec_h + c.dp(12.0);
+        }
+
         // Read-Only / Read-Write remount switch
         let ro_h = c.dp(58.0);
         c.fill_round_rect(pad, y, cw, ro_h, r, pal.card);
@@ -7676,5 +7887,82 @@ mod tests {
         assert!(matches!(app.pending_job, Some(BgJob::SyncRecoverySlot)));
 
         assert!(app.c_super_layout(&b).is_some());
+    }
+
+    #[test]
+    fn decrypt_pin_wrong_throttle_and_unlock() {
+        let mut b = MockBackend::default();
+        b.info.data_decrypted = false;
+        b.fbe_override = Some(meridian_core::fbe::FbeState::LockedNeedsCredential(
+            meridian_core::fbe::UnlockPrompt::default(),
+        ));
+        let mut app = App::default();
+        app.sync_fbe_from_backend(&b);
+        assert_eq!(app.page, Page::Decrypt);
+
+        // Wrong PIN clears input, sets error & shake animation
+        for d in ["0", "0", "0", "0"] {
+            app.execute_action(Action::DecryptPinDigit(d), &mut b);
+        }
+        app.execute_action(Action::DecryptSubmit, &mut b);
+        assert_eq!(app.page, Page::Decrypt);
+        assert!(app.decrypt.input.is_empty());
+        assert!(app.decrypt.error_msg.is_some());
+        assert!(app.decrypt.shake_phase > 0.5);
+
+        // Correct PIN (123456) unlocks and routes to Home
+        for d in ["1", "2", "3", "4", "5", "6"] {
+            app.execute_action(Action::DecryptPinDigit(d), &mut b);
+        }
+        app.execute_action(Action::DecryptSubmit, &mut b);
+        assert_eq!(app.page, Page::Home);
+        assert!(b.info.data_decrypted);
+        assert!(app.decrypt.input.is_empty());
+    }
+
+    #[test]
+    fn decrypt_pattern_bridges_collinear_nodes_and_unlocks() {
+        let mut b = MockBackend::default();
+        b.info.data_decrypted = false;
+        b.mock_pattern = vec![0, 3, 6, 7]; // L-shape: top-left -> mid-left -> bottom-left -> bottom-mid
+        let mut app = App { page: Page::Decrypt, ..App::default() };
+        app.decrypt.mode = meridian_core::fbe::CredentialType::Pattern { grid_size: 3 };
+        app.decrypt.pattern_grid_rect = Some((0.0, 0.0, 300.0, 300.0));
+
+        // Drag directly from node 0 (50,50) to node 6 (50,250) -> must auto-bridge node 3!
+        assert!(app.decrypt.hit_pattern_point(50.0, 50.0));
+        assert!(app.decrypt.hit_pattern_point(50.0, 250.0));
+        assert_eq!(app.decrypt.pattern_nodes, vec![0, 3, 6]);
+        assert!(app.decrypt.hit_pattern_point(150.0, 250.0));
+        assert_eq!(app.decrypt.pattern_nodes, vec![0, 3, 6, 7]);
+
+        app.execute_action(Action::DecryptSubmit, &mut b);
+        assert_eq!(app.page, Page::Home);
+        assert!(b.info.data_decrypted);
+    }
+
+    #[test]
+    fn decrypt_password_keyboard_and_skip_flow() {
+        let mut b = MockBackend::default();
+        b.info.data_decrypted = false;
+        let mut app = App { page: Page::Decrypt, ..App::default() };
+        app.execute_action(
+            Action::DecryptSetMode(meridian_core::fbe::CredentialType::Password),
+            &mut b,
+        );
+        for ch in ["m", "e", "r", "i", "d", "i", "a", "n"] {
+            app.execute_action(Action::KbChar(ch), &mut b);
+        }
+        assert_eq!(app.decrypt.input, "meridian");
+        app.execute_action(Action::DecryptSkip, &mut b);
+        assert_eq!(app.page, Page::Home);
+        assert!(app.decrypt.skipped);
+        assert!(app.decrypt.input.is_empty());
+
+        // Skipping keeps sync_fbe_from_backend from re-forcing Decrypt, while manual OpenDecryptPage still works
+        app.sync_fbe_from_backend(&b);
+        assert_eq!(app.page, Page::Home);
+        app.execute_action(Action::OpenDecryptPage, &mut b);
+        assert_eq!(app.page, Page::Decrypt);
     }
 }

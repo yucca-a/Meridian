@@ -3,6 +3,7 @@ mod archive;
 mod data;
 mod als;
 mod display;
+mod fbe;
 mod files;
 mod input;
 mod lp_dm;
@@ -456,7 +457,7 @@ impl AndroidBackend {
         let (used_gb, total_gb) = statvfs_gb("/data");
         info.storage_used_gb = used_gb;
         info.storage_total_gb = total_gb;
-        info.data_decrypted = Path::new("/data/media/0").is_dir();
+        info.data_decrypted = fbe::is_data_ce_unlocked();
     }
 
     /// Safely detect external USB-OTG block device (never matches internal UFS sda..sdf).
@@ -662,6 +663,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn reboot(&mut self, target: RebootTarget) -> Result<String> {
+        fbe::teardown_for_reboot();
         if matches!(target, RebootTarget::System | RebootTarget::PowerOff) {
             clear_bcb_misc();
         } else if matches!(target, RebootTarget::Fastbootd) {
@@ -824,7 +826,8 @@ impl PlatformBackend for AndroidBackend {
             drop(d);
             log_line("stopped MTP daemon before entering fastbootd");
         }
-        // 2. Unmount /data & /metadata so `fastboot erase userdata/metadata` never hits EBUSY
+        // 2. Unmount /data & /metadata and tear down ephemeral FBE HALs + dm-default-key
+        //    so `fastboot erase userdata/metadata` never hits EBUSY
         for mp in ["/sdcard", "/data", "/metadata", "/cache"] {
             let _ = Command::new("umount").arg(mp).status();
             if let Ok(cmp) = CString::new(mp) {
@@ -833,6 +836,7 @@ impl PlatformBackend for AndroidBackend {
                 }
             }
         }
+        fbe::teardown_for_fastbootd();
         // 3. Unmount & DM_DEV_REMOVE all logical partitions backed by `super` so
         //    userspace fastbootd can open and flash /dev/block/by-name/super directly!
         let (unmapped, remaining) = lp_dm::unmap_all_super_partitions();
@@ -1291,6 +1295,27 @@ impl PlatformBackend for AndroidBackend {
 
     fn sync_recovery_to_inactive_slot(&self, on_line: &mut dyn FnMut(&str)) -> Result<String> {
         ab::sync_recovery_to_inactive_slot(on_line)
+    }
+
+    fn fbe_state(&self) -> meridian_core::fbe::FbeState {
+        fbe::current_state()
+    }
+
+    fn submit_fbe_credential(
+        &mut self,
+        cred: &meridian_core::fbe::UserCredential,
+    ) -> meridian_core::fbe::UnlockResult {
+        let res = fbe::submit_credential(cred.clone());
+        if matches!(res, meridian_core::fbe::UnlockResult::Success) {
+            Self::refresh_dynamic_fields(&mut self.cached_info.borrow_mut().0);
+        }
+        res
+    }
+
+    fn retry_fbe_probe(&mut self) -> meridian_core::fbe::FbeState {
+        let st = fbe::retry_probe();
+        Self::refresh_dynamic_fields(&mut self.cached_info.borrow_mut().0);
+        st
     }
 }
 
@@ -2807,6 +2832,7 @@ fn run() -> Result<()> {
     log_line(&format!("haptics opened: {}", haptics.device_name()));
     if !boot_fastboot {
         wifi::start_background_worker();
+        fbe::start_background_probe();
     }
     let mut backend = AndroidBackend::new(haptics);
     let mut initial_toast: Option<String> = None;
@@ -2890,6 +2916,7 @@ fn run() -> Result<()> {
         let mut dirty = false;
         if app.page == Page::Splash && splash_start.elapsed() >= Duration::from_millis(1200) {
             app.page = Page::Home;
+            app.sync_fbe_from_backend(&backend);
             dirty = true;
         }
         let mut scroll_accum = 0.0f32;
@@ -2968,6 +2995,16 @@ fn run() -> Result<()> {
             dirty = true;
         }
         if app.page == Page::Wifi && wifi::take_ui_dirty() {
+            dirty = true;
+        }
+        if fbe::take_ui_dirty() {
+            if fbe::orchestrator::take_just_unlocked() {
+                load_persisted_settings(&mut app, &mut backend);
+                app.invalidate_caches();
+            }
+            if app.page != Page::Splash {
+                app.sync_fbe_from_backend(&backend);
+            }
             dirty = true;
         }
         // Adaptive Auto-Brightness (iOS-style logarithmic + hysteresis + smooth asymmetric easing)

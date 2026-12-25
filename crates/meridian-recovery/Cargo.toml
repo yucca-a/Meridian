@@ -20,3 +20,4 @@ base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4.47", default-features = false }
 xattr = "1"
+zeroize = "1.8"

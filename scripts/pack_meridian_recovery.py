@@ -259,12 +259,19 @@ def pack_recovery(
             stderr=subprocess.PIPE,
         )
 
-        # Inject Meridian recovery binary and CJK font
+        # Inject Meridian recovery binary, CJK font, and minimal mountpoint stubs for
+        # dynamic FBEv2 HAL reuse (zero device-specific HAL blobs bundled into ramdisk).
         cpio_ops = [
             f"add 0755 system/bin/recovery {meridian_bin}",
             "mkdir 0755 res",
             "mkdir 0755 res/fonts",
             f"add 0644 res/fonts/meridian.ttf {font_path}",
+            "mkdir 0755 metadata",
+            "mkdir 0755 mnt",
+            "mkdir 0755 mnt/vendor",
+            "mkdir 0755 mnt/vendor/persist",
+            "mkdir 0755 apex",
+            "mkdir 0755 linkerconfig",
         ]
         if firmware_dir and firmware_dir.is_dir():
             fw_files = sorted(p for p in firmware_dir.iterdir() if p.is_file())

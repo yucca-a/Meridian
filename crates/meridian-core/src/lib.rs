@@ -1,4 +1,5 @@
 pub mod avb;
+pub mod fbe;
 pub mod hash;
 
 use chrono::{FixedOffset, Timelike, Utc};
@@ -572,12 +573,41 @@ pub trait PlatformBackend {
         on_line(&msg);
         Ok(msg)
     }
+    fn fbe_state(&self) -> fbe::FbeState {
+        if self.device_info().data_decrypted {
+            fbe::FbeState::Unlocked
+        } else {
+            fbe::FbeState::LockedNeedsCredential(fbe::UnlockPrompt::default())
+        }
+    }
+    fn submit_fbe_credential(&mut self, cred: &fbe::UserCredential) -> fbe::UnlockResult {
+        match cred {
+            fbe::UserCredential::None => fbe::UnlockResult::Success,
+            fbe::UserCredential::Pin(s) if s == "123456" => fbe::UnlockResult::Success,
+            fbe::UserCredential::Password(s) if s == "meridian" => fbe::UnlockResult::Success,
+            fbe::UserCredential::Pattern { nodes, .. } if nodes.as_slice() == [0, 3, 6, 7] => {
+                fbe::UnlockResult::Success
+            }
+            _ => fbe::UnlockResult::WrongCredential {
+                throttle_ms: 0,
+                message: "密码错误（模拟密码：PIN 123456 / 密码 meridian / L形图案）".into(),
+            },
+        }
+    }
+    fn retry_fbe_probe(&mut self) -> fbe::FbeState {
+        self.fbe_state()
+    }
 }
 
 /// Desktop / unit-test mock backend simulating Galaxy S23 Ultra (dm3q).
 pub struct MockBackend {
     pub info: DeviceInfo,
     pub parts: Vec<PartitionEntry>,
+    pub fbe_override: Option<fbe::FbeState>,
+    pub mock_pin: String,
+    pub mock_password: String,
+    pub mock_pattern: Vec<u8>,
+    pub mock_fails: u32,
 }
 
 impl Default for MockBackend {
@@ -592,6 +622,11 @@ impl Default for MockBackend {
                 PartitionEntry { name: "Cache".into(), mount_point: "/cache".into(), fs_type: "ext4".into(), mounted: true, size_label: "512 MB".into() },
                 PartitionEntry { name: "USB-OTG".into(), mount_point: "/usb_otg".into(), fs_type: "vfat".into(), mounted: false, size_label: "未插入".into() },
             ],
+            fbe_override: None,
+            mock_pin: "123456".into(),
+            mock_password: "meridian".into(),
+            mock_pattern: vec![0, 3, 6, 7],
+            mock_fails: 0,
         }
     }
 }
@@ -637,6 +672,43 @@ impl PlatformBackend for MockBackend {
 
     fn reboot(&mut self, target: RebootTarget) -> anyhow::Result<String> {
         Ok(format!("准备重启至 {target:?}（桌面预览模拟）"))
+    }
+
+    fn fbe_state(&self) -> fbe::FbeState {
+        if let Some(st) = &self.fbe_override {
+            return st.clone();
+        }
+        if self.info.data_decrypted {
+            fbe::FbeState::Unlocked
+        } else {
+            fbe::FbeState::LockedNeedsCredential(fbe::UnlockPrompt::default())
+        }
+    }
+
+    fn submit_fbe_credential(&mut self, cred: &fbe::UserCredential) -> fbe::UnlockResult {
+        let ok = match cred {
+            fbe::UserCredential::None => true,
+            fbe::UserCredential::Pin(s) => s == &self.mock_pin,
+            fbe::UserCredential::Password(s) => s == &self.mock_password,
+            fbe::UserCredential::Pattern { nodes, .. } => nodes == &self.mock_pattern,
+        };
+        if ok {
+            self.mock_fails = 0;
+            self.info.data_decrypted = true;
+            self.fbe_override = Some(fbe::FbeState::Unlocked);
+            fbe::UnlockResult::Success
+        } else {
+            self.mock_fails += 1;
+            let throttle_ms = if self.mock_fails >= 5 { 30_000 } else { 0 };
+            if let Some(fbe::FbeState::LockedNeedsCredential(ref mut p)) = self.fbe_override {
+                p.failed_attempts = self.mock_fails;
+                p.throttle_remaining_ms = throttle_ms;
+            }
+            fbe::UnlockResult::WrongCredential {
+                throttle_ms,
+                message: format!("凭据错误（已失败 {} 次）", self.mock_fails),
+            }
+        }
     }
 }
 

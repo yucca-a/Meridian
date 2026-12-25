@@ -21,13 +21,13 @@ const LP_HEADER_MAGIC: u32 = 0x414C_5030;
 const LP_TARGET_TYPE_LINEAR: u32 = 0;
 
 // Linux dm-ioctl ABI (aarch64, sizeof(dm_ioctl) == 312 == 0x138)
-const DM_IOCTL_SIZE: usize = 312;
-const DM_DEV_CREATE: libc::c_ulong = 0xC138_FD03;
-const DM_DEV_REMOVE: libc::c_ulong = 0xC138_FD04;
-const DM_DEV_SUSPEND: libc::c_ulong = 0xC138_FD06;
-const DM_DEV_STATUS: libc::c_ulong = 0xC138_FD07;
-const DM_TABLE_LOAD: libc::c_ulong = 0xC138_FD09;
-const DM_READONLY_FLAG: u32 = 1 << 0;
+pub(crate) const DM_IOCTL_SIZE: usize = 312;
+pub(crate) const DM_DEV_CREATE: libc::c_ulong = 0xC138_FD03;
+pub(crate) const DM_DEV_REMOVE: libc::c_ulong = 0xC138_FD04;
+pub(crate) const DM_DEV_SUSPEND: libc::c_ulong = 0xC138_FD06;
+pub(crate) const DM_DEV_STATUS: libc::c_ulong = 0xC138_FD07;
+pub(crate) const DM_TABLE_LOAD: libc::c_ulong = 0xC138_FD09;
+pub(crate) const DM_READONLY_FLAG: u32 = 1 << 0;
 const DM_DEFERRED_REMOVE_FLAG: u32 = 1 << 17;
 
 #[derive(Debug, Clone)]
@@ -57,7 +57,7 @@ fn read_u32_le(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-fn read_u64_le(b: &[u8], off: usize) -> u64 {
+pub(crate) fn read_u64_le(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes([
         b[off],
         b[off + 1],
@@ -154,7 +154,7 @@ fn unmount_sources_matching(tokens: &[String]) {
     }
 }
 
-fn remove_dm_device(dm_name: &str) -> bool {
+pub(crate) fn remove_dm_device(dm_name: &str) -> bool {
     let Ok(dm) = open_dm_control() else {
         return false;
     };
@@ -414,7 +414,7 @@ pub fn inspect_super_layout() -> Option<meridian_core::SuperLayoutInfo> {
     })
 }
 
-fn init_dm_buf(buf: &mut [u8], name: &str, flags: u32, target_count: u32) {
+pub(crate) fn init_dm_buf(buf: &mut [u8], name: &str, flags: u32, target_count: u32) {
     let total_len = buf.len() as u32;
     buf.fill(0);
     // version = [4, 0, 0]
@@ -428,7 +428,7 @@ fn init_dm_buf(buf: &mut [u8], name: &str, flags: u32, target_count: u32) {
     buf[48..48 + n].copy_from_slice(&nb[..n]);
 }
 
-fn open_dm_control() -> Result<File> {
+pub(crate) fn open_dm_control() -> Result<File> {
     for p in ["/dev/device-mapper", "/dev/mapper/control"] {
         if Path::new(p).exists() {
             return OpenOptions::new()
@@ -441,7 +441,7 @@ fn open_dm_control() -> Result<File> {
     bail!("no /dev/device-mapper control node")
 }
 
-fn ensure_block_node(path: &str, dev_t: u64) -> Result<()> {
+pub(crate) fn ensure_block_node(path: &str, dev_t: u64) -> Result<()> {
     if let Some(parent) = Path::new(path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -556,14 +556,14 @@ pub fn map_logical_partition(part_name: &str) -> Result<String> {
     Ok(mapper_path)
 }
 
-fn is_mounted(mp: &str) -> bool {
+pub(crate) fn is_mounted(mp: &str) -> bool {
     std::fs::read_to_string("/proc/mounts")
         .unwrap_or_default()
         .lines()
         .any(|l| l.split_whitespace().nth(1) == Some(mp))
 }
 
-fn mount_ro(dev: &str, mp: &str) -> bool {
+pub(crate) fn mount_ro(dev: &str, mp: &str) -> bool {
     if is_mounted(mp) {
         return true;
     }
@@ -651,6 +651,45 @@ fn insmod_with_deps(
             }
         }
     }
+}
+
+/// Ensure read-only system/vendor/odm partitions from `super` are mounted for
+/// Skyward-style native HAL reuse (servicemanager, linker64, KeyMint, Weaver, Gatekeeper).
+pub fn mount_super_for_hal_reuse() -> Vec<String> {
+    let slot = Command::new("getprop")
+        .arg("ro.boot.slot_suffix")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let mut mounted = Vec::new();
+    for (base, mp) in [
+        ("system", "/system_root"),
+        ("system_ext", "/system_ext"),
+        ("vendor", "/vendor"),
+        ("odm", "/odm"),
+        ("vendor_dlkm", "/vendor_dlkm"),
+        ("system_dlkm", "/system_dlkm"),
+    ] {
+        if is_mounted(mp) {
+            mounted.push(mp.to_string());
+            continue;
+        }
+        let mut names = vec![base.to_string()];
+        if !slot.is_empty() {
+            names.insert(0, format!("{base}{slot}"));
+        }
+        for name in &names {
+            if let Ok(dev) = map_logical_partition(name) {
+                if mount_ro(&dev, mp) {
+                    mounted.push(mp.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    mounted
 }
 
 /// Early boot helper: map & mount read-only `vendor_dlkm` / `vendor` / `odm` from `super`,
