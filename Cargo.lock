@@ -441,6 +441,7 @@ dependencies = [
  "base64",
  "bzip2",
  "chrono",
+ "flate2",
  "libc",
  "lzma-rust2",
  "meridian-core",

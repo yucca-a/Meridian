@@ -169,5 +169,16 @@ fn main() -> anyhow::Result<()> {
             "[进度] 70%".into(),
         ];
     })?;
+    render_variants(&out_dir, "22-gzip", &fonts, &backend, |app| {
+        app.page = Page::FlashConsole;
+        app.flash_running = true;
+        app.flash_post_actions = false;
+        app.flash_title = "备份分区".into();
+        app.flash_progress = Some(0.5);
+        app.flash_logs = vec![
+            "[备份] 未找到 gzip，使用内置 gzip 压缩".into(),
+            "[进度] 50% · [备份] boot.img.gz 完成 (22.5 MB)".into(),
+        ];
+    })?;
     Ok(())
 }

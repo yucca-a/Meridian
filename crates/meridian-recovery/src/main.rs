@@ -1,4 +1,5 @@
 mod ab;
+mod archive;
 mod als;
 mod display;
 mod input;
@@ -965,7 +966,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn extract_zip(&mut self, path: &Path) -> Result<String> {
-        extract_zip_impl(path)
+        extract_zip_impl(path, &mut |_| {})
     }
 
     fn run_shell(&mut self, cmd: &str) -> Result<Vec<String>> {
@@ -1316,7 +1317,7 @@ impl PlatformBackend for AndroidBackend {
             };
             for e in entries.flatten() {
                 let p = e.path();
-                if !p.is_dir() {
+                if !p.is_dir() || p.join(".incomplete").exists() {
                     continue;
                 }
                 let name = e.file_name().to_string_lossy().to_string();
@@ -1831,22 +1832,15 @@ fn flash_package_stream_impl(
         }
         let ub = Path::new("/tmp/meridian_update_binary");
         emit("[Meridian] 正在从 ZIP 提取 update-binary...".into());
-        let ext_out = Command::new("unzip")
-            .args([
-                "-p",
-                &path.to_string_lossy(),
-                "META-INF/com/google/android/update-binary",
-            ])
-            .output()?;
-        if !ext_out.status.success() || ext_out.stdout.is_empty() {
-            anyhow::bail!("ZIP 包中未找到 META-INF/com/google/android/update-binary");
+        let unzip = ota::tool("unzip");
+        if unzip.is_none() {
+            emit("[Meridian] 未找到 unzip，使用内置 ZIP 解压器".into());
         }
-        std::fs::write(ub, &ext_out.stdout)?;
-        let _ = Command::new("chmod")
-            .args(["755", "/tmp/meridian_update_binary"])
-            .status();
-
-        let is_elf = meridian_core::is_elf_binary(&ext_out.stdout);
+        let bytes = archive::updater(path, unzip.as_deref())?;
+        std::fs::write(ub, &bytes)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(ub, std::fs::Permissions::from_mode(0o755))?;
+        let is_elf = meridian_core::is_elf_binary(&bytes);
         let mut child = if is_elf {
             emit("[Meridian] 检测到原生 ELF update-binary，直接执行...".into());
             Command::new(ub)
@@ -1863,6 +1857,13 @@ fn flash_package_stream_impl(
                 .spawn()?
         };
 
+        // Drain diagnostics concurrently: a full stderr pipe can deadlock the updater.
+        let stderr = child.stderr.take().map(|mut stream| std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stream.by_ref().take(65536).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut stream, &mut std::io::sink());
+            String::from_utf8_lossy(&buf).into_owned()
+        }));
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -1886,13 +1887,10 @@ fn flash_package_stream_impl(
             }
         }
         let status = child.wait()?;
+        let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
         if !status.success() {
-            if let Some(mut stderr) = child.stderr.take() {
-                let mut err = String::new();
-                let _ = stderr.read_to_string(&mut err);
-                if !err.trim().is_empty() {
-                    emit(format!("STDERR: {}", err.trim()));
-                }
+            if !err.trim().is_empty() {
+                emit(format!("STDERR: {}", err.trim()));
             }
             anyhow::bail!("update-binary 退出码 {status}");
         }
@@ -2000,7 +1998,6 @@ fn create_backup_stream_named_impl(
     on_line: &mut dyn FnMut(&str),
 ) -> Result<String> {
     use std::io::Read;
-    use std::process::Stdio;
     if names.is_empty() {
         anyhow::bail!("请先选择至少一个分区");
     }
@@ -2032,8 +2029,14 @@ fn create_backup_stream_named_impl(
         Path::new("/tmp/meridian_backups")
     };
     let root = base_dir.join(&folder_name);
-    std::fs::create_dir_all(&root)?;
-    let use_gzip = compress && Path::new("/system/bin/gzip").exists();
+    std::fs::create_dir_all(base_dir)?;
+    std::fs::create_dir(&root).map_err(|e| anyhow::anyhow!("无法新建备份目录，请检查名称是否重复: {e}"))?;
+    std::fs::write(root.join(".incomplete"), b"")?;
+    let gzip = ota::tool("gzip");
+    if compress && gzip.is_none() {
+        on_line("[备份] 未找到 gzip，使用内置 gzip 压缩");
+    }
+    let use_gzip = compress;
     let target_parts: Vec<&BackupPartition> = parts
         .iter()
         .filter(|p| names.iter().any(|n| n == &p.name))
@@ -2062,42 +2065,7 @@ fn create_backup_stream_named_impl(
         let total_bytes = (p.size_mb.max(1)) * 1024 * 1024;
         let mut copied = 0u64;
         let mut last_step = 0u64;
-        if use_gzip {
-            let out_file = std::fs::File::create(&out_path)?;
-            let mut child = Command::new("/system/bin/gzip")
-                .args(["-1", "-c"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::from(out_file))
-                .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                loop {
-                    let n = src.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    stdin.write_all(&buf[..n])?;
-                    copied += n as u64;
-                    if total_bytes >= 32 * 1024 * 1024 {
-                        let pct = (copied * 100 / total_bytes).min(100);
-                        if pct >= last_step + 10 {
-                            last_step = pct;
-                            let overall = ((p_idx as u64 * 100) + pct) / total_parts as u64;
-                            on_line(&format!(
-                                "[进度] {overall}% · {} (gzip): {pct}% ({} / {} MB)",
-                                p.name,
-                                copied / (1024 * 1024),
-                                p.size_mb
-                            ));
-                        }
-                    }
-                }
-            }
-            let st = child.wait()?;
-            if !st.success() {
-                anyhow::bail!("gzip 压缩 {} 失败 ({st})", p.name);
-            }
-        } else {
-            let mut dst = std::fs::File::create(&out_path)?;
+        archive::write_backup(&out_path, compress, gzip.as_deref(), |dst| {
             loop {
                 let n = src.read(&mut buf)?;
                 if n == 0 {
@@ -2110,20 +2078,15 @@ fn create_backup_stream_named_impl(
                     if pct >= last_step + 10 {
                         last_step = pct;
                         let overall = ((p_idx as u64 * 100) + pct) / total_parts as u64;
-                        on_line(&format!(
-                            "[进度] {overall}% · {}: {pct}% ({} / {} MB)",
-                            p.name,
-                            copied / (1024 * 1024),
-                            p.size_mb
-                        ));
+                        on_line(&format!("[进度] {overall}% · {}: {pct}% ({} / {} MB)",
+                            p.name, copied / (1024 * 1024), p.size_mb));
                     }
                 }
             }
-            dst.sync_all()?;
-        }
-        if let Ok((_, sha256)) = meridian_core::hash::compute_file_hashes_pure(&out_path) {
-            sha_lines.push(format!("{sha256}  {out_name}"));
-        }
+            Ok(())
+        })?;
+        let (_, sha256) = meridian_core::hash::compute_file_hashes_pure(&out_path)?;
+        sha_lines.push(format!("{sha256}  {out_name}"));
         let final_mb = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) as f64 / 1_048_576.0;
         backed += 1;
         on_line(&format!(
@@ -2134,9 +2097,10 @@ fn create_backup_stream_named_impl(
         ));
     }
     if !sha_lines.is_empty() {
-        let _ = std::fs::write(root.join("backup.sha256"), sha_lines.join("\n") + "\n");
+        std::fs::write(root.join("backup.sha256"), sha_lines.join("\n") + "\n")?;
     }
     let _ = Command::new("sync").status();
+    std::fs::remove_file(root.join(".incomplete"))?;
     let summary = format!(
         "已备份 {backed} 个分区到 {}/{folder_name}{}",
         base_dir.display(),
@@ -2155,8 +2119,8 @@ fn restore_backup_stream_impl(
 ) -> Result<String> {
     use std::collections::HashMap;
     use std::io::Read;
-    use std::process::Stdio;
 
+    anyhow::ensure!(!dir.join(".incomplete").exists(), "备份未完成，已拒绝恢复");
     let mut expected_sha: HashMap<String, String> = HashMap::new();
     let sha_file = dir.join("backup.sha256");
     if let Ok(content) = std::fs::read_to_string(&sha_file) {
@@ -2220,14 +2184,12 @@ fn restore_backup_stream_impl(
             block_path.display()
         ));
         if *is_gz {
-            let dst = OpenOptions::new().write(true).open(block_path)?;
-            let st = Command::new("/system/bin/gzip")
-                .args(["-dc", &fp.to_string_lossy()])
-                .stdout(Stdio::from(dst))
-                .status()?;
-            if !st.success() {
-                anyhow::bail!("解压恢复 {stem} 失败 ({st})");
+            let gzip = ota::tool("gzip");
+            if gzip.is_none() {
+                on_line("[恢复] 未找到 gzip，使用内置 gzip 解压");
             }
+            let mut dst = OpenOptions::new().write(true).open(block_path)?;
+            archive::restore_gzip(fp, &mut dst, gzip.as_deref())?;
         } else {
             let mut src = std::fs::File::open(fp)?;
             let mut dst = OpenOptions::new().write(true).open(block_path)?;
@@ -2516,7 +2478,7 @@ fn export_current_recovery_impl() -> Result<String> {
     Ok(format!("已导出 {part}_current.img ({mb} MB)"))
 }
 
-fn extract_zip_impl(path: &Path) -> Result<String> {
+fn extract_zip_impl(path: &Path, on_line: &mut dyn FnMut(&str)) -> Result<String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("/sdcard"));
     let stem = path
         .file_stem()
@@ -2524,8 +2486,15 @@ fn extract_zip_impl(path: &Path) -> Result<String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("extracted");
     let dest = parent.join(stem);
+    anyhow::ensure!(stem != "." && stem != "..", "压缩包名称无效");
     std::fs::create_dir_all(&dest)?;
-    let out = Command::new("unzip")
+    anyhow::ensure!(dest.symlink_metadata()?.is_dir(), "解压目标不能是符号链接");
+    let Some(bin) = ota::tool("unzip") else {
+        on_line("[Meridian] 未找到 unzip，使用内置 ZIP 解压器");
+        archive::extract(path, &dest)?;
+        return Ok(format!("已使用内置 ZIP 解压至 {stem}/"));
+    };
+    let out = Command::new(bin)
         .args(["-o", &path.to_string_lossy(), "-d", &dest.to_string_lossy()])
         .output()?;
     if !out.status.success() {
@@ -2639,7 +2608,7 @@ fn run_bg_job(job: BgJob, on_line: &mut dyn FnMut(&str)) -> std::result::Result<
         }
         BgJob::ExtractZip(p) => {
             on_line(&format!("[Meridian] 正在解压 {}…", p.display()));
-            let msg = extract_zip_impl(&p).map_err(|e| e.to_string())?;
+            let msg = extract_zip_impl(&p, on_line).map_err(|e| e.to_string())?;
             on_line(&msg);
             Ok(msg)
         }

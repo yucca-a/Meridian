@@ -17,3 +17,4 @@ lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "x
 prost = "0.14"
 sha2 = "0.10"
 base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
