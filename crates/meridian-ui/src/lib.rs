@@ -74,7 +74,6 @@ pub struct UiCache {
     ab: Option<(bool, Option<String>)>,
     samsung: Option<bool>,
     mtp: Option<bool>,
-    fastbootd: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1914,10 +1913,6 @@ impl App {
 
     fn c_mtp(&mut self, b: &dyn PlatformBackend) -> bool {
         *self.ui_cache.mtp.get_or_insert_with(|| b.mtp_enabled())
-    }
-
-    fn c_fastbootd(&mut self, b: &dyn PlatformBackend) -> bool {
-        *self.ui_cache.fastbootd.get_or_insert_with(|| b.fastbootd_running())
     }
 
     fn start_bg_job(&mut self, title: String, job: BgJob) {
@@ -5963,7 +5958,7 @@ impl App {
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
-        let running = self.c_fastbootd(backend);
+        let running = backend.fastbootd_running();
 
         // Hero One UI 9 Fastbootd Status Card
         let hero_h = c.dp(186.0);

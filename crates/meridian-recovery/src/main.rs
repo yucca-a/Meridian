@@ -2828,6 +2828,8 @@ fn run() -> Result<()> {
     let mut term_rx: Option<mpsc::Receiver<TermEvent>> = None;
     let mut term_pid: Option<i32> = None;
     let mut term_kill_at: Option<Instant> = None;
+    let mut fbd_last_poll = Instant::now();
+    let mut fbd_last_state: Option<bool> = None;
     loop {
         let now = Instant::now();
         let dt_secs = (now - last_tick).as_secs_f32();
@@ -3014,6 +3016,21 @@ fn run() -> Result<()> {
                 ));
             }
         }
+        // Live Fastbootd service status: poll every 500ms while on the Fastbootd page,
+        // redraw only when `init.svc.fastbootd` actually changes.
+        if app.page == Page::Fastbootd && !app.screen_asleep {
+            if fbd_last_poll.elapsed() >= Duration::from_millis(500) {
+                fbd_last_poll = Instant::now();
+                let running = backend.fastbootd_running();
+                if fbd_last_state != Some(running) {
+                    fbd_last_state = Some(running);
+                    dirty = true;
+                }
+            }
+        } else {
+            fbd_last_state = None;
+        }
+
         // Non-blocking terminal worker (logcat / top / ping never freeze the UI)
         if let Some((cwd, cmd)) = app.pending_term_cmd.take() {
             match spawn_shell_worker(&cwd, &cmd) {
@@ -3448,6 +3465,9 @@ fn run() -> Result<()> {
             };
             if let Some(rem) = app.toast_remaining_ms() {
                 wait_ms = wait_ms.min(rem.max(15));
+            }
+            if app.page == Page::Fastbootd {
+                wait_ms = wait_ms.min(500);
             }
             input.wait_events(wait_ms);
         } else if !dirty && app.page == Page::Splash {
