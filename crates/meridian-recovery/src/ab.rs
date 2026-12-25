@@ -385,24 +385,56 @@ fn copy_and_verify_partition(
     dst_path: &Path,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<(u64, String)> {
-    let mut src = File::open(src_path).with_context(|| format!("打开源分区失败: {}", src_path.display()))?;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let mut src =
+        File::open(src_path).with_context(|| format!("打开源分区失败: {}", src_path.display()))?;
+    let mut dst = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dst_path)
+        .with_context(|| format!("打开目标分区失败: {}", dst_path.display()))?;
+
+    let src_meta = src
+        .metadata()
+        .with_context(|| format!("读取源分区元数据失败: {}", src_path.display()))?;
+    let dst_meta = dst
+        .metadata()
+        .with_context(|| format!("读取目标分区元数据失败: {}", dst_path.display()))?;
+
+    // Validate the opened handles, not the by-name symlinks. Unit tests use
+    // regular files and hard links to simulate separate or aliased partitions.
+    let blocks = src_meta.file_type().is_block_device() && dst_meta.file_type().is_block_device();
+    if !blocks && !(cfg!(test) && src_meta.is_file() && dst_meta.is_file()) {
+        bail!("源分区和目标分区必须均为块设备");
+    }
+    if (src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino())
+        || (blocks && src_meta.rdev() == dst_meta.rdev())
+    {
+        bail!("源分区与目标分区指向同一设备，已拒绝同步");
+    }
+
     let total = src.seek(SeekFrom::End(0))?;
     src.seek(SeekFrom::Start(0))?;
     if total == 0 {
         bail!("源分区大小为 0");
     }
 
-    let mut dst = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dst_path)
-        .with_context(|| format!("打开目标分区失败: {}", dst_path.display()))?;
     let dst_len = dst.seek(SeekFrom::End(0))?;
     if dst_len < total {
         bail!("目标分区容量 ({dst_len}) 小于源分区 ({total})");
     }
     dst.seek(SeekFrom::Start(0))?;
 
+    copy_and_verify_stream(src, &mut dst, total, on_line)
+}
+
+fn copy_and_verify_stream(
+    mut src: impl Read,
+    dst: &mut File,
+    total: u64,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<(u64, String)> {
     let mut buf = vec![0u8; 1024 * 1024];
     let mut written = 0u64;
     let mut src_hasher = Sha256::new();
@@ -411,7 +443,7 @@ fn copy_and_verify_partition(
         let want = ((total - written) as usize).min(buf.len());
         let n = src.read(&mut buf[..want])?;
         if n == 0 {
-            break;
+            bail!("源分区提前结束（已写 {written}/{total} 字节），请勿使用目标槽位");
         }
         src_hasher.update(&buf[..n]);
         dst.write_all(&buf[..n])?;
@@ -430,11 +462,11 @@ fn copy_and_verify_partition(
     dst.seek(SeekFrom::Start(0))?;
     let mut dst_hasher = Sha256::new();
     let mut verified = 0u64;
-    while verified < written {
-        let want = ((written - verified) as usize).min(buf.len());
+    while verified < total {
+        let want = ((total - verified) as usize).min(buf.len());
         let n = dst.read(&mut buf[..want])?;
         if n == 0 {
-            bail!("目标分区校验读取提前结束");
+            bail!("目标分区校验读取提前结束（已校验 {verified}/{total} 字节）");
         }
         dst_hasher.update(&buf[..n]);
         verified += n as u64;
@@ -578,6 +610,95 @@ mod tests {
         misc[32768] = 7;
         assert!(read_control(&mut Cursor::new(&misc)).is_err());
         assert!(read_control(&mut Cursor::new(&misc[..32780])).is_err());
+    }
+
+    #[test]
+    fn copy_and_verify_stream_rejects_truncated_source_without_100_percent() {
+        use std::io::Cursor;
+
+        let dir = std::env::temp_dir().join(format!("meridian-sync-trunc-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dst_path = dir.join("dst.img");
+        std::fs::write(&dst_path, vec![0xAAu8; 64]).unwrap();
+
+        let mut dst = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dst_path)
+            .unwrap();
+        let src = Cursor::new(vec![0x11u8; 32]);
+        let mut lines = Vec::new();
+
+        let res = copy_and_verify_stream(src, &mut dst, 64, &mut |line| {
+            lines.push(line.to_string());
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.unwrap_err().to_string().contains("源分区提前结束"));
+        assert!(!lines.iter().any(|l| l.contains("100%")));
+    }
+
+    #[test]
+    fn copy_and_verify_partition_refuses_hardlink_alias_before_write() {
+        let dir = std::env::temp_dir().join(format!("meridian-sync-alias-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let src_path = dir.join("slot_a.img");
+        let dst_path = dir.join("slot_b.img");
+        let original = b"meridian-immutable-partition-payload".to_vec();
+        std::fs::write(&src_path, &original).unwrap();
+        std::fs::hard_link(&src_path, &dst_path).unwrap();
+
+        let mut lines = Vec::new();
+        let res = copy_and_verify_partition(&src_path, &dst_path, &mut |line| {
+            lines.push(line.to_string());
+        });
+        let after = std::fs::read(&src_path).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.unwrap_err().to_string().contains("同一设备"));
+        assert_eq!(after, original);
+        assert!(!lines.iter().any(|l| l.contains("100%")));
+    }
+
+    #[test]
+    fn copy_and_verify_partition_rejects_too_small_target_unchanged() {
+        let dir = std::env::temp_dir().join(format!("meridian-sync-small-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let src_path = dir.join("src.img");
+        let dst_path = dir.join("dst.img");
+        let dst_original = vec![0xC3u8; 32];
+        std::fs::write(&src_path, vec![0x5Au8; 64]).unwrap();
+        std::fs::write(&dst_path, &dst_original).unwrap();
+
+        let mut lines = Vec::new();
+        let res = copy_and_verify_partition(&src_path, &dst_path, &mut |line| {
+            lines.push(line.to_string());
+        });
+        let dst_after = std::fs::read(&dst_path).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.unwrap_err().to_string().contains("容量"));
+        assert_eq!(dst_after, dst_original);
+        assert!(!lines.iter().any(|l| l.contains("100%")));
+    }
+
+    #[test]
+    fn sync_detects_corruption_between_write_and_readback() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("meridian-sync-corrupt-{}", std::process::id()));
+        let mut dst = File::options().create_new(true).read(true).write(true).open(&path)?;
+        let mut fault = dst.try_clone()?;
+        std::fs::remove_file(path)?;
+        let mut completed = false;
+        let res = copy_and_verify_stream(&b"abcd"[..], &mut dst, 4, &mut |line| {
+            if line.contains("回读校验") {
+                fault.rewind().unwrap();
+                fault.write_all(b"x").unwrap();
+            }
+            completed |= line.contains("100%");
+        });
+        assert!(res.unwrap_err().to_string().contains("SHA-256 不匹配"));
+        assert!(!completed);
+        Ok(())
     }
 
     #[test]
