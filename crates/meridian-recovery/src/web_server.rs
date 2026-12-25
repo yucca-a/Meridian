@@ -8,7 +8,11 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Component, Path, PathBuf};
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -23,6 +27,7 @@ struct ServerHandle {
 }
 
 struct Session {
+    root_dir: File,
     root: PathBuf,
     address: SocketAddr,
     password: String,
@@ -151,13 +156,10 @@ pub fn status() -> WebServerStatus {
     }
 }
 
-fn start_at(root: PathBuf, ip: Ipv4Addr, port: u16) -> Result<WebServerStatus> {
-    let canonical_root = fs::canonicalize(&root)
-        .with_context(|| format!("无法访问共享目录: {}", root.display()))?;
-    if !canonical_root.is_dir() {
-        bail!("共享路径不是目录: {}", canonical_root.display());
-    }
-
+fn start_at(root: PathBuf, root_dir: File, ip: Ipv4Addr, port: u16) -> Result<WebServerStatus> {
+    // Refuse to start if the kernel cannot enforce the directory boundary.
+    open_directory(&root_dir, "").context("系统不支持安全目录访问，无法启动共享")?;
+    fs::read_dir(fd_path(&root_dir)).context("无法访问共享目录")?;
     let password = generate_password()?;
     let listener = TcpListener::bind(SocketAddr::from((ip, port)))
         .with_context(|| format!("无法绑定监听地址 {}:{}", ip, port))?;
@@ -172,7 +174,8 @@ fn start_at(root: PathBuf, ip: Ipv4Addr, port: u16) -> Result<WebServerStatus> {
     }
 
     let session = Arc::new(Session {
-        root: canonical_root,
+        root_dir,
+        root,
         address,
         password,
         stopped: AtomicBool::new(false),
@@ -237,7 +240,9 @@ pub fn toggle() -> Result<WebServerStatus> {
     if fs::canonicalize(&share_root)? != share_root {
         bail!("内置存储路径异常，已拒绝共享");
     }
-    start_at(share_root, ip, DEFAULT_PORT)
+    let data = File::open("/data")?;
+    let media = open_directory(&data, "media/0").context("系统不支持安全目录访问或内置存储不可用")?;
+    start_at(share_root, media, ip, DEFAULT_PORT)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -261,7 +266,8 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    // Reject invalid UTF-8 instead of mapping it to a different, valid filename.
+    String::from_utf8(out).unwrap_or_else(|_| "\0".into())
 }
 
 fn percent_encode(s: &str) -> String {
@@ -300,55 +306,181 @@ fn parse_query(qs: &str) -> HashMap<String, String> {
     map
 }
 
-/// Safely resolve a client-supplied relative path strictly inside `root`.
-fn safe_resolve(root: &Path, rel: &str) -> Result<PathBuf> {
-    if rel.contains('\0') {
-        bail!("invalid path");
-    }
-    let trimmed = rel.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return Ok(root.to_path_buf());
-    }
-    let rel_path = Path::new(trimmed);
-    let mut out = root.to_path_buf();
-    for comp in rel_path.components() {
-        match comp {
-            Component::Normal(seg) => out.push(seg),
-            Component::CurDir => {}
-            _ => bail!("path traversal rejected"),
-        }
-    }
-    if out.exists() {
-        let canon = fs::canonicalize(&out)?;
-        if !canon.starts_with(root) {
-            bail!("symlink escape rejected");
-        }
-        Ok(canon)
-    } else {
-        if let Some(parent) = out.parent() {
-            if parent.exists() {
-                let canon_p = fs::canonicalize(parent)?;
-                if !canon_p.starts_with(root) {
-                    bail!("parent escape rejected");
-                }
-            }
-        }
-        Ok(out)
-    }
+fn fd_path(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
-fn valid_single_name(name: &str) -> Result<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-    {
-        bail!("invalid filename");
+fn open_beneath(root: &File, rel: &Path, flags: i32) -> io::Result<File> {
+    let bytes = if rel.as_os_str().is_empty() {
+        &b"."[..]
+    } else {
+        rel.as_os_str().as_bytes()
+    };
+    let c_path = CString::new(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains nul byte"))?;
+
+    // SAFETY: `libc::open_how` is a C POD struct where all-zero is a valid initial state
+    // before setting `flags`, `mode`, and `resolve`.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.mode = 0;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+
+    // SAFETY: `root` is a valid open fd, `c_path` is NUL-terminated, and `how` is a valid
+    // `open_how` struct whose exact byte size is passed to `SYS_openat2`.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            c_path.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(trimmed.to_string())
+
+    // SAFETY: `fd` was just returned as a newly owned open file descriptor by `openat2`.
+    Ok(unsafe { File::from_raw_fd(fd as libc::c_int) })
+}
+
+fn save_upload(
+    dir: &File,
+    name: &str,
+    reader: &mut impl Read,
+    len: u64,
+    stopped: &AtomicBool,
+) -> io::Result<()> {
+    if !valid_name(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid upload name"));
+    }
+    struct TempGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{UPLOAD_PREFIX}{}-{seq}", std::process::id());
+    let tmp_path = fd_path(dir).join(&tmp_name);
+
+    let c_tmp = CString::new(tmp_name.as_str())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid temp name"))?;
+    let c_dest = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid target name"))?;
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    let mut guard = TempGuard {
+        path: tmp_path,
+        armed: true,
+    };
+
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut remaining = len;
+    while remaining > 0 {
+        if stopped.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "upload stopped"));
+        }
+        let to_read = (remaining as usize).min(buf.len());
+        let n = match reader.read(&mut buf[..to_read]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during upload",
+                ));
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        file.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+
+    if stopped.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "upload stopped"));
+    }
+
+    file.sync_all()?;
+    if stopped.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "upload stopped"));
+    }
+    drop(file);
+
+    // SAFETY: `dir` is a valid open directory fd, `c_tmp` and `c_dest` are valid NUL-terminated
+    // relative filenames, and `RENAME_NOREPLACE` ensures atomic non-overwriting publication.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dir.as_raw_fd(),
+            c_tmp.as_ptr(),
+            dir.as_raw_fd(),
+            c_dest.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    guard.armed = false;
+    Ok(())
+}
+
+const UPLOAD_PREFIX: &str = ".meridian-upload-";
+
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with(UPLOAD_PREFIX)
+        && !name.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+}
+
+fn shared_path(rel: &str) -> Result<&Path> {
+    if !rel.is_empty() && !rel.split('/').all(valid_name) {
+        bail!("共享路径无效");
+    }
+    Ok(Path::new(rel))
+}
+
+fn open_directory(root: &File, rel: &str) -> Result<File> {
+    Ok(open_beneath(root, shared_path(rel)?, libc::O_RDONLY | libc::O_DIRECTORY)?)
+}
+
+// Resolve each descendant from a pinned directory. Never recurse across symlinks
+// or nested mounts, and never delete a temporary file owned by an upload.
+fn remove_entry(parent: &File, name: &str, depth: usize, stopped: &AtomicBool) -> Result<()> {
+    if depth > 128 || !valid_name(name) || stopped.load(Ordering::Acquire) {
+        bail!("拒绝删除");
+    }
+    let target = open_beneath(parent, Path::new(name), libc::O_PATH)?;
+    let meta = target.metadata()?;
+    let path = fd_path(parent).join(name);
+    if meta.is_dir() {
+        for item in fs::read_dir(fd_path(&target))? {
+            let child = item?.file_name();
+            remove_entry(&target, child.to_str().context("无效文件名")?, depth + 1, stopped)?;
+        }
+        fs::remove_dir(path)?;
+    } else if meta.is_file() {
+        fs::remove_file(path)?;
+    } else {
+        bail!("不支持此文件类型");
+    }
+    Ok(())
 }
 
 fn human_size(bytes: u64) -> String {
@@ -387,7 +519,7 @@ fn authorized(header: &str, password: &str) -> bool {
 }
 
 fn handle_client(stream: TcpStream, session: &Session) -> Result<()> {
-    let root = session.root.as_path();
+    let root = &session.root_dir;
     let uploads = &session.uploads;
     let downloads = &session.downloads;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -441,22 +573,20 @@ fn handle_client(stream: TcpStream, session: &Session) -> Result<()> {
         writer.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Meridian Recovery\"\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
         return Ok(());
     }
+    if headers.contains_key("transfer-encoding") {
+        return Ok(send_simple(&mut writer, 400, "Bad Request", "Unsupported transfer encoding")?);
+    }
     let (route, qs) = target.split_once('?').unwrap_or((target, ""));
     let query = parse_query(qs);
     match (method, route) {
         ("GET", "/") => {
-            let rel = query.get("dir").map(String::as_str).unwrap_or("");
-            let Ok(dir) = safe_resolve(root, rel) else {
-                let _ = send_simple(&mut writer, 403, "Forbidden", "Invalid directory");
-                return Ok(());
+            let rel = query.get("dir").map_or("", String::as_str);
+            let Ok(dir) = open_directory(root, rel) else {
+                return Ok(send_simple(&mut writer, 403, "Forbidden", "Invalid directory")?);
             };
-            if !dir.is_dir() {
-                let _ = send_simple(&mut writer, 404, "Not Found", "Directory not found");
-                return Ok(());
-            }
-            let html = render_directory_html(root, &dir)?;
+            let html = render_directory_html(&dir, rel)?;
             let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
                 html.len()
             );
             writer.write_all(hdr.as_bytes())?;
@@ -464,121 +594,77 @@ fn handle_client(stream: TcpStream, session: &Session) -> Result<()> {
             writer.flush()?;
         }
         ("GET", "/download") => {
-            let rel = query.get("path").map(String::as_str).unwrap_or("");
-            let Ok(path) = safe_resolve(root, rel) else {
-                let _ = send_simple(&mut writer, 403, "Forbidden", "Invalid path");
-                return Ok(());
+            let rel = query.get("path").map_or("", String::as_str);
+            let file = shared_path(rel).and_then(|path| {
+                Ok(open_beneath(root, path, libc::O_RDONLY | libc::O_NONBLOCK)?)
+            });
+            let Ok(file) = file else {
+                return Ok(send_simple(&mut writer, 403, "Forbidden", "Invalid path")?);
             };
-            if !path.is_file() {
-                let _ = send_simple(&mut writer, 404, "Not Found", "File not found");
-                return Ok(());
+            if !file.metadata()?.is_file() {
+                return Ok(send_simple(&mut writer, 404, "Not Found", "File not found")?);
             }
-            serve_file(&mut writer, &path, headers.get("range").map(String::as_str))?;
+            serve_file(&mut writer, file, Path::new(rel), headers.get("range").map(String::as_str))?;
             downloads.fetch_add(1, Ordering::Relaxed);
         }
         ("POST" | "PUT", "/upload") => {
-            let rel_dir = query.get("dir").map(String::as_str).unwrap_or("");
-            let raw_name = query.get("name").map(String::as_str).unwrap_or("");
-            let Ok(dir) = safe_resolve(root, rel_dir) else {
-                let _ = send_simple(&mut writer, 403, "Forbidden", "Invalid directory");
-                return Ok(());
-            };
-            let Ok(fname) = valid_single_name(raw_name) else {
-                let _ = send_simple(&mut writer, 400, "Bad Request", "Invalid filename");
-                return Ok(());
-            };
-            if !dir.is_dir() {
-                let _ = send_simple(&mut writer, 404, "Not Found", "Target dir not found");
-                return Ok(());
+            let rel = query.get("dir").map_or("", String::as_str);
+            let name = query.get("name").map_or("", String::as_str);
+            if !valid_name(name) {
+                return Ok(send_simple(&mut writer, 400, "Bad Request", "Invalid filename")?);
             }
-            let content_len: u64 = headers
-                .get("content-length")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            if headers
-                .get("expect")
-                .is_some_and(|e| e.eq_ignore_ascii_case("100-continue"))
-            {
-                let _ = writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-                let _ = writer.flush();
+            let Ok(dir) = open_directory(root, rel) else {
+                return Ok(send_simple(&mut writer, 403, "Forbidden", "Invalid directory")?);
+            };
+            let Some(raw_len) = headers.get("content-length") else {
+                return Ok(send_simple(&mut writer, 411, "Length Required", "Missing Content-Length")?);
+            };
+            let Ok(len) = raw_len.parse::<u64>() else {
+                return Ok(send_simple(&mut writer, 400, "Bad Request", "Invalid length")?);
+            };
+            if !raw_len.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(send_simple(&mut writer, 400, "Bad Request", "Invalid length")?);
             }
-
-            let tmp_name = format!(
-                ".meridian-upload-{}-{}.tmp",
-                std::process::id(),
-                uploads.load(Ordering::Relaxed)
-            );
-            let tmp_path = dir.join(tmp_name);
-            let dst_path = dir.join(&fname);
-            let write_res: Result<u64> = (|| {
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&tmp_path)?;
-                let mut buf = vec![0u8; STREAM_BUF_SIZE];
-                let mut remaining = content_len;
-                let mut written = 0u64;
-                while remaining > 0 {
-                    let want = (remaining as usize).min(buf.len());
-                    let n = reader.read(&mut buf[..want])?;
-                    if n == 0 {
-                        bail!("客户端上传中断（已收到 {written}/{content_len} 字节）");
-                    }
-                    f.write_all(&buf[..n])?;
-                    remaining -= n as u64;
-                    written += n as u64;
-                }
-                f.sync_all()?;
-                Ok(written)
-            })();
-            match write_res {
-                Ok(written) => {
-                    if session.stopped.load(Ordering::Acquire) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Ok(());
-                    }
-                    fs::rename(&tmp_path, &dst_path)?;
+            if headers.get("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
+                writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                writer.flush()?;
+            }
+            match save_upload(&dir, name, &mut reader, len, &session.stopped) {
+                Ok(()) => {
                     uploads.fetch_add(1, Ordering::Relaxed);
-                    let _ = send_simple(
-                        &mut writer,
-                        200,
-                        "OK",
-                        &format!("Uploaded {fname} ({written} bytes)"),
-                    );
+                    send_simple(&mut writer, 200, "OK", &format!("Uploaded {name} ({len} bytes)"))?;
                 }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    let _ = send_simple(&mut writer, 500, "Internal Server Error", &e.to_string());
+                Err(_) if session.stopped.load(Ordering::Acquire) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    send_simple(&mut writer, 409, "Conflict", "文件已存在，请更名后重试")?;
                 }
+                Err(_) => send_simple(&mut writer, 500, "Internal Server Error", "上传失败，文件未保存")?,
             }
         }
         ("POST", "/mkdir") => {
-            let rel_dir = query.get("dir").map(String::as_str).unwrap_or("");
-            let raw_name = query.get("name").map(String::as_str).unwrap_or("");
-            let (Ok(dir), Ok(name)) = (safe_resolve(root, rel_dir), valid_single_name(raw_name)) else {
-                let _ = send_simple(&mut writer, 400, "Bad Request", "Invalid folder name");
-                return Ok(());
+            let rel = query.get("dir").map_or("", String::as_str);
+            let name = query.get("name").map_or("", String::as_str);
+            let Ok(dir) = open_directory(root, rel) else {
+                return Ok(send_simple(&mut writer, 403, "Forbidden", "Invalid directory")?);
             };
-            fs::create_dir_all(dir.join(name))?;
-            let _ = send_simple(&mut writer, 200, "OK", "Created");
+            if !valid_name(name) || fs::create_dir(fd_path(&dir).join(name)).is_err() {
+                return Ok(send_simple(&mut writer, 409, "Conflict", "文件夹名称无效或已存在")?);
+            }
+            send_simple(&mut writer, 200, "OK", "Created")?;
         }
         ("POST" | "DELETE", "/delete") => {
-            let rel = query.get("path").map(String::as_str).unwrap_or("");
-            let Ok(path) = safe_resolve(root, rel) else {
-                let _ = send_simple(&mut writer, 403, "Forbidden", "Invalid path");
-                return Ok(());
+            let rel = query.get("path").map_or("", String::as_str);
+            let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+            if rel.starts_with('/') || !valid_name(name) {
+                return Ok(send_simple(&mut writer, 403, "Forbidden", "Invalid path")?);
+            }
+            let Ok(dir) = open_directory(root, parent) else {
+                return Ok(send_simple(&mut writer, 403, "Forbidden", "Invalid directory")?);
             };
-            if path == root {
-                let _ = send_simple(&mut writer, 403, "Forbidden", "Cannot delete root");
-                return Ok(());
+            if remove_entry(&dir, name, 0, &session.stopped).is_err() {
+                return Ok(send_simple(&mut writer, 403, "Forbidden", "删除未完成，请刷新目录")?);
             }
-            if path.is_dir() {
-                fs::remove_dir_all(&path)?;
-            } else if path.exists() {
-                fs::remove_file(&path)?;
-            }
-            let _ = send_simple(&mut writer, 200, "OK", "Deleted");
+            send_simple(&mut writer, 200, "OK", "Deleted")?;
         }
         _ => {
             let _ = send_simple(&mut writer, 404, "Not Found", "Not Found");
@@ -595,6 +681,7 @@ fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
     }
     if s.is_empty() {
         let suffix: u64 = e.parse().ok()?;
+        if suffix == 0 { return None; }
         let start = total.saturating_sub(suffix);
         return Some((start, total - 1));
     }
@@ -611,8 +698,7 @@ fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
     }
 }
 
-fn serve_file(writer: &mut TcpStream, path: &Path, range_hdr: Option<&str>) -> Result<()> {
-    let mut f = File::open(path)?;
+fn serve_file(writer: &mut TcpStream, mut f: File, path: &Path, range_hdr: Option<&str>) -> Result<()> {
     let total = f.metadata()?.len();
     let fname = path
         .file_name()
@@ -636,7 +722,7 @@ fn serve_file(writer: &mut TcpStream, path: &Path, range_hdr: Option<&str>) -> R
     };
 
     let hdr = format!(
-        "{status_line}\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\n{extra_hdr}Content-Disposition: attachment; filename=\"{fname}\"; filename*=UTF-8''{encoded}\r\nConnection: close\r\n\r\n"
+        "{status_line}\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccept-Ranges: bytes\r\n{extra_hdr}Content-Disposition: attachment; filename=\"{fname}\"; filename*=UTF-8''{encoded}\r\nConnection: close\r\n\r\n"
     );
     writer.write_all(hdr.as_bytes())?;
     f.seek(SeekFrom::Start(start))?;
@@ -646,7 +732,7 @@ fn serve_file(writer: &mut TcpStream, path: &Path, range_hdr: Option<&str>) -> R
         let want = (rem as usize).min(buf.len());
         let n = f.read(&mut buf[..want])?;
         if n == 0 {
-            break;
+            bail!("下载源文件提前结束");
         }
         writer.write_all(&buf[..n])?;
         rem -= n as u64;
@@ -655,27 +741,20 @@ fn serve_file(writer: &mut TcpStream, path: &Path, range_hdr: Option<&str>) -> R
     Ok(())
 }
 
-fn render_directory_html(root: &Path, dir: &Path) -> Result<String> {
-    let rel = dir
-        .strip_prefix(root)
-        .unwrap_or(Path::new(""))
-        .to_string_lossy()
-        .replace('\\', "/");
-    let display_path = if rel.is_empty() {
-        root.to_string_lossy().to_string()
-    } else {
-        format!("{}/{}", root.display(), rel)
-    };
-
+fn render_directory_html(dir: &File, rel: &str) -> Result<String> {
+    let display_path = format!("/sdcard/{rel}");
     let mut entries = Vec::new();
-    for ent in fs::read_dir(dir)? {
+    for ent in fs::read_dir(fd_path(dir))? {
         let Ok(ent) = ent else { continue };
-        let name = ent.file_name().to_string_lossy().to_string();
-        if name.starts_with(".meridian-upload-") {
+        let Ok(name) = ent.file_name().into_string() else { continue };
+        if !valid_name(&name) {
             continue;
         }
-        let Ok(meta) = ent.metadata() else { continue };
-        entries.push((name, meta.is_dir(), meta.len()));
+        let Ok(item) = open_beneath(dir, Path::new(&name), libc::O_PATH) else { continue };
+        let Ok(meta) = item.metadata() else { continue };
+        if meta.is_dir() || meta.is_file() {
+            entries.push((name, meta.is_dir(), meta.len()));
+        }
     }
     entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
 
@@ -710,7 +789,7 @@ fn render_directory_html(root: &Path, dir: &Path) -> Result<String> {
         }
     }
 
-    let enc_dir = percent_encode(&rel);
+    let enc_dir = percent_encode(rel);
     Ok(format!(
         r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Meridian Recovery · 无线文件传输</title>
@@ -732,12 +811,13 @@ table{{width:100%;border-collapse:collapse}} th,td{{text-align:left;padding:10px
 a{{color:var(--fg);text-decoration:none}} a.dir{{color:var(--acc);font-weight:600}} .act{{white-space:nowrap;text-align:right}}
 </style></head><body><div class="wrap">
 <div class="card"><h1>Meridian Recovery · 无线文件传输</h1><div class="path">当前目录：{}</div>
-<div class="bar"><input id="fi" type="file" multiple><button onclick="uploadAll()">上传到手机</button>
+<div class="bar"><input id="fi" type="file" multiple><button onclick="uploadAll().catch(showError)">上传到手机</button>
 <input id="dn" type="text" placeholder="新建文件夹名"><button onclick="mkDir()">新建</button></div>
-<div class="prog" id="pb"><div id="pf"></div></div><div id="msg">支持大体积 ROM 流式直传与断点续传下载</div></div>
+<div class="prog" id="pb"><div id="pf"></div></div><div id="msg">同名文件不会覆盖 · 支持断点续传下载</div></div>
 <div class="card"><table><thead><tr><th>名称</th><th>大小</th><th class="act">操作</th></tr></thead><tbody>{}</tbody></table></div>
 </div><script>
 const DIR="{}";
+function showError(e){{document.getElementById('msg').textContent=String(e);}}
 async function uploadAll(){{
   const files=document.getElementById('fi').files; if(!files.length)return;
   const pb=document.getElementById('pb'),pf=document.getElementById('pf'),msg=document.getElementById('msg');
@@ -758,12 +838,14 @@ async function uploadAll(){{
 }}
 async function mkDir(){{
   const n=document.getElementById('dn').value.trim(); if(!n)return;
-  await fetch('/mkdir?dir='+DIR+'&name='+encodeURIComponent(n),{{method:'POST',headers:{{'X-Meridian':'1'}}}});
+  const r=await fetch('/mkdir?dir='+DIR+'&name='+encodeURIComponent(n),{{method:'POST',headers:{{'X-Meridian':'1'}}}});
+  if(!r.ok)return showError(await r.text());
   location.reload();
 }}
 async function delItem(p){{
   if(!confirm('确定删除？'))return;
-  await fetch('/delete?path='+p,{{method:'POST',headers:{{'X-Meridian':'1'}}}});
+  const r=await fetch('/delete?path='+p,{{method:'POST',headers:{{'X-Meridian':'1'}}}});
+  if(!r.ok)return showError(await r.text());
   location.reload();
 }}
 </script></body></html>"#,
@@ -799,6 +881,97 @@ mod tests {
         raw_request(port, request.as_bytes())
     }
 
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("meridian_ut_{tag}_{}", std::process::id()));
+        fs::create_dir(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn save_upload_competing_same_name() -> Result<()> {
+        let path = temp_dir("race");
+        let (d1, d2) = (File::open(&path)?, File::open(&path)?);
+        let (a, b) = (b"payload-alpha".as_slice(), b"payload-beta!".as_slice());
+        let (bar, stop) = (std::sync::Barrier::new(2), AtomicBool::new(false));
+        let (r1, r2) = std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                bar.wait();
+                save_upload(&d1, "rom.zip", &mut io::Cursor::new(a), a.len() as u64, &stop)
+            });
+            let t2 = s.spawn(|| {
+                bar.wait();
+                save_upload(&d2, "rom.zip", &mut io::Cursor::new(b), b.len() as u64, &stop)
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        let expected = match (r1, r2) {
+            (Ok(()), Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => a,
+            (Err(e), Ok(())) if e.kind() == io::ErrorKind::AlreadyExists => b,
+            other => panic!("expected one Ok and one AlreadyExists, got {other:?}"),
+        };
+        let entries: Vec<_> = fs::read_dir(&path)?.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("rom.zip")]);
+        assert_eq!(fs::read(path.join("rom.zip"))?, expected);
+        let _ = fs::remove_dir_all(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn save_upload_truncated_and_cancelled_no_residue() -> Result<()> {
+        let path = temp_dir("abort");
+        let keep = path.join("keep.bin");
+        fs::write(&keep, b"untouched")?;
+        let dir = File::open(&path)?;
+
+        let active = AtomicBool::new(false);
+        let mut short = io::Cursor::new(b"short".as_slice());
+        assert!(save_upload(&dir, "trunc.zip", &mut short, 32, &active).is_err());
+
+        let cancelled = AtomicBool::new(true);
+        let mut full = io::Cursor::new(b"complete".as_slice());
+        assert!(save_upload(&dir, "cancel.zip", &mut full, 8, &cancelled).is_err());
+
+        let entries: Vec<_> = fs::read_dir(&path)?.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("keep.bin")]);
+        assert_eq!(fs::read(&keep)?, b"untouched");
+        let _ = fs::remove_dir_all(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_directory_is_pinned_and_rejects_links() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        assert_eq!(std::mem::size_of::<libc::open_how>(), 24);
+        assert_eq!(std::mem::offset_of!(libc::open_how, resolve), 16);
+        assert_eq!(libc::RENAME_NOREPLACE, 1);
+        let base = std::env::temp_dir().join(format!("meridian-web-root-{}", std::process::id()));
+        fs::create_dir(&base)?;
+        let root = base.join("root");
+        let other = base.join("outside");
+        fs::create_dir(&root)?;
+        fs::create_dir(&other)?;
+        let opened = File::open(&root)?;
+        let stopped = AtomicBool::new(false);
+        symlink(&other, root.join("link"))?;
+        assert!(open_directory(&opened, "link").is_err());
+        assert!(remove_entry(&opened, "link", 0, &stopped).is_err());
+        for name in ["..", "/tmp", "a//b", ".meridian-upload-test", "a\nb"] {
+            assert!(shared_path(name).is_err());
+        }
+        assert!(shared_path(&percent_decode("%FF")).is_err());
+        fs::create_dir_all(root.join("backup/sub"))?;
+        fs::write(root.join("backup/sub/test"), b"payload")?;
+        remove_entry(&opened, "backup", 0, &stopped)?;
+        assert!(!root.join("backup").exists());
+        fs::rename(&root, base.join("moved"))?;
+        symlink(&other, &root)?;
+        save_upload(&opened, "rom.zip", &mut &b"test"[..], 4, &stopped)?;
+        assert_eq!(fs::read(base.join("moved/rom.zip"))?, b"test");
+        assert_eq!(fs::read_dir(&other)?.count(), 0);
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
     #[test]
     fn basic_credentials_are_session_scoped() -> Result<()> {
         use base64::Engine;
@@ -819,7 +992,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
 
-        let st = start_at(dir.clone(), Ipv4Addr::LOCALHOST, 0)?;
+        let st = start_at(dir.clone(), File::open(&dir)?, Ipv4Addr::LOCALHOST, 0)?;
         assert!(st.running);
         let port: u16 = st.url.rsplit(':').next().unwrap().parse()?;
         let host = format!("127.0.0.1:{port}");
@@ -847,6 +1020,19 @@ mod tests {
         let up_resp = String::from_utf8_lossy(&http_exchange(port, &raw)).to_string();
         assert!(up_resp.starts_with("HTTP/1.1 200 OK"), "resp={up_resp}");
         assert_eq!(fs::read(dir.join("rom.bin"))?, body);
+        for (header, expected) in [
+            ("", "411"),
+            ("Content-Length: bad\r\n", "400"),
+            ("Content-Length: 0\r\nContent-Length: 1\r\n", "400"),
+            ("Transfer-Encoding: chunked\r\n", "400"),
+            ("Content-Length: 0\r\n", "409"),
+        ] {
+            let req = format!("POST /upload?name=rom.bin HTTP/1.1\r\n{headers}\r\n{header}\r\n");
+            let response = raw_request(port, req.as_bytes());
+            assert!(response.starts_with(format!("HTTP/1.1 {expected} ").as_bytes()));
+            assert_eq!(fs::read(dir.join("rom.bin"))?, body);
+        }
+        assert_eq!(status().uploads, 1);
 
         // 2. Directory listing contains rom.bin
         let list_resp = String::from_utf8_lossy(&http_exchange(
@@ -898,7 +1084,7 @@ mod tests {
 
         let _ = stop()?;
         assert!(!status().running);
-        let next = start_at(dir.clone(), Ipv4Addr::LOCALHOST, port)?;
+        let next = start_at(dir.clone(), File::open(&dir)?, Ipv4Addr::LOCALHOST, port)?;
         assert_ne!(next.password, st.password);
         let old = format!("GET / HTTP/1.1\r\n{headers}\r\n\r\n");
         assert!(raw_request(port, old.as_bytes()).starts_with(b"HTTP/1.1 401 "));
