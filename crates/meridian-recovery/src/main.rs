@@ -3076,6 +3076,10 @@ fn run() -> Result<()> {
         // Handle KMS plane detach on screen blank and clean pipeline restore on wake
         if app.screen_asleep && !was_asleep {
             was_asleep = true;
+            if app.page == Page::Decrypt {
+                app.decrypt.clear_secret();
+                app.kb.reset();
+            }
             set_backlight_percent(0);
             let blanked = display.set_blank(true);
             log_line(&format!("display blanked (kms_detach={blanked})"));

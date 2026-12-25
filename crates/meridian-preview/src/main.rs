@@ -339,9 +339,13 @@ fn main() -> anyhow::Result<()> {
         app.page = Page::Decrypt;
         app.decrypt.mode = meridian_core::fbe::CredentialType::Pin { expected_len: Some(6) };
         app.decrypt.summary = "FBEv2 (ICE wrappedkey) · StrongBox / Weaver".into();
-        app.decrypt.input = "258080".into();
         app.decrypt.verifying = true;
         app.decrypt.verify_spin_phase = 1.2;
+    })?;
+    render_variants(&out_dir, "45-decrypt-service-error", &fonts, &backend, |app| {
+        app.page = Page::Decrypt;
+        app.decrypt.mode = meridian_core::fbe::CredentialType::Password;
+        app.decrypt.error_msg = Some("后台服务不可用，请重启 Recovery".into());
     })?;
     render_variants(&out_dir, "44-switch-slot", &fonts, &backend, |app| {
         app.page = Page::FlashConsole;

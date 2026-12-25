@@ -13,7 +13,7 @@ use meridian_core::fbe::{CredentialType, UnlockPrompt, UserCredential};
 use std::time::{Duration, Instant};
 use tiny_skia::Color;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DecryptUiState {
     pub mode: CredentialType,
     pub input: String,
@@ -71,6 +71,7 @@ impl DecryptUiState {
     }
 
     pub fn clear_secret(&mut self) {
+        self.show_plaintext = false;
         // Overwrite string bytes before clearing to minimize memory residue
         unsafe {
             for b in self.input.as_bytes_mut() {
@@ -584,7 +585,7 @@ fn render_pin_body(
         c.fill_round_rect(gx, btn_y, btn_w, btn_h, btn_h * 0.5, btn_bg);
     }
     c.draw_text_centered(
-        if throttled { "冷却中..." } else { "确认解锁" },
+        if app.decrypt.verifying { "验证中…" } else if throttled { "冷却中..." } else { "确认解锁" },
         w * 0.5,
         btn_y + c.dp(13.0),
         c.dp(15.5),
@@ -723,7 +724,7 @@ fn render_password_body(
         pal,
         app.skin,
         &app.kb,
-        if throttled { "冷却" } else { "解锁" },
+        if app.decrypt.verifying { "验证中" } else if throttled { "冷却" } else { "解锁" },
         &mut app.hitboxes,
         if throttled {
             Action::Noop

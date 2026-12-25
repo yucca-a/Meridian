@@ -108,22 +108,33 @@ pub fn submit_credential(cred: UserCredential) -> UnlockResult {
         .unwrap_or_else(|_| UnlockResult::Error("验证超时，请重试".into()))
 }
 
+fn submit_credential_on_worker(worker: &FbeWorker, cred: UserCredential) {
+    if let Ok(mut g) = worker.pending_result.lock() {
+        *g = None;
+    }
+    worker.verifying.store(true, Ordering::Release);
+    if worker.tx.send(FbeCmd::Submit { cred, reply: None }).is_err() {
+        if let Ok(mut g) = worker.pending_result.lock() {
+            *g = Some(UnlockResult::Error(
+                "后台服务不可用，请重启 Recovery".to_string(),
+            ));
+        }
+        worker.verifying.store(false, Ordering::Release);
+    }
+    worker.ui_dirty.store(true, Ordering::Release);
+}
+
 /// Non-blocking credential submission for 120Hz UI (returns immediately; result arrives
 /// via `take_unlock_result()` once `take_ui_dirty()` fires).
 pub fn submit_credential_async(cred: UserCredential) {
     let worker = ensure_worker();
-    worker.verifying.store(true, Ordering::Relaxed);
-    if let Ok(mut g) = worker.pending_result.lock() {
-        *g = None;
-    }
-    let _ = worker.tx.send(FbeCmd::Submit { cred, reply: None });
-    worker.ui_dirty.store(true, Ordering::Relaxed);
+    submit_credential_on_worker(worker, cred);
 }
 
 pub fn is_verifying() -> bool {
     WORKER
         .get()
-        .map(|w| w.verifying.load(Ordering::Relaxed))
+        .map(|w| w.verifying.load(Ordering::Acquire))
         .unwrap_or(false)
 }
 
@@ -136,7 +147,7 @@ pub fn take_unlock_result() -> Option<UnlockResult> {
 pub fn take_ui_dirty() -> bool {
     WORKER
         .get()
-        .map(|w| w.ui_dirty.swap(false, Ordering::Relaxed))
+        .map(|w| w.ui_dirty.swap(false, Ordering::Acquire))
         .unwrap_or(false)
 }
 
@@ -225,7 +236,7 @@ fn ensure_worker() -> &'static FbeWorker {
                         if let Ok(mut g) = state_bg.lock() {
                             *g = next;
                         }
-                        dirty_bg.store(true, Ordering::Relaxed);
+                        dirty_bg.store(true, Ordering::Release);
                     }
                     FbeCmd::Submit { cred, reply } => {
                         verifying_bg.store(true, Ordering::Relaxed);
@@ -254,13 +265,13 @@ fn ensure_worker() -> &'static FbeWorker {
                                 }
                             }
                         }
-                        verifying_bg.store(false, Ordering::Relaxed);
                         if let Some(ch) = reply {
                             let _ = ch.send(res);
                         } else if let Ok(mut g) = result_bg.lock() {
                             *g = Some(res);
                         }
-                        dirty_bg.store(true, Ordering::Relaxed);
+                        verifying_bg.store(false, Ordering::Release);
+                        dirty_bg.store(true, Ordering::Release);
                     }
                     FbeCmd::Teardown {
                         unmap_userdata,
@@ -681,4 +692,61 @@ fn unlock_ce_with_connected_hal(
     }
 
     UnlockResult::Error(format!("CE 密钥解封失败: {last_err}"))
+}
+
+#[cfg(test)]
+mod async_tests {
+    use super::*;
+
+    fn synthetic_worker() -> (FbeWorker, mpsc::Receiver<FbeCmd>) {
+        let (tx, rx) = mpsc::channel();
+        let worker = FbeWorker {
+            state: Arc::new(Mutex::new(FbeState::Probing)),
+            tx,
+            ui_dirty: Arc::new(AtomicBool::new(false)),
+            just_unlocked: Arc::new(AtomicBool::new(false)),
+            verifying: Arc::new(AtomicBool::new(false)),
+            pending_result: Arc::new(Mutex::new(None)),
+        };
+        (worker, rx)
+    }
+
+    #[test]
+    fn disconnected_worker_publishes_error_once_and_clears_stale_success() {
+        let (worker, rx) = synthetic_worker();
+        *worker.pending_result.lock().unwrap() = Some(UnlockResult::Success);
+        drop(rx);
+
+        submit_credential_on_worker(&worker, UserCredential::None);
+
+        assert!(!worker.verifying.load(Ordering::Acquire));
+        assert!(worker.ui_dirty.load(Ordering::Acquire));
+
+        let mut guard = worker.pending_result.lock().unwrap();
+        match guard.take() {
+            Some(UnlockResult::Error(msg)) => {
+                assert_eq!(msg, "后台服务不可用，请重启 Recovery");
+            }
+            _ => panic!("expected disconnected worker error"),
+        }
+        assert!(guard.is_none());
+    }
+
+    #[test]
+    fn normal_enqueue_sets_verifying_and_sends_submit_cmd() {
+        let (worker, rx) = synthetic_worker();
+
+        submit_credential_on_worker(&worker, UserCredential::None);
+
+        assert!(worker.verifying.load(Ordering::Acquire));
+        assert!(worker.ui_dirty.load(Ordering::Acquire));
+        assert!(worker.pending_result.lock().unwrap().is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(FbeCmd::Submit {
+                cred: UserCredential::None,
+                reply: None,
+            })
+        ));
+    }
 }

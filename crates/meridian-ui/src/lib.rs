@@ -971,10 +971,23 @@ impl App {
     }
 
     fn execute_action(&mut self, action: Action, backend: &mut dyn PlatformBackend) {
+        // The password keyboard and the mode selector can still deliver taps
+        // while an asynchronous result is pending. Keep exit actions available.
+        if self.page == Page::Decrypt
+            && (self.decrypt.verifying || self.decrypt.is_throttled())
+            && matches!(action, Action::KbChar(_) | Action::KbBackspace | Action::DecryptPinDigit(_)
+                | Action::DecryptSetMode(_) | Action::DecryptTogglePlaintext | Action::DecryptSubmit)
+        {
+            return;
+        }
         // Any user action may mutate storage / mounts / modules: drop render caches.
         self.invalidate_caches();
         match action {
             Action::Navigate(p) => {
+                if self.page == Page::Decrypt && p != Page::Decrypt {
+                    self.decrypt.clear_secret();
+                    self.kb.reset();
+                }
                 if self.page != p && self.page != Page::Splash {
                     self.start_page_transition(if p == Page::Home { -1 } else { 1 });
                 }
@@ -2055,8 +2068,12 @@ impl App {
                 self.decrypt.clear_secret();
                 self.decrypt.error_msg = None;
                 self.decrypt.throttle_until = None;
-                self.kb.reset();
                 self.invalidate_caches();
+                // A result may arrive after Skip while a different task is active.
+                if self.page != Page::Decrypt {
+                    return;
+                }
+                self.kb.reset();
                 self.page_stack.clear();
                 self.page = Page::Home;
                 self.scroll_y = 0.0;
@@ -2114,6 +2131,8 @@ impl App {
             self.apply_decrypt_result(immediate_res, backend);
         } else {
             // Real-device async path: keep 120Hz UI responsive with verifying animation
+            self.decrypt.clear_secret();
+            self.kb.reset();
             self.decrypt.verifying = true;
             self.decrypt.error_msg = None;
         }
@@ -2590,7 +2609,7 @@ impl App {
         }
 
         // Pattern unlock drawing on Page::Decrypt (consumes drag inside grid before edge-back/scroll)
-        if self.page == Page::Decrypt {
+        if self.page == Page::Decrypt && !self.decrypt.verifying && !self.decrypt.is_throttled() {
             if let Some((gx, gy, gw, gh)) = self.decrypt.pattern_grid_rect {
                 let pad = dp * 18.0;
                 let inside = start_x >= gx - pad
@@ -2651,6 +2670,10 @@ impl App {
             if self.page != Page::Home || self.scroll_y > 0.0 {
                 if self.page == Page::Fastbootd {
                     let _ = backend.stop_fastbootd();
+                }
+                if self.page == Page::Decrypt {
+                    self.decrypt.clear_secret();
+                    self.kb.reset();
                 }
                 self.page_stack.clear();
                 self.page = Page::Home;
@@ -3137,6 +3160,10 @@ impl App {
         }
         if self.page == Page::Fastbootd {
             let _ = backend.stop_fastbootd();
+        }
+        if self.page == Page::Decrypt {
+            self.decrypt.clear_secret();
+            self.kb.reset();
         }
         self.start_page_transition(-1);
         self.file_selected = None;
@@ -7988,6 +8015,45 @@ mod tests {
         app.execute_action(Action::DecryptSubmit, &mut b);
         assert_eq!(app.page, Page::Home);
         assert!(b.info.data_decrypted);
+    }
+
+    #[test]
+    fn decrypt_failure_and_navigation_reset_visibility() {
+        let mut b = MockBackend::default();
+        let mut app = App { page: Page::Decrypt, ..App::default() };
+        app.decrypt.mode = meridian_core::fbe::CredentialType::Password;
+        app.decrypt.input = "example".into();
+        app.decrypt.show_plaintext = true;
+        app.decrypt.verifying = true;
+        app.apply_decrypt_result(meridian_core::fbe::UnlockResult::Error("服务断开".into()), &mut b);
+        assert_eq!(app.decrypt.error_msg.as_deref(), Some("服务断开"));
+        assert!(!app.decrypt.verifying && !app.decrypt.show_plaintext);
+        assert!(app.decrypt.input.is_empty());
+        for action in [Action::Back, Action::DecryptSkip, Action::Navigate(Page::Home)] {
+            app.page = Page::Decrypt;
+            app.decrypt.show_plaintext = true;
+            app.decrypt.input = "example".into();
+            app.execute_action(action, &mut b);
+            assert!(app.decrypt.input.is_empty());
+            assert!(!app.decrypt.show_plaintext);
+        }
+    }
+
+    #[test]
+    fn pending_decrypt_ignores_edits_and_late_result_preserves_console() {
+        let mut b = MockBackend::default();
+        let mut app = App { page: Page::Decrypt, ..App::default() };
+        app.decrypt.verifying = true;
+        app.execute_action(Action::KbChar("x"), &mut b);
+        app.execute_action(Action::DecryptTogglePlaintext, &mut b);
+        assert!(app.decrypt.input.is_empty() && !app.decrypt.show_plaintext);
+        app.execute_action(Action::DecryptSkip, &mut b);
+        app.page = Page::FlashConsole;
+        app.page_stack.push(Page::Files);
+        app.apply_decrypt_result(meridian_core::fbe::UnlockResult::Success, &mut b);
+        assert_eq!(app.page, Page::FlashConsole);
+        assert_eq!(app.page_stack, vec![Page::Files]);
+        assert!(!app.decrypt.verifying);
     }
 
     #[test]
