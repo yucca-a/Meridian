@@ -7,7 +7,11 @@ use crate::canvas::{Canvas, FontPack};
 use crate::icons::{draw_icon, IconKind};
 use crate::keyboard::{keyboard_height_px, render_soft_keyboard, SoftKeyboardState};
 use crate::theme::{ColorMode, Palette, SkinStyle};
-use meridian_core::{DeviceInfo, NoonAdvice, PlatformBackend, RebootTarget};
+use meridian_core::{
+    BackupPartition, BackupSnapshot, DeviceInfo, FileEntry, FlashablePartition, ModuleEntry,
+    NoonAdvice, PartitionEntry, PlatformBackend, RebootTarget,
+};
+use std::rc::Rc;
 use std::path::{Component, Path, PathBuf};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Transform};
 
@@ -42,6 +46,35 @@ pub enum FileSortMode {
     Name,
     Size,
     Time,
+}
+
+/// Long-running operations executed off the UI thread (rendered in `Page::FlashConsole`).
+#[derive(Debug, Clone)]
+pub enum BgJob {
+    Wipe(Vec<String>),
+    Fsck(String),
+    Hash(PathBuf),
+    ExtractZip(PathBuf),
+    Paste { items: Vec<PathBuf>, dst: PathBuf, is_move: bool },
+    ExportRecovery,
+}
+
+/// Short-lived render cache so pages never hit the filesystem / `getprop` on every frame.
+#[derive(Default)]
+pub struct UiCache {
+    born: Option<std::time::Instant>,
+    raw_dir: Option<(PathBuf, Rc<Vec<FileEntry>>)>,
+    sorted_dir: Option<((PathBuf, FileSortMode, bool), Rc<Vec<FileEntry>>)>,
+    backups: Option<Rc<Vec<BackupSnapshot>>>,
+    backup_parts: Option<Rc<Vec<BackupPartition>>>,
+    modules: Option<Rc<Vec<ModuleEntry>>>,
+    avb: Option<(Option<u32>, Rc<Vec<(String, String)>>)>,
+    flashable: Option<Rc<Vec<FlashablePartition>>>,
+    partitions: Option<Rc<Vec<PartitionEntry>>>,
+    ab: Option<(bool, Option<String>)>,
+    samsung: Option<bool>,
+    mtp: Option<bool>,
+    fastbootd: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +218,7 @@ pub enum Action {
     TermHistoryPrev,
     TermHistoryNext,
     TermTabComplete,
+    TermInterrupt,
     ToolPlaceholder(&'static str),
     ConfirmDialog,
     CancelDialog,
@@ -256,6 +290,14 @@ pub struct App {
     pub term_scroll_offset: f32,
     pub term_max_scroll: f32,
     pub kb: SoftKeyboardState,
+    pub async_shell: bool,
+    pub async_jobs: bool,
+    pub term_running: bool,
+    pub term_interrupt_requested: bool,
+    pub pending_term_cmd: Option<(PathBuf, String)>,
+    pub pending_job: Option<BgJob>,
+    pub flash_post_actions: bool,
+    pub ui_cache: UiCache,
     pub text_modal: Option<TextInputModal>,
     pub info_dialog: Option<InfoDialog>,
     pub img_picker: Option<ImgPickerState>,
@@ -389,6 +431,14 @@ impl Default for App {
             term_scroll_offset: 0.0,
             term_max_scroll: 0.0,
             kb: SoftKeyboardState::default(),
+            async_shell: false,
+            async_jobs: false,
+            term_running: false,
+            term_interrupt_requested: false,
+            pending_term_cmd: None,
+            pending_job: None,
+            flash_post_actions: true,
+            ui_cache: UiCache::default(),
             text_modal: None,
             info_dialog: None,
             img_picker: None,
@@ -853,6 +903,8 @@ impl App {
     }
 
     fn execute_action(&mut self, action: Action, backend: &mut dyn PlatformBackend) {
+        // Any user action may mutate storage / mounts / modules: drop render caches.
+        self.invalidate_caches();
         match action {
             Action::Navigate(p) => {
                 if self.page != p && self.page != Page::Splash {
@@ -970,6 +1022,18 @@ impl App {
                 if !self.file_clipboard.is_empty() {
                     let items = self.file_clipboard.clone();
                     let is_move = self.file_clipboard_move;
+                    if self.async_jobs {
+                        if is_move {
+                            self.file_clipboard.clear();
+                        }
+                        let verb = if is_move { "移动" } else { "复制" };
+                        let dst = self.current_dir.clone();
+                        self.start_bg_job(
+                            format!("{verb} {} 项", items.len()),
+                            BgJob::Paste { items, dst, is_move },
+                        );
+                        return;
+                    }
                     let mut ok = 0usize;
                     let mut last_err = None;
                     for src in &items {
@@ -1090,6 +1154,13 @@ impl App {
                             if val.eq_ignore_ascii_case("yes") {
                                 self.text_modal = None;
                                 self.kb.reset();
+                                if self.async_jobs {
+                                    self.start_bg_job(
+                                        "格式化 Data".into(),
+                                        BgJob::Wipe(vec!["格式化 Data".into()]),
+                                    );
+                                    return;
+                                }
                                 match backend.wipe_target("格式化 Data") {
                                     Ok(msg) => self.toast = Some(msg),
                                     Err(e) => self.toast = Some(format!("格式化失败: {e}")),
@@ -1126,6 +1197,11 @@ impl App {
             }
             Action::ComputeFileHash(p) => {
                 self.file_selected = None;
+                if self.async_jobs {
+                    let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    self.start_bg_job(format!("校验和 · {fname}"), BgJob::Hash(p));
+                    return;
+                }
                 let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
                 match backend.compute_file_hashes(&p) {
                     Ok((md5, sha256)) => {
@@ -1145,6 +1221,11 @@ impl App {
             }
             Action::ExtractZip(p) => {
                 self.file_selected = None;
+                if self.async_jobs {
+                    let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    self.start_bg_job(format!("解压 · {fname}"), BgJob::ExtractZip(p));
+                    return;
+                }
                 match backend.extract_zip(&p) {
                     Ok(msg) => self.toast = Some(msg),
                     Err(e) => self.toast = Some(format!("解压失败: {e}")),
@@ -1231,6 +1312,9 @@ impl App {
                     self.flash_logs.push("[Sideload] 正在取消 minadbd 并恢复 ADB...".into());
                     self.toast = Some("正在取消 ADB Sideload...".into());
                 }
+            }
+            Action::FsckPartition(mp) if self.async_jobs => {
+                self.start_bg_job(format!("文件系统检查 · {mp}"), BgJob::Fsck(mp));
             }
             Action::FsckPartition(mp) => match backend.fsck_partition(&mp) {
                 Ok(msg) => {
@@ -1530,6 +1614,12 @@ impl App {
             Action::TermTabComplete => {
                 self.term_tab_complete(backend);
             }
+            Action::TermInterrupt => {
+                if self.term_running {
+                    self.term_interrupt_requested = true;
+                    self.push_term_line("^C".into());
+                }
+            }
             Action::ToggleMount(mp) => match backend.toggle_mount(&mp) {
                 Ok(m) => self.toast = Some(format!("{} {}", mp, if m { "已挂载" } else { "已卸载" })),
                 Err(e) => self.toast = Some(format!("挂载失败: {e}")),
@@ -1542,6 +1632,9 @@ impl App {
                     false,
                 );
                 self.pending_flash = Some(path);
+            }
+            Action::Wipe(target) if self.async_jobs => {
+                self.start_bg_job(format!("清除 · {target}"), BgJob::Wipe(vec![target]));
             }
             Action::Wipe(target) => match backend.wipe_target(&target) {
                 Ok(msg) => self.toast = Some(msg),
@@ -1556,6 +1649,10 @@ impl App {
             }
             Action::ExecuteAdvWipe => {
                 let targets = self.adv_wipe_selected.clone();
+                if self.async_jobs {
+                    self.start_bg_job(format!("高级清除 ({} 项)", targets.len()), BgJob::Wipe(targets));
+                    return;
+                }
                 match backend.wipe_targets_multi(&targets) {
                     Ok(msg) => self.toast = Some(msg),
                     Err(e) => self.toast = Some(format!("高级清除失败: {e}")),
@@ -1701,6 +1798,9 @@ impl App {
                 self.log_filter = flt;
                 self.scroll_y = 0.0;
             }
+            Action::ExportCurrentRecovery if self.async_jobs => {
+                self.start_bg_job("导出 Recovery 镜像".into(), BgJob::ExportRecovery);
+            }
             Action::ExportCurrentRecovery => match backend.export_current_recovery() {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("导出失败: {e}")),
@@ -1722,6 +1822,108 @@ impl App {
             Action::ConfirmDialog | Action::CancelDialog => {}
             Action::DismissToast => self.toast = None,
         }
+    }
+
+    pub fn invalidate_caches(&mut self) {
+        self.ui_cache = UiCache::default();
+    }
+
+    /// Expire render caches every 2.5s so external changes (MTP, USB-OTG, adb push) still appear.
+    fn refresh_cache_epoch(&mut self) {
+        let now = std::time::Instant::now();
+        let fresh = self
+            .ui_cache
+            .born
+            .map(|t| now.duration_since(t) < std::time::Duration::from_millis(2500))
+            .unwrap_or(false);
+        if !fresh {
+            self.ui_cache = UiCache { born: Some(now), ..UiCache::default() };
+        }
+    }
+
+    fn c_raw_dir(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<FileEntry>> {
+        if let Some((d, v)) = &self.ui_cache.raw_dir {
+            if *d == self.current_dir {
+                return v.clone();
+            }
+        }
+        let v = Rc::new(b.list_dir(&self.current_dir).unwrap_or_default());
+        self.ui_cache.raw_dir = Some((self.current_dir.clone(), v.clone()));
+        v
+    }
+
+    fn c_sorted_dir(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<FileEntry>> {
+        let key = (self.current_dir.clone(), self.file_sort, self.file_sort_desc);
+        if let Some((k, v)) = &self.ui_cache.sorted_dir {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let mut entries = (*self.c_raw_dir(b)).clone();
+        let (mode, desc) = (self.file_sort, self.file_sort_desc);
+        entries.sort_by(|a, b2| {
+            // Directories always listed before files
+            b2.is_dir.cmp(&a.is_dir).then_with(|| {
+                let ord = match mode {
+                    FileSortMode::Name => a.name.to_lowercase().cmp(&b2.name.to_lowercase()),
+                    FileSortMode::Size => a.size_bytes.cmp(&b2.size_bytes),
+                    FileSortMode::Time => a.modified_secs.cmp(&b2.modified_secs),
+                };
+                if desc { ord.reverse() } else { ord }
+            })
+        });
+        let v = Rc::new(entries);
+        self.ui_cache.sorted_dir = Some((key, v.clone()));
+        v
+    }
+
+    fn c_backups(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<BackupSnapshot>> {
+        self.ui_cache.backups.get_or_insert_with(|| Rc::new(b.list_backups())).clone()
+    }
+
+    fn c_backup_parts(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<BackupPartition>> {
+        self.ui_cache.backup_parts.get_or_insert_with(|| Rc::new(b.backup_partitions_info())).clone()
+    }
+
+    fn c_modules(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<ModuleEntry>> {
+        self.ui_cache.modules.get_or_insert_with(|| Rc::new(b.list_modules())).clone()
+    }
+
+    fn c_avb(&mut self, b: &dyn PlatformBackend) -> (Option<u32>, Rc<Vec<(String, String)>>) {
+        self.ui_cache
+            .avb
+            .get_or_insert_with(|| (b.vbmeta_flags(), Rc::new(b.avb_details())))
+            .clone()
+    }
+
+    fn c_flashable(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<FlashablePartition>> {
+        self.ui_cache.flashable.get_or_insert_with(|| Rc::new(b.flashable_partitions())).clone()
+    }
+
+    fn c_partitions(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<PartitionEntry>> {
+        self.ui_cache.partitions.get_or_insert_with(|| Rc::new(b.partitions())).clone()
+    }
+
+    fn c_ab(&mut self, b: &dyn PlatformBackend) -> (bool, Option<String>) {
+        self.ui_cache.ab.get_or_insert_with(|| (b.is_ab_device(), b.active_slot())).clone()
+    }
+
+    fn c_samsung(&mut self, b: &dyn PlatformBackend) -> bool {
+        *self.ui_cache.samsung.get_or_insert_with(|| b.is_samsung_device())
+    }
+
+    fn c_mtp(&mut self, b: &dyn PlatformBackend) -> bool {
+        *self.ui_cache.mtp.get_or_insert_with(|| b.mtp_enabled())
+    }
+
+    fn c_fastbootd(&mut self, b: &dyn PlatformBackend) -> bool {
+        *self.ui_cache.fastbootd.get_or_insert_with(|| b.fastbootd_running())
+    }
+
+    fn start_bg_job(&mut self, title: String, job: BgJob) {
+        self.enter_flash_console(title, vec!["[Meridian] 任务已开始，正在后台执行…".into()], false);
+        self.flash_post_actions = false;
+        self.pending_job = Some(job);
     }
 
     fn enter_flash_console(&mut self, title: String, initial_logs: Vec<String>, is_sideload: bool) {
@@ -1750,6 +1952,7 @@ impl App {
         self.flash_started_at = Some(std::time::Instant::now());
         self.flash_elapsed_secs = 0;
         self.flash_finished_ok = None;
+        self.flash_post_actions = true;
         self.toast = None;
     }
 
@@ -1828,7 +2031,7 @@ impl App {
         out
     }
 
-    fn push_term_line(&mut self, line: String) {
+    pub fn push_term_line(&mut self, line: String) {
         self.term_lines.push(line);
         if self.term_lines.len() > 500 {
             let drain = self.term_lines.len() - 500;
@@ -1877,6 +2080,15 @@ impl App {
         if cmd == "pwd" {
             let cwd = self.term_cwd.display().to_string();
             self.push_term_line(cwd);
+            return;
+        }
+        if self.async_shell {
+            if self.term_running {
+                self.push_term_line("! 上一条命令仍在运行，请先点 ^C 中断".into());
+                return;
+            }
+            self.term_running = true;
+            self.pending_term_cmd = Some((self.term_cwd.clone(), cmd.to_string()));
             return;
         }
         match backend.run_shell_in_dir(&self.term_cwd, cmd) {
@@ -2857,7 +3069,7 @@ impl App {
         let info = backend.device_info();
         let (_, clock) = NoonAdvice::now_with_tz(self.tz_hours);
         let date_zh = NoonAdvice::date_zh_with_tz(self.tz_hours);
-        let mtp_on = backend.mtp_enabled();
+        let mtp_on = self.c_mtp(backend);
         let scale = width as f32 / 360.0;
         let sheet_h = 468.0 * scale;
         let sheet_h_px = (sheet_h.ceil() as u32).min(height).max(1);
@@ -2881,6 +3093,7 @@ impl App {
     }
 
     pub fn render(&mut self, pixmap: &mut Pixmap, fonts: &FontPack, backend: &dyn PlatformBackend) {
+        self.refresh_cache_epoch();
         self.hitboxes.clear();
         self.brightness_slider = None;
         self.haptic_slider = None;
@@ -3003,7 +3216,7 @@ impl App {
 
         // Layer 3: Ultra-fast cached Quick Panel sheet + fused integer dim composite
         if qp_active {
-            let mtp_on = backend.mtp_enabled();
+            let mtp_on = self.c_mtp(backend);
             self.render_quick_panel_fast(pixmap, fonts, &pal, &info, &clock, &date_zh, self.qp_anim, mtp_on);
         }
 
@@ -4510,7 +4723,7 @@ impl App {
         let mut y = self.sub_content_y(c);
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
-        let mtp_sub = if backend.mtp_enabled() { "已开启" } else { "已关闭" };
+        let mtp_sub = if self.c_mtp(backend) { "已开启" } else { "已关闭" };
 
         y = self.render_settings_group(
             c,
@@ -4553,7 +4766,7 @@ impl App {
         let r = c.dp(pal.card_radius_dp);
 
         // 1. Live VBMeta Flags Hero Status Card
-        let cur_flags = backend.vbmeta_flags();
+        let (cur_flags, avb_items) = self.c_avb(backend);
         let hero_h = c.dp(92.0);
         self.fill_surface(c, pad, y, cw, hero_h, r, pal.card);
         c.draw_text("VBMeta 当前头部标志位 (AVB0)", pad + c.dp(18.0), y + c.dp(16.0), c.dp(13.0), pal.text_secondary, true);
@@ -4610,7 +4823,7 @@ impl App {
         // 3. Detailed AVB / VBMeta Properties Card
         c.draw_text("底层 AVB 属性", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
         y += c.dp(22.0);
-        let items = backend.avb_details();
+        let items = avb_items;
         let row_h = c.dp(60.0);
         self.fill_surface(c, pad, y, cw, row_h * items.len() as f32, r, pal.card);
         for (i, (k, v)) in items.iter().enumerate() {
@@ -4702,7 +4915,11 @@ impl App {
         // Prompt divider + live CWD prompt input line at console bottom
         let prompt_div_y = term_y + term_h - prompt_area_h;
         c.fill_round_rect(pad + c.dp(10.0), prompt_div_y, cw - c.dp(20.0), 1.0, 0.0, Color::from_rgba8(42, 48, 60, 255));
-        let prompt_str = format!("{}{}|", self.term_prompt_prefix(), self.term_input);
+        let prompt_str = if self.term_running {
+            format!("[运行中 · ^C 中断] {}|", self.term_input)
+        } else {
+            format!("{}{}|", self.term_prompt_prefix(), self.term_input)
+        };
         let prompt_lines = c.wrap_text(&prompt_str, text_max_w, c.dp(12.2), true);
         let visible_prompt = prompt_lines.last().map(|s| s.as_str()).unwrap_or(&prompt_str);
         c.draw_text(
@@ -4715,7 +4932,8 @@ impl App {
         );
 
         // Top Shell quick control bar: Tab, ↑, ↓, _, /, -, *, |
-        let controls: [(&str, Action); 8] = [
+        let controls: [(&str, Action); 9] = [
+            ("^C", Action::TermInterrupt),
             ("Tab", Action::TermTabComplete),
             ("↑", Action::TermHistoryPrev),
             ("↓", Action::TermHistoryNext),
@@ -4729,8 +4947,14 @@ impl App {
         let ctrl_w = (cw - cgap * (controls.len() as f32 - 1.0)) / controls.len() as f32;
         for (i, (lbl, act)) in controls.into_iter().enumerate() {
             let cx = pad + i as f32 * (ctrl_w + cgap);
-            let is_nav = i < 3;
-            let bg = if is_nav { pal.card_alt } else { pal.card };
+            let is_nav = i < 4;
+            let bg = if i == 0 && self.term_running {
+                pal.danger
+            } else if is_nav {
+                pal.card_alt
+            } else {
+                pal.card
+            };
             self.fill_surface(c, cx, bar_y, ctrl_w, bar_h, c.dp(10.0), bg);
             c.draw_text_centered(
                 lbl,
@@ -5003,18 +5227,7 @@ impl App {
         }
 
         // Current path + entry count
-        let mut entries = backend.list_dir(&self.current_dir).unwrap_or_default();
-        entries.sort_by(|a, b| {
-            // Directories always listed before files
-            b.is_dir.cmp(&a.is_dir).then_with(|| {
-                let ord = match self.file_sort {
-                    FileSortMode::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                    FileSortMode::Size => a.size_bytes.cmp(&b.size_bytes),
-                    FileSortMode::Time => a.modified_secs.cmp(&b.modified_secs),
-                };
-                if self.file_sort_desc { ord.reverse() } else { ord }
-            })
-        });
+        let entries = self.c_sorted_dir(backend);
         c.draw_text(
             &format!("{}（共 {} 项）", self.current_dir.display(), entries.len()),
             pad + c.dp(6.0),
@@ -5206,7 +5419,7 @@ impl App {
         }
         y += c.dp(58.0);
 
-        let files = backend.list_dir(&self.current_dir).unwrap_or_default();
+        let files = self.c_raw_dir(backend);
         if files.is_empty() {
             c.fill_round_rect(pad, y, cw, c.dp(74.0), r, pal.card);
             c.draw_text("当前目录为空（可在「分区挂载」确认 /data 已挂载）", pad + c.dp(18.0), y + c.dp(28.0), c.dp(13.0), pal.text_secondary, false);
@@ -5304,10 +5517,10 @@ impl App {
             if self.flash_is_sideload {
                 ("等待 Sideload", Color::from_rgba8(14, 165, 233, 36), Color::from_rgba8(14, 165, 233, 255))
             } else {
-                ("正在刷入", Color::from_rgba8(59, 130, 246, 36), pal.accent)
+                (if self.flash_post_actions { "正在刷入" } else { "正在执行" }, Color::from_rgba8(59, 130, 246, 36), pal.accent)
             }
         } else if self.flash_finished_ok == Some(true) {
-            ("刷入完成", Color::from_rgba8(16, 185, 129, 36), Color::from_rgba8(16, 185, 129, 255))
+            (if self.flash_post_actions { "刷入完成" } else { "已完成" }, Color::from_rgba8(16, 185, 129, 36), Color::from_rgba8(16, 185, 129, 255))
         } else {
             ("已中止 / 失败", Color::from_rgba8(239, 68, 68, 36), pal.danger)
         };
@@ -5441,8 +5654,12 @@ impl App {
                 self.hitboxes.push(HitBox { x: pad, y: bot_y, w: cw, h: bot_bar_h, action: Action::CancelSideload });
             } else {
                 self.fill_surface(c, pad, bot_y, cw, bot_bar_h, btn_r, pal.card);
-                c.draw_text_centered("正在刷入底层分区，请勿断电或重启…", pad + cw * 0.5, bot_y + c.dp(15.5), c.dp(13.5), pal.text_secondary, false);
+                c.draw_text_centered(if self.flash_post_actions { "正在刷入底层分区，请勿断电或重启…" } else { "任务执行中，请勿断电或重启…" }, pad + cw * 0.5, bot_y + c.dp(15.5), c.dp(13.5), pal.text_secondary, false);
             }
+        } else if !self.flash_post_actions {
+            self.fill_surface(c, pad, bot_y, cw, bot_bar_h, btn_r, pal.accent);
+            c.draw_text_centered("完成并返回", pad + cw * 0.5, bot_y + c.dp(15.0), c.dp(15.0), Color::WHITE, true);
+            self.hitboxes.push(HitBox { x: pad, y: bot_y, w: cw, h: bot_bar_h, action: Action::Back });
         } else {
             let gap = c.dp(8.0);
             let bw = (cw - gap * 2.0) / 3.0;
@@ -5559,7 +5776,7 @@ impl App {
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
-        let parts = backend.partitions();
+        let parts = self.c_partitions(backend);
         let targets = [
             ("/data", "Data 分区 (userdata)", "fsck.f2fs / e2fsck"),
             ("/cache", "Cache 分区 (cache)", "e2fsck / fsck.f2fs"),
@@ -5631,7 +5848,7 @@ impl App {
         self.hitboxes.push(HitBox { x: pad, y, w: cw, h: ro_h, action: Action::ToggleMountRoMode });
         y += ro_h + c.dp(14.0);
 
-        let parts = backend.partitions();
+        let parts = self.c_partitions(backend);
         let row_h = c.dp(68.0);
         c.fill_round_rect(pad, y, cw, row_h * parts.len() as f32, r, pal.card);
 
@@ -5682,8 +5899,9 @@ impl App {
         let r = c.dp(pal.card_radius_dp);
 
         // A/B Slot Card (shows live slot switcher on A/B devices; informational on Non-A/B)
-        if backend.is_ab_device() {
-            let cur = backend.active_slot().unwrap_or_else(|| "_a".into());
+        let (is_ab_dev, slot_now) = self.c_ab(backend);
+        if is_ab_dev {
+            let cur = slot_now.unwrap_or_else(|| "_a".into());
             let card_h = c.dp(92.0);
             c.fill_round_rect(pad, y, cw, card_h, r, pal.card);
             c.draw_text(
@@ -5714,7 +5932,7 @@ impl App {
             y += card_h + c.dp(14.0);
         }
 
-        let is_samsung = self.skin == SkinStyle::OneUi && backend.is_samsung_device();
+        let is_samsung = self.skin == SkinStyle::OneUi && self.c_samsung(backend);
         let (bl_label, bl_action) = if is_samsung {
             ("Download 模式", Action::Reboot(RebootTarget::Download))
         } else {
@@ -5745,7 +5963,7 @@ impl App {
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
-        let running = backend.fastbootd_running();
+        let running = self.c_fastbootd(backend);
 
         // Hero One UI 9 Fastbootd Status Card
         let hero_h = c.dp(186.0);
@@ -6078,8 +6296,8 @@ impl App {
         c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 145));
         self.hitboxes.push(HitBox { x: 0.0, y: 0.0, w, h, action: Action::ImgPickerCancel });
 
-        let parts = backend.flashable_partitions();
-        let is_ab = backend.is_ab_device();
+        let parts = self.c_flashable(backend);
+        let is_ab = self.c_ab(backend).0;
         let sel_is_slotted = parts
             .iter()
             .find(|p| p.name == pk.selected_part)
@@ -6700,7 +6918,7 @@ impl App {
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
-        let mods = backend.list_modules();
+        let mods = self.c_modules(backend);
 
         if mods.is_empty() {
             self.fill_surface(c, pad, y, cw, c.dp(88.0), r, pal.card);
@@ -6823,7 +7041,7 @@ impl App {
         y += btn_h + c.dp(14.0);
 
         // Section 1: Existing Backup Snapshots (moved up above partition list for faster restore/delete!)
-        let snaps = backend.list_backups();
+        let snaps = self.c_backups(backend);
         c.draw_text("已有备份（点击选择恢复分区 · 右侧删除）", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
         y += c.dp(22.0);
         if snaps.is_empty() {
@@ -6867,7 +7085,7 @@ impl App {
         }
 
         // Section 2: Selectable Partitions to Backup
-        let parts = backend.backup_partitions_info();
+        let parts = self.c_backup_parts(backend);
         c.draw_text("选择要备份的分区", pad + c.dp(12.0), y, c.dp(12.5), pal.text_muted, true);
         y += c.dp(22.0);
         let row_h = c.dp(62.0);
@@ -7015,5 +7233,44 @@ mod tests {
         assert!(app.toast.as_deref().unwrap_or("").contains("安全模式"));
         app.execute_action(Action::PatchVbmetaFlags(3), &mut backend);
         assert!(app.toast.as_deref().unwrap_or("").contains("0x03"));
+    }
+
+    #[test]
+    fn async_jobs_and_shell_never_block_ui_thread() {
+        let mut app = App::default();
+        let mut backend = MockBackend::default();
+        app.async_jobs = true;
+        app.async_shell = true;
+
+        app.execute_action(Action::ComputeFileHash(PathBuf::from("/sdcard/recovery.img")), &mut backend);
+        assert_eq!(app.page, Page::FlashConsole);
+        assert!(matches!(app.pending_job, Some(BgJob::Hash(_))));
+        assert!(!app.flash_post_actions);
+
+        app.pending_job = None;
+        app.execute_action(Action::FsckPartition("/cache".into()), &mut backend);
+        assert!(matches!(app.pending_job, Some(BgJob::Fsck(_))));
+
+        app.page = Page::Terminal;
+        app.exec_terminal_command("logcat", &mut backend);
+        assert!(app.term_running);
+        assert_eq!(app.pending_term_cmd.as_ref().map(|(_, c)| c.as_str()), Some("logcat"));
+        app.exec_terminal_command("ls", &mut backend);
+        assert!(app.term_lines.last().unwrap().contains("^C"));
+        app.execute_action(Action::TermInterrupt, &mut backend);
+        assert!(app.term_interrupt_requested);
+    }
+
+    #[test]
+    fn render_cache_reuses_dir_listing_until_invalidated() {
+        let mut app = App::default();
+        let backend = MockBackend::default();
+        let a = app.c_sorted_dir(&backend);
+        let b = app.c_sorted_dir(&backend);
+        assert!(Rc::ptr_eq(&a, &b));
+        assert!(a[0].is_dir); // directories sorted first
+        app.invalidate_caches();
+        let c = app.c_sorted_dir(&backend);
+        assert!(!Rc::ptr_eq(&a, &c));
     }
 }

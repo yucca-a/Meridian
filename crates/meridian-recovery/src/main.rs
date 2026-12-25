@@ -15,7 +15,7 @@ use meridian_core::{
 };
 use meridian_ui::canvas::FontPack;
 use meridian_ui::theme::{ColorMode, SkinStyle};
-use meridian_ui::{App, Page};
+use meridian_ui::{App, BgJob, Page};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::fs::OpenOptions;
@@ -670,167 +670,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn wipe_target(&mut self, target: &str) -> Result<String> {
-        match target {
-            "Cache" => {
-                if let Ok(entries) = std::fs::read_dir("/cache") {
-                    for e in entries.flatten() {
-                        let p = e.path();
-                        if p.is_dir() {
-                            let _ = std::fs::remove_dir_all(&p);
-                        } else {
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
-                }
-                let _ = Command::new("sync").status();
-                Ok("已清除 Cache".into())
-            }
-            "Dalvik / Cache" => {
-                let _ = Command::new("rm")
-                    .args(["-rf", "/data/dalvik-cache", "/cache/dalvik-cache"])
-                    .status();
-                if let Ok(entries) = std::fs::read_dir("/cache") {
-                    for e in entries.flatten() {
-                        let p = e.path();
-                        if p.is_dir() {
-                            let _ = std::fs::remove_dir_all(&p);
-                        } else {
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
-                }
-                let _ = Command::new("sync").status();
-                Ok("已清除 Dalvik / Cache".into())
-            }
-            "恢复出厂设置" | "Data" | "Data（保留内置存储）" => {
-                if !Path::new("/data").is_dir() {
-                    anyhow::bail!("/data 未挂载");
-                }
-                if let Ok(entries) = std::fs::read_dir("/data") {
-                    for e in entries.flatten() {
-                        let name = e.file_name();
-                        if name == "media" {
-                            continue; // Preserve /data/media internal storage (TWRP standard)
-                        }
-                        let p = e.path();
-                        if p.is_dir() {
-                            let _ = std::fs::remove_dir_all(&p);
-                        } else {
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
-                }
-                let _ = Command::new("sync").status();
-                Ok("已完成 Data 清除（已保留内置存储）".into())
-            }
-            "Metadata" => {
-                if Path::new("/metadata").is_dir() {
-                    for sub in ["vold", "fbe", "apex", "gsi", "ota"] {
-                        let p = Path::new("/metadata").join(sub);
-                        if p.is_dir() {
-                            let _ = std::fs::remove_dir_all(&p);
-                        }
-                    }
-                    let _ = Command::new("sync").status();
-                    Ok("已清除 Metadata 分区数据".into())
-                } else {
-                    anyhow::bail!("/metadata 未挂载或不存在")
-                }
-            }
-            "内置存储 /sdcard" | "Internal Storage" => {
-                let target_dir = if Path::new("/data/media/0").is_dir() {
-                    Path::new("/data/media/0")
-                } else if Path::new("/sdcard").is_dir() {
-                    Path::new("/sdcard")
-                } else {
-                    anyhow::bail!("内置存储未挂载");
-                };
-                if let Ok(entries) = std::fs::read_dir(target_dir) {
-                    for e in entries.flatten() {
-                        let p = e.path();
-                        if p.is_dir() {
-                            let _ = std::fs::remove_dir_all(&p);
-                        } else {
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
-                }
-                let _ = Command::new("sync").status();
-                Ok("已清空内置存储 /sdcard".into())
-            }
-            "格式化 Data" => {
-                log_line("Format Data requested: unmounting /sdcard and /data...");
-                let _ = Command::new("umount").args(["-lf", "/sdcard"]).status();
-                let _ = Command::new("umount").args(["-lf", "/data/media/0"]).status();
-                let _ = Command::new("umount").args(["-lf", "/data"]).status();
-                let _ = Command::new("sync").status();
-
-                let dev = [
-                    "/dev/block/by-name/userdata",
-                    "/dev/block/bootdevice/by-name/userdata",
-                    "/dev/block/platform/soc/1d84000.ufshc/by-name/userdata",
-                ]
-                .into_iter()
-                .find(|p| Path::new(p).exists())
-                .ok_or_else(|| anyhow::anyhow!("未找到 userdata 分区设备节点"))?;
-
-                let formatted = if Path::new("/system/bin/make_f2fs").exists() {
-                    // TWRP / OrangeFox standard Android F2FS formatting (-g android sets quota/project_quota/extra_attr/etc.)
-                    let st = Command::new("/system/bin/make_f2fs")
-                        .args(["-g", "android", "-f", dev])
-                        .status();
-                    if st.map(|s| s.success()).unwrap_or(false) {
-                        true
-                    } else {
-                        let st2 = Command::new("/system/bin/make_f2fs")
-                            .args(["-f", "-O", "extra_attr,inode_checksum,sb_checksum,compression", dev])
-                            .status();
-                        if st2.map(|s| s.success()).unwrap_or(false) {
-                            true
-                        } else {
-                            Command::new("/system/bin/make_f2fs")
-                                .args(["-f", dev])
-                                .status()
-                                .map(|s| s.success())
-                                .unwrap_or(false)
-                        }
-                    }
-                } else if Path::new("/system/bin/mke2fs").exists() {
-                    Command::new("/system/bin/mke2fs")
-                        .args(["-t", "ext4", "-F", dev])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-
-                if !formatted {
-                    anyhow::bail!("格式化 {dev} 失败，请检查分区是否仍被占用");
-                }
-
-                // Clear /metadata FBE encryption keys if mounted/present (TWRP / OrangeFox standard)
-                if Path::new("/metadata").is_dir() {
-                    for sub in ["vold", "fbe", "apex", "gsi"] {
-                        let p = Path::new("/metadata").join(sub);
-                        if p.is_dir() {
-                            let _ = std::fs::remove_dir_all(&p);
-                        }
-                    }
-                }
-
-                // Remount clean /data and bind-mount /sdcard
-                let _ = std::fs::create_dir_all("/data");
-                let _ = Command::new("mount").args(["-t", "f2fs", dev, "/data"]).status();
-                let _ = std::fs::create_dir_all("/data/media/0");
-                let _ = std::fs::create_dir_all("/sdcard");
-                let _ = Command::new("mount").args(["--bind", "/data/media/0", "/sdcard"]).status();
-                let _ = Command::new("sync").status();
-                log_line(&format!("Format Data succeeded on {dev}"));
-                Ok("已完成 Data 分区格式化".into())
-            }
-            _ => anyhow::bail!("未知清除目标: {target}"),
-        }
+        wipe_target_impl(target)
     }
 
     fn reboot(&mut self, target: RebootTarget) -> Result<String> {
@@ -935,34 +775,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn copy_path(&mut self, src: &Path, dst_dir: &Path, move_file: bool) -> Result<String> {
-        let fname = src
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("无效的源路径"))?;
-        let dst = dst_dir.join(fname);
-        if src == dst {
-            anyhow::bail!("源路径与目标路径相同");
-        }
-        if move_file {
-            if std::fs::rename(src, &dst).is_ok() {
-                return Ok(format!("已移动至 {}", dst.display()));
-            }
-        }
-        if src.is_dir() {
-            let st = Command::new("cp").args(["-a", &src.to_string_lossy(), &dst.to_string_lossy()]).status()?;
-            if !st.success() {
-                anyhow::bail!("复制目录失败 ({st})");
-            }
-            if move_file {
-                std::fs::remove_dir_all(src)?;
-            }
-        } else {
-            std::fs::copy(src, &dst)?;
-            if move_file {
-                std::fs::remove_file(src)?;
-            }
-        }
-        let verb = if move_file { "移动" } else { "复制" };
-        Ok(format!("已{verb}: {}", fname.to_string_lossy()))
+        copy_path_impl(src, dst_dir, move_file)
     }
 
     fn create_dir(&mut self, parent: &Path, name: &str) -> Result<String> {
@@ -995,49 +808,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn fsck_partition(&mut self, mount_point: &str) -> Result<String> {
-        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        if Self::is_mp_mounted(&mounts, mount_point) {
-            anyhow::bail!("{mount_point} 当前已挂载，请先在「分区挂载」关闭挂载开关再执行检查修复");
-        }
-        let (dev, tools): (&str, &[(&str, &[&str])]) = match mount_point {
-            "/data" => (
-                "/dev/block/by-name/userdata",
-                &[
-                    ("/system/bin/fsck.f2fs", &["-f"]),
-                    ("/system/bin/e2fsck", &["-p", "-f"]),
-                ],
-            ),
-            "/cache" => (
-                "/dev/block/by-name/cache",
-                &[
-                    ("/system/bin/e2fsck", &["-p", "-f"]),
-                    ("/system/bin/fsck.f2fs", &["-f"]),
-                ],
-            ),
-            "/metadata" => (
-                "/dev/block/by-name/metadata",
-                &[
-                    ("/system/bin/e2fsck", &["-p", "-f"]),
-                    ("/system/bin/fsck.f2fs", &["-f"]),
-                ],
-            ),
-            _ => anyhow::bail!("不支持检查分区 {mount_point}"),
-        };
-        if !Path::new(dev).exists() {
-            anyhow::bail!("块设备不存在: {dev}");
-        }
-        for &(bin, args) in tools {
-            if !Path::new(bin).exists() {
-                continue;
-            }
-            let out = Command::new(bin).args(args).arg(dev).output()?;
-            let code = out.status.code().unwrap_or(-1);
-            log_line(&format!("fsck {mount_point} ({bin}): exit={code}"));
-            if code == 0 || code == 1 {
-                return Ok(format!("{mount_point} 文件系统检查完成（{bin} exit={code}）"));
-            }
-        }
-        anyhow::bail!("未找到可用的 fsck 工具或检查返回错误")
+        fsck_partition_impl(mount_point)
     }
 
     fn clear_lockscreen_credentials(&mut self) -> Result<String> {
@@ -1161,24 +932,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn export_current_recovery(&mut self) -> Result<String> {
-        let (part, dev) = if let Some(d) = ab::resolve_partition_block("recovery") {
-            ("recovery", d)
-        } else if let Some(d) = ab::resolve_partition_block("vendor_boot") {
-            ("vendor_boot", d)
-        } else {
-            anyhow::bail!("未找到 recovery 或 vendor_boot 分区节点");
-        };
-        let out_dir = if Path::new("/data/media/0").is_dir() {
-            Path::new("/data/media/0/Meridian")
-        } else {
-            Path::new("/tmp")
-        };
-        std::fs::create_dir_all(out_dir)?;
-        let out_path = out_dir.join(format!("{part}_current.img"));
-        std::fs::copy(&dev, &out_path)?;
-        let mb = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) / (1024 * 1024);
-        log_line(&format!("exported {part} ({mb} MB) -> {}", out_path.display()));
-        Ok(format!("已导出 {part}_current.img ({mb} MB)"))
+        export_current_recovery_impl()
     }
 
     fn flash_image_to_partition(
@@ -1209,23 +963,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn extract_zip(&mut self, path: &Path) -> Result<String> {
-        let parent = path.parent().unwrap_or_else(|| Path::new("/sdcard"));
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("extracted");
-        let dest = parent.join(stem);
-        std::fs::create_dir_all(&dest)?;
-        let out = Command::new("unzip")
-            .args(["-o", &path.to_string_lossy(), "-d", &dest.to_string_lossy()])
-            .output()?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            anyhow::bail!("解压失败 ({}): {}", out.status, err.trim());
-        }
-        log_line(&format!("extracted zip {} -> {}", path.display(), dest.display()));
-        Ok(format!("已解压至 {stem}/"))
+        extract_zip_impl(path)
     }
 
     fn run_shell(&mut self, cmd: &str) -> Result<Vec<String>> {
@@ -2552,6 +2290,429 @@ fn restore_backup_stream_impl(
     Ok(summary)
 }
 
+fn wipe_target_impl(target: &str) -> Result<String> {
+    match target {
+        "Cache" => {
+            if let Ok(entries) = std::fs::read_dir("/cache") {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            let _ = Command::new("sync").status();
+            Ok("已清除 Cache".into())
+        }
+        "Dalvik / Cache" => {
+            let _ = Command::new("rm")
+                .args(["-rf", "/data/dalvik-cache", "/cache/dalvik-cache"])
+                .status();
+            if let Ok(entries) = std::fs::read_dir("/cache") {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            let _ = Command::new("sync").status();
+            Ok("已清除 Dalvik / Cache".into())
+        }
+        "恢复出厂设置" | "Data" | "Data（保留内置存储）" => {
+            if !Path::new("/data").is_dir() {
+                anyhow::bail!("/data 未挂载");
+            }
+            if let Ok(entries) = std::fs::read_dir("/data") {
+                for e in entries.flatten() {
+                    let name = e.file_name();
+                    if name == "media" {
+                        continue; // Preserve /data/media internal storage (TWRP standard)
+                    }
+                    let p = e.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            let _ = Command::new("sync").status();
+            Ok("已完成 Data 清除（已保留内置存储）".into())
+        }
+        "Metadata" => {
+            if Path::new("/metadata").is_dir() {
+                for sub in ["vold", "fbe", "apex", "gsi", "ota"] {
+                    let p = Path::new("/metadata").join(sub);
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    }
+                }
+                let _ = Command::new("sync").status();
+                Ok("已清除 Metadata 分区数据".into())
+            } else {
+                anyhow::bail!("/metadata 未挂载或不存在")
+            }
+        }
+        "内置存储 /sdcard" | "Internal Storage" => {
+            let target_dir = if Path::new("/data/media/0").is_dir() {
+                Path::new("/data/media/0")
+            } else if Path::new("/sdcard").is_dir() {
+                Path::new("/sdcard")
+            } else {
+                anyhow::bail!("内置存储未挂载");
+            };
+            if let Ok(entries) = std::fs::read_dir(target_dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            let _ = Command::new("sync").status();
+            Ok("已清空内置存储 /sdcard".into())
+        }
+        "格式化 Data" => {
+            log_line("Format Data requested: unmounting /sdcard and /data...");
+            let _ = Command::new("umount").args(["-lf", "/sdcard"]).status();
+            let _ = Command::new("umount").args(["-lf", "/data/media/0"]).status();
+            let _ = Command::new("umount").args(["-lf", "/data"]).status();
+            let _ = Command::new("sync").status();
+
+            let dev = [
+                "/dev/block/by-name/userdata",
+                "/dev/block/bootdevice/by-name/userdata",
+                "/dev/block/platform/soc/1d84000.ufshc/by-name/userdata",
+            ]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .ok_or_else(|| anyhow::anyhow!("未找到 userdata 分区设备节点"))?;
+
+            let formatted = if Path::new("/system/bin/make_f2fs").exists() {
+                // TWRP / OrangeFox standard Android F2FS formatting (-g android sets quota/project_quota/extra_attr/etc.)
+                let st = Command::new("/system/bin/make_f2fs")
+                    .args(["-g", "android", "-f", dev])
+                    .status();
+                if st.map(|s| s.success()).unwrap_or(false) {
+                    true
+                } else {
+                    let st2 = Command::new("/system/bin/make_f2fs")
+                        .args(["-f", "-O", "extra_attr,inode_checksum,sb_checksum,compression", dev])
+                        .status();
+                    if st2.map(|s| s.success()).unwrap_or(false) {
+                        true
+                    } else {
+                        Command::new("/system/bin/make_f2fs")
+                            .args(["-f", dev])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                    }
+                }
+            } else if Path::new("/system/bin/mke2fs").exists() {
+                Command::new("/system/bin/mke2fs")
+                    .args(["-t", "ext4", "-F", dev])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            if !formatted {
+                anyhow::bail!("格式化 {dev} 失败，请检查分区是否仍被占用");
+            }
+
+            // Clear /metadata FBE encryption keys if mounted/present (TWRP / OrangeFox standard)
+            if Path::new("/metadata").is_dir() {
+                for sub in ["vold", "fbe", "apex", "gsi"] {
+                    let p = Path::new("/metadata").join(sub);
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    }
+                }
+            }
+
+            // Remount clean /data and bind-mount /sdcard
+            let _ = std::fs::create_dir_all("/data");
+            let _ = Command::new("mount").args(["-t", "f2fs", dev, "/data"]).status();
+            let _ = std::fs::create_dir_all("/data/media/0");
+            let _ = std::fs::create_dir_all("/sdcard");
+            let _ = Command::new("mount").args(["--bind", "/data/media/0", "/sdcard"]).status();
+            let _ = Command::new("sync").status();
+            log_line(&format!("Format Data succeeded on {dev}"));
+            Ok("已完成 Data 分区格式化".into())
+        }
+        _ => anyhow::bail!("未知清除目标: {target}"),
+    }
+}
+
+fn copy_path_impl(src: &Path, dst_dir: &Path, move_file: bool) -> Result<String> {
+    let fname = src
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("无效的源路径"))?;
+    let dst = dst_dir.join(fname);
+    if src == dst {
+        anyhow::bail!("源路径与目标路径相同");
+    }
+    if move_file {
+        if std::fs::rename(src, &dst).is_ok() {
+            return Ok(format!("已移动至 {}", dst.display()));
+        }
+    }
+    if src.is_dir() {
+        let st = Command::new("cp").args(["-a", &src.to_string_lossy(), &dst.to_string_lossy()]).status()?;
+        if !st.success() {
+            anyhow::bail!("复制目录失败 ({st})");
+        }
+        if move_file {
+            std::fs::remove_dir_all(src)?;
+        }
+    } else {
+        std::fs::copy(src, &dst)?;
+        if move_file {
+            std::fs::remove_file(src)?;
+        }
+    }
+    let verb = if move_file { "移动" } else { "复制" };
+    Ok(format!("已{verb}: {}", fname.to_string_lossy()))
+}
+
+fn fsck_partition_impl(mount_point: &str) -> Result<String> {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    if AndroidBackend::is_mp_mounted(&mounts, mount_point) {
+        anyhow::bail!("{mount_point} 当前已挂载，请先在「分区挂载」关闭挂载开关再执行检查修复");
+    }
+    let (dev, tools): (&str, &[(&str, &[&str])]) = match mount_point {
+        "/data" => (
+            "/dev/block/by-name/userdata",
+            &[
+                ("/system/bin/fsck.f2fs", &["-f"]),
+                ("/system/bin/e2fsck", &["-p", "-f"]),
+            ],
+        ),
+        "/cache" => (
+            "/dev/block/by-name/cache",
+            &[
+                ("/system/bin/e2fsck", &["-p", "-f"]),
+                ("/system/bin/fsck.f2fs", &["-f"]),
+            ],
+        ),
+        "/metadata" => (
+            "/dev/block/by-name/metadata",
+            &[
+                ("/system/bin/e2fsck", &["-p", "-f"]),
+                ("/system/bin/fsck.f2fs", &["-f"]),
+            ],
+        ),
+        _ => anyhow::bail!("不支持检查分区 {mount_point}"),
+    };
+    if !Path::new(dev).exists() {
+        anyhow::bail!("块设备不存在: {dev}");
+    }
+    for &(bin, args) in tools {
+        if !Path::new(bin).exists() {
+            continue;
+        }
+        let out = Command::new(bin).args(args).arg(dev).output()?;
+        let code = out.status.code().unwrap_or(-1);
+        log_line(&format!("fsck {mount_point} ({bin}): exit={code}"));
+        if code == 0 || code == 1 {
+            return Ok(format!("{mount_point} 文件系统检查完成（{bin} exit={code}）"));
+        }
+    }
+    anyhow::bail!("未找到可用的 fsck 工具或检查返回错误")
+}
+
+fn export_current_recovery_impl() -> Result<String> {
+    let (part, dev) = if let Some(d) = ab::resolve_partition_block("recovery") {
+        ("recovery", d)
+    } else if let Some(d) = ab::resolve_partition_block("vendor_boot") {
+        ("vendor_boot", d)
+    } else {
+        anyhow::bail!("未找到 recovery 或 vendor_boot 分区节点");
+    };
+    let out_dir = if Path::new("/data/media/0").is_dir() {
+        Path::new("/data/media/0/Meridian")
+    } else {
+        Path::new("/tmp")
+    };
+    std::fs::create_dir_all(out_dir)?;
+    let out_path = out_dir.join(format!("{part}_current.img"));
+    std::fs::copy(&dev, &out_path)?;
+    let mb = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) / (1024 * 1024);
+    log_line(&format!("exported {part} ({mb} MB) -> {}", out_path.display()));
+    Ok(format!("已导出 {part}_current.img ({mb} MB)"))
+}
+
+fn extract_zip_impl(path: &Path) -> Result<String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("/sdcard"));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("extracted");
+    let dest = parent.join(stem);
+    std::fs::create_dir_all(&dest)?;
+    let out = Command::new("unzip")
+        .args(["-o", &path.to_string_lossy(), "-d", &dest.to_string_lossy()])
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("解压失败 ({}): {}", out.status, err.trim());
+    }
+    log_line(&format!("extracted zip {} -> {}", path.display(), dest.display()));
+    Ok(format!("已解压至 {stem}/"))
+}
+
+enum TermEvent {
+    Line(String),
+    Done(i32),
+}
+
+/// Spawn `/system/bin/sh -c` in its own process group, streaming merged stdout/stderr line by line.
+fn spawn_shell_worker(cwd: &Path, cmd: &str) -> Result<(mpsc::Receiver<TermEvent>, i32)> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut command = Command::new("/system/bin/sh");
+    command
+        .args(["-c", &format!("exec 2>&1; {cmd}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if cwd.is_dir() {
+        command.current_dir(cwd);
+    }
+    let mut child = command.spawn()?;
+    let pid = child.id() as i32;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("无法获取 shell 输出管道"))?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::with_capacity(256);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf)
+                        .trim_end_matches(['\n', '\r'])
+                        .to_string();
+                    if tx.send(TermEvent::Line(line)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        let _ = tx.send(TermEvent::Done(code));
+    });
+    Ok((rx, pid))
+}
+
+fn run_bg_job(job: BgJob, on_line: &mut dyn FnMut(&str)) -> std::result::Result<String, String> {
+    match job {
+        BgJob::Wipe(targets) => {
+            let total = targets.len().max(1);
+            let mut done = Vec::new();
+            for (i, t) in targets.iter().enumerate() {
+                on_line(&format!("[进度] {}% · 正在清除 {t}…", i * 100 / total));
+                let msg = wipe_target_impl(t).map_err(|e| format!("清除 {t} 失败: {e}"))?;
+                on_line(&msg);
+                done.push(t.clone());
+            }
+            on_line("[进度] 100%");
+            Ok(format!("已完成: {}", done.join("、")))
+        }
+        BgJob::Fsck(mp) => {
+            on_line(&format!("[Meridian] 正在检查 {mp} 文件系统…"));
+            let msg = fsck_partition_impl(&mp).map_err(|e| e.to_string())?;
+            on_line(&msg);
+            Ok(msg)
+        }
+        BgJob::Hash(p) => {
+            use std::io::Read;
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let total = std::fs::metadata(&p).map_err(|e| e.to_string())?.len().max(1);
+            let mut f = std::fs::File::open(&p).map_err(|e| e.to_string())?;
+            let mut md5 = meridian_core::hash::Md5::new();
+            let mut sha = meridian_core::hash::Sha256::new();
+            let mut buf = vec![0u8; 1 << 20];
+            let (mut done, mut last) = (0u64, 0u64);
+            on_line(&format!(
+                "[Meridian] 正在计算 {name} 的 MD5 / SHA-256 ({:.1} MB)",
+                total as f64 / 1_048_576.0
+            ));
+            loop {
+                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                md5.update(&buf[..n]);
+                sha.update(&buf[..n]);
+                done += n as u64;
+                let pct = (done * 100 / total).min(100);
+                if pct >= last + 5 {
+                    last = pct;
+                    on_line(&format!("[进度] {pct}%"));
+                }
+            }
+            on_line(&format!("MD5: {}", md5.finalize_hex()));
+            on_line(&format!("SHA-256: {}", sha.finalize_hex()));
+            Ok("校验和计算完成（结果见日志）".into())
+        }
+        BgJob::ExtractZip(p) => {
+            on_line(&format!("[Meridian] 正在解压 {}…", p.display()));
+            let msg = extract_zip_impl(&p).map_err(|e| e.to_string())?;
+            on_line(&msg);
+            Ok(msg)
+        }
+        BgJob::Paste { items, dst, is_move } => {
+            let total = items.len().max(1);
+            let verb = if is_move { "移动" } else { "复制" };
+            let (mut ok, mut errs) = (0usize, 0usize);
+            for (i, src) in items.iter().enumerate() {
+                let name = src.file_name().unwrap_or_default().to_string_lossy().to_string();
+                on_line(&format!("[进度] {}% · 正在{verb} {name}…", i * 100 / total));
+                match copy_path_impl(src, &dst, is_move) {
+                    Ok(m) => {
+                        ok += 1;
+                        on_line(&m);
+                    }
+                    Err(e) => {
+                        errs += 1;
+                        on_line(&format!("[错误] {name}: {e}"));
+                    }
+                }
+            }
+            on_line("[进度] 100%");
+            if ok == 0 && errs > 0 {
+                Err(format!("{verb}失败（{errs} 项出错）"))
+            } else {
+                Ok(format!("已{verb} {ok}/{} 项", items.len()))
+            }
+        }
+        BgJob::ExportRecovery => {
+            on_line("[Meridian] 正在导出当前 Recovery 镜像…");
+            let msg = export_current_recovery_impl().map_err(|e| e.to_string())?;
+            on_line(&msg);
+            Ok(msg)
+        }
+    }
+}
+
 enum FlashWorkerEvent {
     Line(String),
     Progress(f32),
@@ -2638,6 +2799,9 @@ fn run() -> Result<()> {
     };
     if !boot_fastboot {
         load_persisted_settings(&mut app, &mut backend);
+    // Real device: run shell commands and heavy file/partition jobs off the UI thread
+    app.async_shell = true;
+    app.async_jobs = true;
     }
     let mut als = als::AlsController::probe(app.brightness_pct, app.auto_brightness_bias);
     log_line(&format!(
@@ -2660,6 +2824,10 @@ fn run() -> Result<()> {
     let mut logged_flip = false;
     let mut flash_rx: Option<mpsc::Receiver<FlashWorkerEvent>> = None;
     let mut flash_cancel = Arc::new(AtomicBool::new(false));
+    let mut fsck_job_mp: Option<String> = None;
+    let mut term_rx: Option<mpsc::Receiver<TermEvent>> = None;
+    let mut term_pid: Option<i32> = None;
+    let mut term_kill_at: Option<Instant> = None;
     loop {
         let now = Instant::now();
         let dt_secs = (now - last_tick).as_secs_f32();
@@ -2846,6 +3014,69 @@ fn run() -> Result<()> {
                 ));
             }
         }
+        // Non-blocking terminal worker (logcat / top / ping never freeze the UI)
+        if let Some((cwd, cmd)) = app.pending_term_cmd.take() {
+            match spawn_shell_worker(&cwd, &cmd) {
+                Ok((rx, pid)) => {
+                    term_rx = Some(rx);
+                    term_pid = Some(pid);
+                    term_kill_at = None;
+                }
+                Err(e) => {
+                    app.push_term_line(format!("ERR: {e}"));
+                    app.term_running = false;
+                }
+            }
+            dirty = true;
+        }
+        if app.term_interrupt_requested {
+            app.term_interrupt_requested = false;
+            if let Some(pid) = term_pid {
+                unsafe {
+                    libc::kill(-pid, libc::SIGINT);
+                }
+                term_kill_at = Some(Instant::now() + Duration::from_millis(800));
+            }
+        }
+        if let (Some(pid), Some(at)) = (term_pid, term_kill_at) {
+            if Instant::now() >= at {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                term_kill_at = None;
+            }
+        }
+        if let Some(rx) = &term_rx {
+            let mut finished = false;
+            let mut got = 0usize;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    TermEvent::Line(l) => app.push_term_line(l),
+                    TermEvent::Done(code) => {
+                        if code != 0 {
+                            app.push_term_line(format!("[退出码 {code}]"));
+                        }
+                        finished = true;
+                        break;
+                    }
+                }
+                got += 1;
+                if got >= 2000 {
+                    break;
+                }
+            }
+            if got > 0 || finished {
+                dirty = true;
+                last_activity = Instant::now();
+            }
+            if finished {
+                term_rx = None;
+                term_pid = None;
+                term_kill_at = None;
+                app.term_running = false;
+            }
+        }
+
         // Forward user cancel request to background Sideload worker
         if app.flash_cancel_requested {
             app.flash_cancel_requested = false;
@@ -2878,6 +3109,17 @@ fn run() -> Result<()> {
                     FlashWorkerEvent::Done(res) => {
                         app.flash_running = false;
                         app.flash_is_sideload = false;
+                        app.invalidate_caches();
+                        if let Some(mp) = fsck_job_mp.take() {
+                            let line = match &res {
+                                Ok(m) => format!("[OK] {m}"),
+                                Err(e) => format!("[ERR] {mp}: {e}"),
+                            };
+                            app.fsck_results.push(line);
+                            if app.fsck_results.len() > 20 {
+                                app.fsck_results.remove(0);
+                            }
+                        }
                         finished = true;
                         match res {
                             Ok(msg) => {
@@ -3123,6 +3365,30 @@ fn run() -> Result<()> {
                     }
                 });
                 dirty = true;
+            } else if let Some(job) = app.pending_job.take() {
+                let (tx, rx) = mpsc::channel();
+                flash_rx = Some(rx);
+                flash_cancel = Arc::new(AtomicBool::new(false));
+                if let BgJob::Fsck(mp) = &job {
+                    fsck_job_mp = Some(mp.clone());
+                }
+                let indeterminate = matches!(
+                    job,
+                    BgJob::Fsck(_) | BgJob::ExtractZip(_) | BgJob::ExportRecovery
+                );
+                app.flash_running = true;
+                app.flash_is_sideload = false;
+                app.flash_finished_ok = None;
+                app.flash_progress = if indeterminate { None } else { Some(0.0) };
+                app.flash_started_at = Some(Instant::now());
+                app.flash_elapsed_secs = 0;
+                std::thread::spawn(move || {
+                    let res = run_bg_job(job, &mut |line| {
+                        let _ = tx.send(FlashWorkerEvent::Line(line.to_string()));
+                    });
+                    let _ = tx.send(FlashWorkerEvent::Done(res));
+                });
+                dirty = true;
             }
         }
         if app.settings_dirty && !app.qp_dragging {
@@ -3171,7 +3437,7 @@ fn run() -> Result<()> {
             boost.maybe_relax();
             // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup;
             // long timeout lets Qualcomm LPM enter C4 / cluster power collapse cleanly)
-            let mut wait_ms = if flash_rx.is_some() {
+            let mut wait_ms = if flash_rx.is_some() || term_rx.is_some() {
                 100
             } else if als.is_gliding() {
                 33

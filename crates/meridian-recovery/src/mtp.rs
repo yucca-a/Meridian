@@ -37,6 +37,7 @@ const OP_GET_PARTIAL_OBJECT_64: u16 = 0x95C1;
 const OP_GET_OBJECT_PROPS_SUPPORTED: u16 = 0x9801;
 const OP_GET_OBJECT_PROP_DESC: u16 = 0x9802;
 const OP_GET_OBJECT_PROP_VALUE: u16 = 0x9803;
+const OP_SET_OBJECT_PROP_VALUE: u16 = 0x9804;
 const OP_GET_OBJECT_PROP_LIST: u16 = 0x9805;
 
 // MTP Response Codes
@@ -47,6 +48,14 @@ const RESP_INVALID_STORAGE_ID: u16 = 0x2008;
 const RESP_INVALID_OBJECT_HANDLE: u16 = 0x2009;
 const RESP_DEVICE_PROP_NOT_SUPPORTED: u16 = 0x200A;
 const RESP_OBJECT_PROP_NOT_SUPPORTED: u16 = 0xA80A;
+const RESP_INVALID_OBJECT_PROP_VALUE: u16 = 0xA803;
+
+// USB FunctionFS ep0 control events + MTP class-specific requests (MTP 1.1 Appendix D)
+const FFS_EVENT_SIZE: usize = 12;
+const FUNCTIONFS_SETUP: u8 = 4;
+const MTP_REQ_CANCEL: u8 = 0x64;
+const MTP_REQ_DEVICE_RESET: u8 = 0x66;
+const MTP_REQ_GET_DEVICE_STATUS: u8 = 0x67;
 
 // MTP Object Property Codes & Data Types
 const PROP_STORAGE_ID: u16 = 0xDC01;
@@ -54,6 +63,7 @@ const PROP_OBJECT_FORMAT: u16 = 0xDC02;
 const PROP_PROTECTION_STATUS: u16 = 0xDC03;
 const PROP_OBJECT_SIZE: u16 = 0xDC04;
 const PROP_OBJECT_FILE_NAME: u16 = 0xDC07;
+const PROP_DATE_MODIFIED: u16 = 0xDC09;
 const PROP_PARENT_OBJECT: u16 = 0xDC0B;
 const PROP_PERSISTENT_UID: u16 = 0xDC41;
 const PROP_NAME: u16 = 0xDC44;
@@ -70,6 +80,7 @@ const SUPPORTED_OBJECT_PROPS: &[u16] = &[
     PROP_PROTECTION_STATUS,
     PROP_OBJECT_SIZE,
     PROP_OBJECT_FILE_NAME,
+    PROP_DATE_MODIFIED,
     PROP_PARENT_OBJECT,
     PROP_PERSISTENT_UID,
     PROP_NAME,
@@ -351,6 +362,7 @@ fn send_data_stream<E: MtpInEndpoint, R: Read>(
     tx: u32,
     reader: &mut R,
     data_len: u64,
+    cancel: &AtomicBool,
 ) -> std::io::Result<u64> {
     let header_len = encode_container_len(data_len);
     let mps = ep_in.max_packet_size().max(64);
@@ -385,6 +397,12 @@ fn send_data_stream<E: MtpInEndpoint, R: Read>(
         }
 
         if filled > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "MTP transfer cancelled by host",
+                ));
+            }
             ep_in.write_packet(&buf[..filled])?;
             total_sent += filled as u64;
             filled = 0;
@@ -420,7 +438,7 @@ fn prop_datatype(prop_code: u16) -> Option<u16> {
         PROP_OBJECT_FORMAT | PROP_PROTECTION_STATUS => Some(DT_UINT16),
         PROP_OBJECT_SIZE => Some(DT_UINT64),
         PROP_PERSISTENT_UID => Some(DT_UINT128),
-        PROP_OBJECT_FILE_NAME | PROP_NAME => Some(DT_STR),
+        PROP_OBJECT_FILE_NAME | PROP_NAME | PROP_DATE_MODIFIED => Some(DT_STR),
         _ => None,
     }
 }
@@ -449,6 +467,7 @@ fn push_prop_value(
             let fname = path.file_name().unwrap_or_default().to_string_lossy();
             push_mtp_str(out, &fname);
         }
+        PROP_DATE_MODIFIED => push_mtp_str(out, &mtp_datetime(meta)),
         PROP_PARENT_OBJECT => {
             let parent_h = path
                 .parent()
@@ -480,6 +499,106 @@ struct ObjectIndex {
     id_to_path: HashMap<u32, PathBuf>,
     path_to_id: HashMap<PathBuf, u32>,
     pending_send: Option<(PathBuf, bool)>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// MTP `DateTime` string (`YYYYMMDDThhmmss`, UTC) from a Unix timestamp.
+fn mtp_datetime_from_secs(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}{m:02}{d:02}T{h:02}{mi:02}{s:02}")
+}
+
+fn mtp_datetime(meta: &std::fs::Metadata) -> String {
+    let secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    mtp_datetime_from_secs(secs)
+}
+
+enum Ep0Reply {
+    DataIn(Vec<u8>),
+    AckOut { read_len: usize },
+    Stall,
+}
+
+/// Handle MTP class-specific control requests so Windows cancel / reset never hangs the bus.
+fn handle_ep0_setup(setup: &[u8; 8], cancel: &AtomicBool) -> Ep0Reply {
+    let bm = setup[0];
+    let req = setup[1];
+    let w_length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+    let dir_in = bm & 0x80 != 0;
+    if (bm & 0x60) != 0x20 {
+        return Ep0Reply::Stall;
+    }
+    match req {
+        MTP_REQ_CANCEL | MTP_REQ_DEVICE_RESET if !dir_in => {
+            cancel.store(true, Ordering::Relaxed);
+            Ep0Reply::AckOut { read_len: w_length }
+        }
+        MTP_REQ_GET_DEVICE_STATUS if dir_in => {
+            let mut d = Vec::with_capacity(4);
+            d.extend_from_slice(&4u16.to_le_bytes());
+            d.extend_from_slice(&RESP_OK.to_le_bytes());
+            d.truncate(w_length);
+            Ep0Reply::DataIn(d)
+        }
+        _ => Ep0Reply::Stall,
+    }
+}
+
+fn ep0_control_loop(mut ep0: File, running: Arc<AtomicBool>, cancel: Arc<AtomicBool>) {
+    let mut buf = [0u8; FFS_EVENT_SIZE * 4];
+    while running.load(Ordering::Relaxed) {
+        let n = match ep0.read(&mut buf) {
+            Ok(0) => {
+                thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            Ok(n) => n,
+            Err(_) => {
+                thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+        };
+        for ev in buf[..n].chunks_exact(FFS_EVENT_SIZE) {
+            if ev[8] != FUNCTIONFS_SETUP {
+                continue;
+            }
+            let setup: [u8; 8] = ev[0..8].try_into().unwrap();
+            match handle_ep0_setup(&setup, &cancel) {
+                Ep0Reply::DataIn(d) => {
+                    let _ = ep0.write(&d);
+                }
+                Ep0Reply::AckOut { read_len } => {
+                    let mut tmp = vec![0u8; read_len];
+                    let _ = ep0.read(&mut tmp);
+                }
+                Ep0Reply::Stall => {
+                    // FunctionFS: read() stalls an IN request, write() stalls an OUT request
+                    if setup[0] & 0x80 != 0 {
+                        let _ = ep0.read(&mut [0u8; 0]);
+                    } else {
+                        let _ = ep0.write(&[]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ObjectIndex {
@@ -490,6 +609,24 @@ impl ObjectIndex {
             id_to_path: HashMap::new(),
             path_to_id: HashMap::new(),
             pending_send: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Re-map a renamed object (and any descendants) to its new path, keeping handles stable.
+    fn rename(&mut self, old: &Path, new: &Path) {
+        let affected: Vec<(u32, PathBuf)> = self
+            .id_to_path
+            .iter()
+            .filter(|(_, p)| p.starts_with(old))
+            .map(|(id, p)| (*id, p.clone()))
+            .collect();
+        for (id, p) in affected {
+            let rel = p.strip_prefix(old).map(|r| r.to_path_buf()).unwrap_or_default();
+            let np = if rel.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rel) };
+            self.path_to_id.remove(&p);
+            self.path_to_id.insert(np.clone(), id);
+            self.id_to_path.insert(id, np);
         }
     }
 
@@ -540,6 +677,8 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
     if ctype != CONT_CMD {
         return;
     }
+    // A new transaction starts: clear any stale host cancel request
+    idx.cancel.store(false, Ordering::Relaxed);
     let param = |i: usize| -> u32 {
         let off = 12 + i * 4;
         if off + 4 <= cmd_pkt.len() {
@@ -582,6 +721,7 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
                 OP_GET_OBJECT_PROPS_SUPPORTED,
                 OP_GET_OBJECT_PROP_DESC,
                 OP_GET_OBJECT_PROP_VALUE,
+                OP_SET_OBJECT_PROP_VALUE,
                 OP_GET_OBJECT_PROP_LIST,
             ];
             d.extend_from_slice(&(ops.len() as u32).to_le_bytes());
@@ -696,8 +836,9 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
             d.extend_from_slice(&0u32.to_le_bytes()); // SequenceNumber
             let fname = path.file_name().unwrap_or_default().to_string_lossy();
             push_mtp_str(&mut d, &fname);
-            push_mtp_str(&mut d, ""); // DateCreated
-            push_mtp_str(&mut d, ""); // DateModified
+            let mtime_str = mtp_datetime(&meta);
+            push_mtp_str(&mut d, &mtime_str); // DateCreated
+            push_mtp_str(&mut d, &mtime_str); // DateModified
             push_mtp_str(&mut d, ""); // Keywords
             if send_container(ep_in, CONT_DATA, code, tx, &d).is_ok() {
                 let _ = send_resp(ep_in, RESP_OK, tx, &[]);
@@ -722,7 +863,7 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
                 return;
             }
             let file_len = meta.len();
-            if send_data_stream(ep_in, code, tx, &mut f, file_len).is_ok() {
+            if send_data_stream(ep_in, code, tx, &mut f, file_len, &idx.cancel).is_ok() {
                 let _ = send_resp(ep_in, RESP_OK, tx, &[]);
             }
         }
@@ -761,7 +902,7 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
                 let _ = send_resp(ep_in, RESP_GENERAL_ERROR, tx, &[]);
                 return;
             }
-            if send_data_stream(ep_in, code, tx, &mut f, actual).is_ok() {
+            if send_data_stream(ep_in, code, tx, &mut f, actual, &idx.cancel).is_ok() {
                 let _ = send_resp(ep_in, RESP_OK, tx, &[actual as u32]);
             }
         }
@@ -784,7 +925,7 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
             let mut d = Vec::with_capacity(32);
             d.extend_from_slice(&prop_code.to_le_bytes());
             d.extend_from_slice(&dt.to_le_bytes());
-            d.push(0); // Get only
+            d.push(if prop_code == PROP_OBJECT_FILE_NAME { 1 } else { 0 }); // Get/Set
             match dt {
                 DT_UINT16 => d.extend_from_slice(&0u16.to_le_bytes()),
                 DT_UINT32 => d.extend_from_slice(&0u32.to_le_bytes()),
@@ -817,6 +958,42 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
             }
             if send_container(ep_in, CONT_DATA, code, tx, &d).is_ok() {
                 let _ = send_resp(ep_in, RESP_OK, tx, &[]);
+            }
+        }
+        OP_SET_OBJECT_PROP_VALUE => {
+            let h = param(0);
+            let prop_code = param(1) as u16;
+            // Always drain the host data phase before responding
+            let dn = match ep_out.read(io_buf) {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = send_resp(ep_in, RESP_GENERAL_ERROR, tx, &[]);
+                    return;
+                }
+            };
+            if prop_code != PROP_OBJECT_FILE_NAME && prop_code != PROP_NAME {
+                let _ = send_resp(ep_in, RESP_OBJECT_PROP_NOT_SUPPORTED, tx, &[]);
+                return;
+            }
+            let Some(old) = idx.id_to_path.get(&h).cloned() else {
+                let _ = send_resp(ep_in, RESP_INVALID_OBJECT_HANDLE, tx, &[]);
+                return;
+            };
+            let mut pos = 12usize;
+            let new_name = if dn > 12 { read_mtp_str(&io_buf[..dn], &mut pos) } else { String::new() };
+            if new_name.is_empty() || new_name.contains('/') || new_name == "." || new_name == ".." {
+                let _ = send_resp(ep_in, RESP_INVALID_OBJECT_PROP_VALUE, tx, &[]);
+                return;
+            }
+            let new_path = old.with_file_name(&new_name);
+            match std::fs::rename(&old, &new_path) {
+                Ok(()) => {
+                    idx.rename(&old, &new_path);
+                    let _ = send_resp(ep_in, RESP_OK, tx, &[]);
+                }
+                Err(_) => {
+                    let _ = send_resp(ep_in, RESP_GENERAL_ERROR, tx, &[]);
+                }
             }
         }
         OP_GET_OBJECT_PROP_LIST => {
@@ -959,6 +1136,10 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
                                     // >= 4 GiB undetermined length: terminate on short packet or ZLP
                                     let mut last_read = dn;
                                     while ok && last_read > 0 && last_read % mps == 0 {
+                                        if idx.cancel.load(Ordering::Relaxed) {
+                                            ok = false;
+                                            break;
+                                        }
                                         match ep_out.read(io_buf) {
                                             Ok(0) => break,
                                             Ok(r) => {
@@ -976,6 +1157,10 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
                                     }
                                 } else {
                                     while ok && received < total as u64 {
+                                        if idx.cancel.load(Ordering::Relaxed) {
+                                            ok = false;
+                                            break;
+                                        }
                                         match ep_out.read(io_buf) {
                                             Ok(0) => break,
                                             Ok(r) => {
@@ -1000,6 +1185,14 @@ fn handle_command<E: MtpInEndpoint, R: Read>(
                     } else {
                         ok = false;
                     }
+                }
+                let cancelled = idx.cancel.load(Ordering::Relaxed);
+                if cancelled {
+                    // Host aborted the transfer: drop the partial file, send no response
+                    if !is_dir {
+                        let _ = std::fs::remove_file(&dest);
+                    }
+                    return;
                 }
                 let _ = send_resp(
                     ep_in,
@@ -1053,10 +1246,15 @@ impl MtpDaemon {
 
         let running = Arc::new(AtomicBool::new(true));
         let flag = running.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            // Dedicated ep0 thread: answers MTP class control requests (Cancel / Reset / Status)
+            let flag0 = running.clone();
+            let cancel0 = cancel.clone();
+            thread::spawn(move || ep0_control_loop(ep0, flag0, cancel0));
+        }
 
         thread::spawn(move || {
-            // Keep ep0 alive for the lifetime of the MTP daemon
-            let _ep0_keep = ep0;
             let ep1_path = Path::new("/dev/usb-ffs/mtp/ep1");
             let ep2_path = Path::new("/dev/usb-ffs/mtp/ep2");
             let ep_in_file = match OpenOptions::new().write(true).open(ep1_path) {
@@ -1070,6 +1268,7 @@ impl MtpDaemon {
             };
 
             let mut idx = ObjectIndex::new(root_dir);
+            idx.cancel = cancel;
             let mut buf = vec![0u8; BULK_CHUNK_SIZE];
             let mut io_buf = vec![0u8; BULK_CHUNK_SIZE];
             while flag.load(Ordering::Relaxed) {
@@ -1360,5 +1559,55 @@ mod tests {
         assert!(bytes_contains_op(OP_GET_OBJECT_PROP_VALUE));
         assert!(bytes_contains_op(OP_GET_OBJECT_PROP_LIST));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_object_prop_value_renames_file_and_mtp_dates() {
+        let dir = make_temp_dir("rename");
+        let f = dir.join("old.txt");
+        std::fs::write(&f, b"hello").unwrap();
+        let mut idx = ObjectIndex::new(dir.clone());
+        let h = idx.intern(f.clone());
+
+        let mut payload = Vec::new();
+        push_mtp_str(&mut payload, "new.txt");
+        let mut data = Vec::new();
+        data.extend_from_slice(&((12 + payload.len()) as u32).to_le_bytes());
+        data.extend_from_slice(&CONT_DATA.to_le_bytes());
+        data.extend_from_slice(&OP_SET_OBJECT_PROP_VALUE.to_le_bytes());
+        data.extend_from_slice(&5u32.to_le_bytes());
+        data.extend_from_slice(&payload);
+        let mut ep_out = Cursor::new(data);
+        let mut ep = MockInEndpoint::new(512);
+        let mut io_buf = vec![0u8; BULK_CHUNK_SIZE];
+        let cmd = build_cmd(OP_SET_OBJECT_PROP_VALUE, 5, &[h, PROP_OBJECT_FILE_NAME as u32]);
+        handle_command(&mut ep, &mut ep_out, &mut idx, "TestDev", &cmd, &mut io_buf);
+
+        assert_eq!(u16::from_le_bytes(ep.transfers[0][6..8].try_into().unwrap()), RESP_OK);
+        assert!(dir.join("new.txt").exists());
+        assert!(!f.exists());
+        assert_eq!(idx.id_to_path.get(&h), Some(&dir.join("new.txt")));
+
+        assert_eq!(mtp_datetime_from_secs(0), "19700101T000000");
+        assert_eq!(mtp_datetime_from_secs(1_700_000_000), "20231114T221320");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ep0_class_requests_cancel_and_device_status() {
+        let cancel = AtomicBool::new(false);
+        // Host-to-device class Cancel Request (0x21, 0x64, wLength=6)
+        match handle_ep0_setup(&[0x21, MTP_REQ_CANCEL, 0, 0, 0, 0, 6, 0], &cancel) {
+            Ep0Reply::AckOut { read_len } => assert_eq!(read_len, 6),
+            _ => panic!("cancel must be acked"),
+        }
+        assert!(cancel.load(Ordering::Relaxed));
+        // Device-to-host Get Device Status (0xA1, 0x67, wLength=4)
+        match handle_ep0_setup(&[0xA1, MTP_REQ_GET_DEVICE_STATUS, 0, 0, 0, 0, 4, 0], &cancel) {
+            Ep0Reply::DataIn(d) => assert_eq!(d, vec![4, 0, 0x01, 0x20]),
+            _ => panic!("status must return data"),
+        }
+        // Standard (non-class) requests are stalled
+        assert!(matches!(handle_ep0_setup(&[0x80, 6, 0, 1, 0, 0, 18, 0], &cancel), Ep0Reply::Stall));
     }
 }
