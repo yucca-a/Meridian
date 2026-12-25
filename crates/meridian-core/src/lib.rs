@@ -596,3 +596,36 @@ mod tests {
         assert_eq!(NoonAdvice::for_time(15, 0), NoonAdvice::Daytime);
     }
 }
+
+/// Keep binary previews bounded and avoid treating a cut-off final UTF-8 character as binary.
+pub fn preview_lines(bytes: &[u8]) -> (bool, Vec<String>) {
+    let decoded = String::from_utf8_lossy(bytes);
+    let invalid = decoded.matches('\u{fffd}').count();
+    let binary = bytes.contains(&0) || (std::str::from_utf8(bytes).is_err()
+        && invalid * 20 > bytes.len() && std::str::from_utf8(bytes).unwrap_err().error_len().is_some());
+    if binary {
+        let lines = bytes.chunks(8).take(2000).enumerate().map(|(i, row)| {
+            let hex = row.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
+            format!("{:08X}   {hex}", i * 8)
+        }).collect();
+        (true, lines)
+    } else {
+        (false, decoded.lines().take(2000).map(str::to_owned).collect())
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn binary_detection_and_offsets() {
+        assert!(!preview_lines("文档\n测试".as_bytes()).0);
+        assert!(!preview_lines(b"abc\xe4\xb8").0);
+        assert!(preview_lines(&[0xff,0xef,0x12]).0);
+        let (hex,lines) = preview_lines(b"abc\0defgh");
+        assert!(hex);
+        assert_eq!(lines[0],"00000000   61 62 63 00 64 65 66 67");
+        assert_eq!(lines[1],"00000008   68");
+    }
+}

@@ -180,5 +180,37 @@ fn main() -> anyhow::Result<()> {
             "[进度] 50% · [备份] boot.img.gz 完成 (22.5 MB)".into(),
         ];
     })?;
+    render_variants(&out_dir, "23-files", &fonts, &backend, |app| {
+        app.page = Page::Files;
+    })?;
+    render_variants(&out_dir, "24-folder", &fonts, &backend, |app| {
+        app.page = Page::Files;
+        app.file_selected = Some("/sdcard/Download".into());
+        app.selected_directory = true;
+    })?;
+    render_variants(&out_dir, "25-properties", &fonts, &backend, |app| {
+        app.page = Page::Files;
+        app.info_dialog = Some(meridian_ui::InfoDialog {
+            title: "属性 · Download".into(),
+            rows: vec![("大小".into(), "1293942 字节 (1.23 MB)".into()),
+                ("权限".into(), "0770  UID 1023  GID 1023".into()),
+                ("修改时间".into(), "2026-12-24 12:00:00 +08:00".into())],
+        });
+    })?;
+    render_variants(&out_dir, "26-hex", &fonts, &backend, |app| {
+        app.page = Page::TextViewer;
+        app.text_viewer_title = "recovery.img".into();
+        app.hex_view = true;
+        app.text_viewer_lines = meridian_core::preview_lines(&(0..=127).collect::<Vec<u8>>()).1;
+    })?;
+    render_variants(&out_dir, "27-text", &fonts, &backend, |app| {
+        app.page = Page::TextViewer;
+        app.text_viewer_title = "recovery.log".into();
+        app.text_viewer_lines = vec!["[Meridian] 分区挂载完成".into(), "文件管理器 · 日志预览".into()];
+    })?;
+    render_variants(&out_dir, "28-zip", &fonts, &backend, |app| {
+        app.page = Page::Files;
+        app.file_selected = Some("/sdcard/KernelSU_Next_v3.3.1.zip".into());
+    })?;
     Ok(())
 }

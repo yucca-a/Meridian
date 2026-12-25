@@ -53,6 +53,8 @@ pub enum FileSortMode {
 pub enum BgJob {
     Wipe(Vec<String>),
     Fsck(String),
+    Delete(Vec<PathBuf>),
+    Rename(PathBuf, String),
     Hash(PathBuf),
     ExtractZip(PathBuf),
     Paste { items: Vec<PathBuf>, dst: PathBuf, is_move: bool },
@@ -161,6 +163,8 @@ pub enum Action {
     OpenDir(PathBuf),
     DirUp,
     SelectFile(PathBuf),
+    DirectoryActions(PathBuf),
+    Properties(PathBuf),
     CloseFileSheet,
     CopyFile(PathBuf),
     MoveFile(PathBuf),
@@ -346,6 +350,10 @@ pub struct App {
     pub flash_log_max_scroll: f32,
     pub flash_anim_phase: f32,
     pub flash_queue: Vec<PathBuf>,
+    pub selected_directory: bool,
+    pub pending_inspect: Option<(PathBuf, bool)>,
+    pub hex_view: bool,
+    pub viewer_wrap: Option<(&'static str, u32, Vec<String>)>,
     pub file_selected: Option<PathBuf>,
     pub file_clipboard: Vec<PathBuf>,
     pub file_clipboard_move: bool,
@@ -487,6 +495,10 @@ impl Default for App {
             flash_log_max_scroll: 0.0,
             flash_anim_phase: 0.0,
             flash_queue: Vec::new(),
+            selected_directory: false,
+            pending_inspect: None,
+            hex_view: false,
+            viewer_wrap: None,
             file_selected: None,
             file_clipboard: Vec::new(),
             file_clipboard_move: false,
@@ -753,7 +765,7 @@ impl App {
                 let name = p.file_name().unwrap_or_default().to_string_lossy();
                 self.confirm_dialog = Some(ConfirmDialog {
                     title: format!("删除「{name}」？"),
-                    message: "文件将从存储中永久移除，无法恢复。".into(),
+                    message: "所选文件或文件夹及其全部内容将永久删除。".into(),
                     confirm_label: "删除".into(),
                     destructive: true,
                     action,
@@ -997,7 +1009,17 @@ impl App {
                     self.file_selected = None;
                 }
             }
+            Action::DirectoryActions(p) => {
+                self.selected_directory = true;
+                self.file_selected = Some(p);
+            }
+            Action::Properties(p) => {
+                self.file_selected = None;
+                self.info_dialog = Some(InfoDialog { title: "正在统计属性…".into(), rows: Vec::new() });
+                self.pending_inspect = Some((p, true));
+            }
             Action::SelectFile(p) => {
+                self.selected_directory = false;
                 self.file_selected = Some(p);
             }
             Action::CloseFileSheet => {
@@ -1066,6 +1088,16 @@ impl App {
             Action::ViewTextFile(p) => {
                 self.file_selected = None;
                 let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                self.log_filter = "";
+                self.hex_view = false;
+                self.viewer_wrap = None;
+                if self.async_jobs {
+                    self.pending_inspect = Some((p, false));
+                    self.text_viewer_title = name;
+                    self.text_viewer_lines = vec!["正在读取…".into()];
+                    self.execute_action(Action::Navigate(Page::TextViewer), backend);
+                    return;
+                }
                 match backend.read_text_preview(&p, 512 * 1024) {
                     Ok(lines) => {
                         self.text_viewer_title = name;
@@ -1085,7 +1117,7 @@ impl App {
                 self.kb.reset();
                 self.text_modal = Some(TextInputModal {
                     kind: TextModalKind::RenameFile(p),
-                    title: "重命名文件".into(),
+                    title: "重命名".into(),
                     subtitle: format!("原名称：{fname}"),
                     placeholder: "输入新文件名".into(),
                     confirm_label: "重命名".into(),
@@ -1132,6 +1164,10 @@ impl App {
                             }
                             self.text_modal = None;
                             self.kb.reset();
+                            if self.async_jobs {
+                                self.start_bg_job("重命名".into(), BgJob::Rename(src, val));
+                                return;
+                            }
                             match backend.rename_path(&src, &val) {
                                 Ok(msg) => self.toast = Some(msg),
                                 Err(e) => self.toast = Some(format!("重命名失败: {e}")),
@@ -1352,6 +1388,10 @@ impl App {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("清除失败: {e}")),
             },
+            Action::DeleteFile(p) if self.async_jobs => {
+                self.file_selected = None;
+                self.start_bg_job("删除".into(), BgJob::Delete(vec![p]));
+            }
             Action::DeleteFile(p) => match backend.delete_path(&p) {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("删除失败: {e}")),
@@ -1762,6 +1802,11 @@ impl App {
             }
             Action::DeleteCheckedFiles => {
                 let items = std::mem::take(&mut self.file_checked);
+                if self.async_jobs {
+                    self.file_multi_select = false;
+                    self.start_bg_job("批量删除".into(), BgJob::Delete(items));
+                    return;
+                }
                 let mut ok = 0usize;
                 for p in items {
                     if backend.delete_path(&p).is_ok() {
@@ -1824,7 +1869,11 @@ impl App {
     }
 
     pub fn invalidate_caches(&mut self) {
-        self.ui_cache = UiCache::default();
+        let previous = std::mem::take(&mut self.ui_cache);
+        if self.async_jobs {
+            self.ui_cache.raw_dir = previous.raw_dir;
+            self.ui_cache.sorted_dir = previous.sorted_dir;
+        }
     }
 
     /// Expire render caches every 2.5s so external changes (MTP, USB-OTG, adb push) still appear.
@@ -1836,8 +1885,29 @@ impl App {
             .map(|t| now.duration_since(t) < std::time::Duration::from_millis(2500))
             .unwrap_or(false);
         if !fresh {
-            self.ui_cache = UiCache { born: Some(now), ..UiCache::default() };
+            self.invalidate_caches();
+            self.ui_cache.born = Some(now);
         }
+    }
+
+    pub fn sort_entries(mut entries: Vec<FileEntry>, mode: FileSortMode, desc: bool) -> Vec<FileEntry> {
+        entries.sort_by(|a, b2| {
+            // Directories always listed before files
+            b2.is_dir.cmp(&a.is_dir).then_with(|| {
+                let ord = match mode {
+                    FileSortMode::Name => a.name.to_lowercase().cmp(&b2.name.to_lowercase()),
+                    FileSortMode::Size => a.size_bytes.cmp(&b2.size_bytes),
+                    FileSortMode::Time => a.modified_secs.cmp(&b2.modified_secs),
+                };
+                if desc { ord.reverse() } else { ord }
+            })
+        });
+        entries
+    }
+
+    pub fn cache_directory(&mut self, dir: PathBuf, entries: Vec<FileEntry>) {
+        self.ui_cache.raw_dir = Some((dir, Rc::new(entries)));
+        self.ui_cache.sorted_dir = None;
     }
 
     fn c_raw_dir(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<FileEntry>> {
@@ -1845,6 +1915,9 @@ impl App {
             if *d == self.current_dir {
                 return v.clone();
             }
+        }
+        if self.async_jobs {
+            return Rc::new(Vec::new());
         }
         let v = Rc::new(b.list_dir(&self.current_dir).unwrap_or_default());
         self.ui_cache.raw_dir = Some((self.current_dir.clone(), v.clone()));
@@ -1858,19 +1931,10 @@ impl App {
                 return v.clone();
             }
         }
-        let mut entries = (*self.c_raw_dir(b)).clone();
-        let (mode, desc) = (self.file_sort, self.file_sort_desc);
-        entries.sort_by(|a, b2| {
-            // Directories always listed before files
-            b2.is_dir.cmp(&a.is_dir).then_with(|| {
-                let ord = match mode {
-                    FileSortMode::Name => a.name.to_lowercase().cmp(&b2.name.to_lowercase()),
-                    FileSortMode::Size => a.size_bytes.cmp(&b2.size_bytes),
-                    FileSortMode::Time => a.modified_secs.cmp(&b2.modified_secs),
-                };
-                if desc { ord.reverse() } else { ord }
-            })
-        });
+        if self.async_jobs {
+            return self.c_raw_dir(b);
+        }
+        let entries = Self::sort_entries((*self.c_raw_dir(b)).clone(), self.file_sort, self.file_sort_desc);
         let v = Rc::new(entries);
         self.ui_cache.sorted_dir = Some((key, v.clone()));
         v
@@ -4992,21 +5056,26 @@ impl App {
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
         let mut btns: Vec<(&str, Color, Action)> = Vec::new();
-        if ext == "zip" {
-            btns.push(("立即刷入", pal.accent, Action::FlashFile(path.clone())));
-            btns.push(("加入队列", Color::from_rgba8(14, 165, 233, 255), Action::QueueAdd(path.clone())));
-            btns.push(("一键解压", Color::from_rgba8(99, 102, 241, 255), Action::ExtractZip(path.clone())));
-        } else if ext == "img" {
-            btns.push(("选择分区刷入", pal.accent, Action::OpenImgPicker(path.clone())));
+        if !self.selected_directory {
+            if ext == "zip" {
+                btns.push(("立即刷入", pal.accent, Action::FlashFile(path.clone())));
+                btns.push(("加入队列", Color::from_rgba8(14, 165, 233, 255), Action::QueueAdd(path.clone())));
+                btns.push(("一键解压", Color::from_rgba8(99, 102, 241, 255), Action::ExtractZip(path.clone())));
+            } else if ext == "img" {
+                btns.push(("选择分区刷入", pal.accent, Action::OpenImgPicker(path.clone())));
+            }
+            btns.push(("查看内容", Color::from_rgba8(16, 185, 129, 255), Action::ViewTextFile(path.clone())));
+            btns.push(("查看校验和", Color::from_rgba8(245, 158, 11, 255), Action::ComputeFileHash(path.clone())));
         }
-        btns.push(("查看文本", Color::from_rgba8(16, 185, 129, 255), Action::ViewTextFile(path.clone())));
-        btns.push(("查看校验和", Color::from_rgba8(245, 158, 11, 255), Action::ComputeFileHash(path.clone())));
+        btns.push(("查看属性", pal.card_alt, Action::Properties(path.clone())));
         btns.push(("重命名", pal.card_alt, Action::OpenRenameModal(path.clone())));
         btns.push(("复制", pal.card_alt, Action::CopyFile(path.clone())));
         btns.push(("移动", pal.card_alt, Action::MoveFile(path.clone())));
-        btns.push(("权限 0644", pal.card_alt, Action::ChmodFile(path.clone(), 0o644)));
-        btns.push(("权限 0755", pal.card_alt, Action::ChmodFile(path.clone(), 0o755)));
-        btns.push(("删除文件", pal.danger, Action::DeleteFile(path.clone())));
+        if !self.selected_directory {
+            btns.push(("权限 0644", pal.card_alt, Action::ChmodFile(path.clone(), 0o644)));
+            btns.push(("权限 0755", pal.card_alt, Action::ChmodFile(path.clone(), 0o755)));
+        }
+        btns.push((if self.selected_directory { "删除文件夹" } else { "删除文件" }, pal.danger, Action::DeleteFile(path.clone())));
 
         let cols = 2usize;
         let rows = (btns.len() + 1) / cols;
@@ -5020,9 +5089,10 @@ impl App {
 
         self.fill_surface(c, pad, sy, cw, sheet_h, r, pal.card);
         self.hitboxes.push(HitBox { x: pad, y: sy, w: cw, h: sheet_h, action: Action::Noop });
-        let short_name: String = name.chars().take(28).collect();
+        let short_name = Self::truncate_with_ellipsis(c, &name, cw - c.dp(40.0), c.dp(16.0), true);
+        let short_path = Self::truncate_with_ellipsis(c, &path.display().to_string(), cw - c.dp(40.0), c.dp(11.0), false);
         c.draw_text(&short_name, pad + c.dp(20.0), sy + c.dp(18.0), c.dp(16.0), pal.text_primary, true);
-        c.draw_text(&path.display().to_string(), pad + c.dp(20.0), sy + c.dp(42.0), c.dp(11.0), pal.text_secondary, false);
+        c.draw_text(&short_path, pad + c.dp(20.0), sy + c.dp(42.0), c.dp(11.0), pal.text_secondary, false);
 
         let bw = (cw - c.dp(40.0) - gap) * 0.5;
         for (i, (label, bg, act)) in btns.into_iter().enumerate() {
@@ -5044,31 +5114,42 @@ impl App {
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let r = c.dp(pal.card_radius_dp);
 
-        // Log keyword filter pills (全部 / ERROR / WARN / meridian)
-        let filters = [("全部", ""), ("ERROR", "error"), ("WARN", "warn"), ("meridian", "meridian")];
-        let pw = (cw - c.dp(18.0)) / 4.0;
-        let ph = c.dp(30.0);
-        for (i, (lbl, flt)) in filters.iter().enumerate() {
-            let px = pad + i as f32 * (pw + c.dp(6.0));
-            let active = self.log_filter == *flt;
-            self.fill_surface(c, px, y, pw, ph, ph * 0.5, if active { pal.accent } else { pal.card });
-            c.draw_text_centered(lbl, px + pw * 0.5, y + c.dp(7.0), c.dp(11.5), if active { Color::WHITE } else { pal.text_primary }, active);
-            self.hitboxes.push(HitBox { x: px, y, w: pw, h: ph, action: Action::SetLogFilter(flt) });
-        }
-        y += ph + c.dp(10.0);
+        if self.hex_view {
+            c.draw_text("十六进制 · 每行 8 字节 · 最多预览 16,000 字节", pad + c.dp(8.0), y, c.dp(12.0), pal.text_secondary, false);
+            y += c.dp(26.0);
+        } else {
+            // Log keyword filter pills (全部 / ERROR / WARN / meridian)
+            let filters = [("全部", ""), ("ERROR", "error"), ("WARN", "warn"), ("meridian", "meridian")];
+            let pw = (cw - c.dp(18.0)) / 4.0;
+            let ph = c.dp(30.0);
+            for (i, (lbl, flt)) in filters.iter().enumerate() {
+                let px = pad + i as f32 * (pw + c.dp(6.0));
+                let active = self.log_filter == *flt;
+                self.fill_surface(c, px, y, pw, ph, ph * 0.5, if active { pal.accent } else { pal.card });
+                c.draw_text_centered(lbl, px + pw * 0.5, y + c.dp(7.0), c.dp(11.5), if active { Color::WHITE } else { pal.text_primary }, active);
+                self.hitboxes.push(HitBox { x: px, y, w: pw, h: ph, action: Action::SetLogFilter(flt) });
+            }
+            y += ph + c.dp(10.0);
 
+        }
         let text_size = c.dp(11.6);
         let max_text_w = cw - c.dp(28.0);
-        let mut wrapped_lines: Vec<String> = Vec::new();
-        let needle = self.log_filter.to_lowercase();
-        for raw in &self.text_viewer_lines {
-            if !needle.is_empty() && !raw.to_lowercase().contains(&needle) {
-                continue;
+        let width = c.pixmap.width();
+        let wrapped_lines = if self.hex_view {
+            &self.text_viewer_lines
+        } else {
+            if !matches!(&self.viewer_wrap, Some((filter, w, _)) if *filter == self.log_filter && *w == width) {
+                let mut lines = Vec::new();
+                let needle = self.log_filter.to_lowercase();
+                for raw in &self.text_viewer_lines {
+                    if needle.is_empty() || raw.to_lowercase().contains(&needle) {
+                        lines.extend(c.wrap_text(raw, max_text_w, text_size, false));
+                    }
+                }
+                self.viewer_wrap = Some((self.log_filter, width, lines));
             }
-            for seg in c.wrap_text(raw, max_text_w, text_size, false) {
-                wrapped_lines.push(seg);
-            }
-        }
+            &self.viewer_wrap.as_ref().unwrap().2
+        };
 
         let line_h = c.dp(18.5);
         let total_lines = wrapped_lines.len().max(1);
@@ -5096,6 +5177,8 @@ impl App {
         } else {
             self.text_viewer_title.clone()
         };
+        let title = Self::truncate_with_ellipsis(c, &title, cw - c.dp(48.0),
+            c.dp(if self.is_hyperos() { 36.0 } else { 21.0 }), !self.is_hyperos());
         self.render_sub_header_overlay(c, pal, &title);
     }
 
@@ -5223,8 +5306,10 @@ impl App {
 
         // Current path + entry count
         let entries = self.c_sorted_dir(backend);
+        let caption = Self::truncate_with_ellipsis(c, &format!("{}（共 {} 项）", self.current_dir.display(), entries.len()),
+            cw - c.dp(12.0), c.dp(11.8), false);
         c.draw_text(
-            &format!("{}（共 {} 项）", self.current_dir.display(), entries.len()),
+            &caption,
             pad + c.dp(6.0),
             y,
             c.dp(11.8),
@@ -5312,17 +5397,23 @@ impl App {
             };
             self.hitboxes.push(HitBox { x: pad, y: ry, w: cw - c.dp(54.0), h: row_h, action });
 
-            // Quick delete pill on right
+            if self.file_multi_select { continue; }
             let dx = pad + cw - c.dp(44.0);
             let dy = ry + (row_h - c.dp(28.0)) * 0.5;
             self.fill_surface(c, dx, dy, c.dp(30.0), c.dp(28.0), c.dp(14.0), pal.card_alt);
-            draw_icon(c, IconKind::Wipe, dx + c.dp(15.0), dy + c.dp(14.0), c.dp(13.0), pal.danger);
+            if f.is_dir {
+                for x in [9.0, 15.0, 21.0] {
+                    c.fill_circle(dx + c.dp(x), dy + c.dp(14.0), c.dp(1.6), pal.text_primary);
+                }
+            } else {
+                draw_icon(c, IconKind::Wipe, dx + c.dp(15.0), dy + c.dp(14.0), c.dp(13.0), pal.danger);
+            }
             self.hitboxes.push(HitBox {
                 x: dx - c.dp(4.0),
                 y: ry,
                 w: c.dp(44.0),
                 h: row_h,
-                action: Action::DeleteFile(f.path.clone()),
+                action: if f.is_dir { Action::DirectoryActions(f.path.clone()) } else { Action::DeleteFile(f.path.clone()) },
             });
         }
         self.render_sub_header_overlay(c, pal, "文件管理器");
@@ -6550,7 +6641,7 @@ impl App {
         self.fill_surface(c, pad, sy, cw, sheet_h, c.dp(24.0), pal.card);
         self.hitboxes.push(HitBox { x: pad, y: sy, w: cw, h: sheet_h, action: Action::Noop });
 
-        let short_t: String = dlg.title.chars().take(28).collect();
+        let short_t = Self::truncate_with_ellipsis(c, &dlg.title, max_val_w, c.dp(16.5), true);
         c.draw_text(&short_t, pad + c.dp(20.0), sy + c.dp(20.0), c.dp(16.5), pal.text_primary, true);
         let mut cy = sy + c.dp(54.0);
         for (k, lines) in blocks {
@@ -7254,6 +7345,25 @@ mod tests {
         assert!(app.term_lines.last().unwrap().contains("^C"));
         app.execute_action(Action::TermInterrupt, &mut backend);
         assert!(app.term_interrupt_requested);
+    }
+
+    #[test]
+    fn folder_actions_and_viewer_queue_background_work() {
+        let mut b = MockBackend::default();
+        let mut app = App { async_jobs: true, page: Page::Files, ..App::default() };
+        let dir = PathBuf::from("/sdcard/Download");
+        app.execute_action(Action::DirectoryActions(dir.clone()), &mut b);
+        assert!(app.selected_directory);
+        assert_eq!(app.file_selected.as_ref(), Some(&dir));
+        app.execute_action(Action::Properties(dir.clone()), &mut b);
+        assert_eq!(app.pending_inspect.take(), Some((dir.clone(), true)));
+        app.execute_action(Action::CloseInfoDialog, &mut b);
+        app.execute_action(Action::ViewTextFile(dir.join("test")), &mut b);
+        assert_eq!(app.page, Page::TextViewer);
+        assert_eq!(app.pending_inspect.take(), Some((dir.join("test"), false)));
+        app.execute_action(Action::Back, &mut b);
+        app.execute_action(Action::DeleteFile(dir.clone()), &mut b);
+        assert!(matches!(app.pending_job, Some(BgJob::Delete(paths)) if paths == [dir]));
     }
 
     #[test]

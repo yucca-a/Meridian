@@ -2,6 +2,7 @@ mod ab;
 mod archive;
 mod als;
 mod display;
+mod files;
 mod input;
 mod lp_dm;
 mod mtp;
@@ -625,26 +626,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn list_dir(&self, dir: &Path) -> Result<Vec<FileEntry>> {
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            let modified_secs = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            out.push(FileEntry {
-                name: entry.file_name().to_string_lossy().to_string(),
-                path: entry.path(),
-                is_dir: meta.is_dir(),
-                size_bytes: meta.len(),
-                modified_secs,
-            });
-        }
-        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-        Ok(out)
+        list_dir_impl(dir)
     }
 
     fn flash_package(&mut self, path: &Path) -> Result<Vec<String>> {
@@ -801,13 +783,7 @@ impl PlatformBackend for AndroidBackend {
     }
 
     fn read_text_preview(&self, path: &Path, max_bytes: usize) -> Result<Vec<String>> {
-        use std::io::Read;
-        let mut f = std::fs::File::open(path)?;
-        let mut buf = vec![0u8; max_bytes.min(512 * 1024)];
-        let n = f.read(&mut buf)?;
-        buf.truncate(n);
-        let text = String::from_utf8_lossy(&buf);
-        Ok(text.lines().take(2000).map(|l| l.to_string()).collect())
+        Ok(files::preview(path, max_bytes)?.1)
     }
 
     fn fsck_partition(&mut self, mount_point: &str) -> Result<String> {
@@ -2380,11 +2356,40 @@ fn wipe_target_impl(target: &str) -> Result<String> {
     }
 }
 
+fn list_dir_impl(dir: &Path) -> Result<Vec<FileEntry>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        out.push(FileEntry {
+            name: entry.file_name().to_string_lossy().to_string(),
+            path: entry.path(),
+            is_dir: meta.is_dir(),
+            size_bytes: meta.len(),
+            modified_secs,
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
 fn copy_path_impl(src: &Path, dst_dir: &Path, move_file: bool) -> Result<String> {
     let fname = src
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("无效的源路径"))?;
     let dst = dst_dir.join(fname);
+    if src.is_dir() && dst_dir.canonicalize()?.starts_with(src.canonicalize()?) {
+        anyhow::bail!("不能将目录复制或移动到自身内部");
+    }
+    if dst.symlink_metadata().is_ok() {
+        anyhow::bail!("目标已存在，请先重命名");
+    }
     if src == dst {
         anyhow::bail!("源路径与目标路径相同");
     }
@@ -2557,6 +2562,8 @@ fn spawn_shell_worker(cwd: &Path, cmd: &str) -> Result<(mpsc::Receiver<TermEvent
 
 fn run_bg_job(job: BgJob, on_line: &mut dyn FnMut(&str)) -> std::result::Result<String, String> {
     match job {
+        BgJob::Delete(items) => files::delete(items).map_err(|e| e.to_string()),
+        BgJob::Rename(path, name) => files::rename(&path, &name).map_err(|e| e.to_string()),
         BgJob::Wipe(targets) => {
             let total = targets.len().max(1);
             let mut done = Vec::new();
@@ -2760,6 +2767,11 @@ fn run() -> Result<()> {
     let mut flash_cancel = Arc::new(AtomicBool::new(false));
     let mut fsck_job_mp: Option<String> = None;
     let mut term_rx: Option<mpsc::Receiver<TermEvent>> = None;
+    let mut inspect_rx: Option<mpsc::Receiver<Result<files::Inspection>>> = None;
+    let mut dir_rx = None;
+    let mut requested_dir = std::path::PathBuf::new();
+    let mut requested_sort = None;
+    let mut refreshed_dir = Instant::now();
     let mut term_pid: Option<i32> = None;
     let mut term_kill_at: Option<Instant> = None;
     let mut fbd_last_poll = Instant::now();
@@ -3032,6 +3044,60 @@ fn run() -> Result<()> {
         if app.flash_cancel_requested {
             app.flash_cancel_requested = false;
             flash_cancel.store(true, Ordering::Relaxed);
+        }
+
+        if let Some((path, properties)) = app.pending_inspect.take() {
+            let (tx, rx) = mpsc::channel();
+            inspect_rx = Some(rx);
+            let tz = app.tz_hours;
+            std::thread::spawn(move || {
+                let _ = tx.send(files::inspect(&path, properties, tz));
+            });
+        }
+        if let Some(result) = inspect_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            inspect_rx = None;
+            app.viewer_wrap = None;
+            match result {
+                Ok(files::Inspection::Preview(hex, lines)) if app.page == Page::TextViewer => {
+                    app.hex_view = hex;
+                    app.text_viewer_lines = lines;
+                }
+                Ok(files::Inspection::Properties(dlg)) if app.page == Page::Files && app.info_dialog.is_some() => {
+                    app.info_dialog = Some(dlg);
+                }
+                Err(e) if app.page == Page::TextViewer => app.text_viewer_lines = vec![format!("无法读取: {e}")],
+                Err(e) if app.page == Page::Files => {
+                    app.info_dialog = None;
+                    app.toast = Some(format!("读取属性失败: {e}"));
+                }
+                _ => {}
+            }
+            dirty = true;
+        }
+        if matches!(app.page, Page::Files | Page::Install) {
+            let sort = (app.file_sort, app.file_sort_desc);
+            if requested_dir != app.current_dir || requested_sort != Some(sort) || (dir_rx.is_none() && refreshed_dir.elapsed() > Duration::from_millis(2500)) {
+                let dir = app.current_dir.clone();
+                requested_dir = dir.clone();
+                requested_sort = Some(sort);
+                let (tx, rx) = mpsc::channel();
+                dir_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(list_dir_impl(&dir).map(|v| App::sort_entries(v, sort.0, sort.1)));
+                });
+            }
+            if let Some(result) = dir_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                dir_rx = None;
+                refreshed_dir = Instant::now();
+                if let Err(e) = &result {
+                    app.toast = Some(format!("读取目录失败: {e}"));
+                }
+                app.cache_directory(requested_dir.clone(), result.unwrap_or_default());
+                dirty = true;
+            }
+        } else {
+            requested_dir.clear();
+            dir_rx = None;
         }
 
         // Drain non-blocking background flash / sideload worker events
@@ -3393,7 +3459,9 @@ fn run() -> Result<()> {
             boost.maybe_relax();
             // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup;
             // long timeout lets Qualcomm LPM enter C4 / cluster power collapse cleanly)
-            let mut wait_ms = if flash_rx.is_some() || term_rx.is_some() {
+            let mut wait_ms = if dir_rx.is_some() || inspect_rx.is_some() {
+                30
+            } else if flash_rx.is_some() || term_rx.is_some() {
                 100
             } else if als.is_gliding() {
                 33
