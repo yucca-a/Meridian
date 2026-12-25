@@ -2208,6 +2208,7 @@ fn restore_backup_stream_impl(
     selected_parts: &[String],
     on_line: &mut dyn FnMut(&str),
 ) -> Result<String> {
+    use anyhow::Context;
     use std::collections::HashMap;
     use std::io::Read;
 
@@ -2275,21 +2276,19 @@ fn restore_backup_stream_impl(
     // Phase 1: Verify SHA-256 of every selected partition before writing a single byte to flash!
     if !expected_sha.is_empty() {
         on_line(&format!("[恢复] 正在校验所选 {} 个分区的 SHA-256 完整性...", to_restore.len()));
-        for (stem, fp, fname, _, _) in &to_restore {
+        for (stem, fp, fname, gz, root) in &to_restore {
             if let Some(want) = expected_sha.get(fname) {
-                let (_, got) = meridian_core::hash::compute_file_hashes_pure(fp)?;
-                if &got != want {
-                    anyhow::bail!("分区 {stem} ({fname}) SHA256 校验失败，已中止恢复以保护设备！");
+                if stem == "data" {
+                    on_line("[Data] 预检归档、空间及挂载点…");
+                    data::restore(root, fp, *gz, false, want, on_line)?;
+                } else {
+                    let (_, got) = meridian_core::hash::compute_file_hashes_pure(fp)?;
+                    if &got != want {
+                        anyhow::bail!("分区 {stem} ({fname}) SHA256 校验失败，已中止恢复以保护设备！");
+                    }
                 }
                 on_line(&format!("[恢复] SHA256 校验通过: {fname}"));
             }
-        }
-    }
-
-    for (stem, fp, _, gz, root) in &to_restore {
-        if stem == "data" {
-            on_line("[Data] 预检归档路径及文件内容…");
-            data::restore(root, fp, *gz, false, on_line)?;
         }
     }
 
@@ -2297,7 +2296,7 @@ fn restore_backup_stream_impl(
     let total = to_restore.len();
     let mut restored = 0usize;
     let mut buf = vec![0u8; 4 * 1024 * 1024];
-    for (idx, (stem, fp, _fname, is_gz, block_path)) in to_restore.iter().enumerate() {
+    for (idx, (stem, fp, fname, is_gz, block_path)) in to_restore.iter().enumerate() {
         on_line(&format!(
             "[进度] {}% · [恢复 {}/{}] 正在写入 {} -> {}...",
             (idx * 100) / total,
@@ -2307,8 +2306,9 @@ fn restore_backup_stream_impl(
             block_path.display()
         ));
         if stem == "data" {
-            on_line("[Data] 正在暂存旧数据并洁净恢复（保留 /data/media）");
-            data::restore(block_path, fp, *is_gz, true, on_line)?;
+            on_line("[Data] 清理前复核备份，恢复将保留 /data/media");
+            let want = expected_sha.get(fname).context("Data 备份缺少 SHA-256")?;
+            data::restore(block_path, fp, *is_gz, true, want, on_line)?;
         } else if *is_gz {
             let gzip = ota::tool("gzip");
             if gzip.is_none() {
