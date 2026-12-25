@@ -4,7 +4,7 @@ pub mod icons;
 pub mod keyboard;
 pub mod theme;
 
-use crate::canvas::{Canvas, FontPack};
+use crate::canvas::{dp_scale_for, Canvas, FontPack};
 use crate::decrypt::{render_decrypt, DecryptUiState};
 use crate::icons::{draw_icon, IconKind};
 use crate::keyboard::{keyboard_height_px, render_soft_keyboard, SoftKeyboardState};
@@ -602,7 +602,7 @@ impl App {
         }
         // Check sliders inside Quick Panel OR HyperOS Settings page for instant tap-to-set
         if self.quick_panel_open || (self.is_hyperos() && self.page == Page::Settings) {
-            let dp = (self.last_screen_w / 360.0).max(1.0);
+            let dp = dp_scale_for(self.last_screen_w, self.last_screen_h);
             let has_auto_btn = self.quick_panel_open;
             if let Some(s) = self.brightness_slider {
                 if x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h {
@@ -2531,7 +2531,7 @@ impl App {
         dy: f32,
         backend: &mut dyn PlatformBackend,
     ) -> bool {
-        let dp = (self.last_screen_w / 360.0).max(1.0);
+        let dp = dp_scale_for(self.last_screen_w, self.last_screen_h);
         let origin = (start_x as i32, start_y as i32);
         if origin != self.last_gesture_origin {
             self.last_gesture_origin = origin;
@@ -3499,8 +3499,8 @@ impl App {
         let (_, clock) = NoonAdvice::now_with_tz(self.tz_hours);
         let date_zh = NoonAdvice::date_zh_with_tz(self.tz_hours);
         let mtp_on = self.c_mtp(backend);
-        let scale = width as f32 / 360.0;
-        let sheet_h = 468.0 * scale;
+        let scale = dp_scale_for(width as f32, height as f32);
+        let sheet_h = (468.0 * scale).min(height as f32 * 0.82);
         let sheet_h_px = (sheet_h.ceil() as u32).min(height).max(1);
         let cache_key = (
             width,
@@ -3514,7 +3514,7 @@ impl App {
             format!("{clock}|{date_zh}|{}|{:.1}|{}", info.battery_pct, info.temp_celsius, info.data_decrypted),
         );
         if let Some(mut sheet) = Pixmap::new(width, sheet_h_px) {
-            let mut sc = Canvas::new(&mut sheet, fonts);
+            let mut sc = Canvas::with_scale(&mut sheet, fonts, scale);
             self.paint_quick_panel_sheet(&mut sc, &pal, &info, &clock, &date_zh, sheet_h, mtp_on);
             self.qp_sheet = Some(sheet);
             self.qp_sheet_key = Some(cache_key);
@@ -3793,7 +3793,8 @@ impl App {
 
         let margin_x = c.dp(12.0);
         let margin_b = c.dp(16.0);
-        let dw = w - margin_x * 2.0;
+        let dw = (w - margin_x * 2.0).min(c.dp(500.0));
+        let dlg_left = (w - dw) * 0.5;
         let pad_x = c.dp(24.0);
 
         // Simple UTF-8 char wrap (~22 CJK chars per line)
@@ -3819,7 +3820,7 @@ impl App {
             // centered bold title, and side-by-side filled squircle action buttons.
             let btn_h = c.dp(48.0);
             let dh = c.dp(26.0 + 28.0 + 10.0) + body_h + c.dp(22.0) + btn_h + c.dp(22.0);
-            let dx = margin_x;
+            let dx = dlg_left;
             let dy = h - dh - margin_b;
             let dlg_bg = if pal.is_dark {
                 Color::from_rgba8(36, 36, 36, 255)
@@ -3862,7 +3863,7 @@ impl App {
         let radius = c.dp(26.0); // sesl_dialog_background_corner_radius
         let btn_bar_h = c.dp(48.0); // sesl_alert_dialog_button_bar_height
         let dh = c.dp(24.0 + 26.0 + 10.0) + body_h + c.dp(18.0) + btn_bar_h + c.dp(8.0);
-        let dx = margin_x;
+        let dx = dlg_left;
         let dy = h - dh - c.dp(20.0);
 
         let dlg_bg = if pal.is_dark {
@@ -4157,6 +4158,13 @@ impl App {
         });
     }
 
+    #[inline]
+    fn qp_content_pad(&self, w: f32, scale: f32) -> f32 {
+        let base = if self.is_hyperos() { 12.0 } else { 16.0 } * scale;
+        let max_cw = 540.0 * scale;
+        ((w - max_cw) * 0.5).max(base)
+    }
+
     fn render_quick_panel_fast(
         &mut self,
         pixmap: &mut Pixmap,
@@ -4170,12 +4178,12 @@ impl App {
     ) {
         let pw = pixmap.width();
         let ph = pixmap.height();
-        let scale = pw as f32 / 360.0;
+        let scale = dp_scale_for(pw as f32, ph as f32);
         let dp = |v: f32| v * scale;
         let w = pw as f32;
         let h = ph as f32;
 
-        let sheet_h = dp(468.0);
+        let sheet_h = dp(468.0).min(h * 0.82);
         let sheet_h_px = (sheet_h.ceil() as u32).min(ph).max(1);
         let y_shift = -(1.0 - anim) * sheet_h;
 
@@ -4194,7 +4202,7 @@ impl App {
         if self.qp_sheet.is_none() || self.qp_sheet_key.as_ref() != Some(&key) {
             if let Some(mut sheet_pm) = Pixmap::new(pw, sheet_h_px) {
                 sheet_pm.fill(Color::TRANSPARENT);
-                let mut sc = Canvas::new(&mut sheet_pm, fonts);
+                let mut sc = Canvas::with_scale(&mut sheet_pm, fonts, scale);
                 self.paint_quick_panel_sheet(&mut sc, pal, info, clock, date_zh, sheet_h, mtp_on);
                 self.qp_sheet = Some(sheet_pm);
                 self.qp_sheet_key = Some(key);
@@ -4277,7 +4285,7 @@ impl App {
         }
 
         // 3. Populate hitboxes & slider rects for the current y_shift (pure math, <0.005ms)
-        let pad = dp(if self.is_hyperos() { 12.0 } else { 18.0 });
+        let pad = self.qp_content_pad(w, scale);
         let cw = w - pad * 2.0;
         let sl_y = y_shift + dp(if self.is_hyperos() { 348.0 } else { 354.0 });
         let sl_h = dp(48.0);
@@ -4336,7 +4344,7 @@ impl App {
                     Action::SleepScreen,
                 ];
                 let cols = 4usize;
-                let pad_x = dp(20.0);
+                let pad_x = pad + dp(4.0);
                 let cell_w = (w - pad_x * 2.0) / cols as f32;
                 let tile_y0 = y_shift + dp(92.0);
                 let row_gap = dp(88.0);
@@ -4378,12 +4386,12 @@ impl App {
         };
         self.fill_surface(c, 0.0, -c.dp(24.0), w, sheet_h + c.dp(24.0), c.dp(if self.is_hyperos() { 28.0 } else { 30.0 }), sheet_bg);
 
-        // Big Clock + Date header
-        c.draw_text(clock, c.dp(20.0), c.dp(26.0), c.dp(34.0), pal.text_primary, true);
-        c.draw_text(date_zh, c.dp(124.0), c.dp(41.0), c.dp(13.5), pal.text_secondary, false);
-
-        let pad = c.dp(if self.is_hyperos() { 12.0 } else { 16.0 });
+        let pad = self.qp_content_pad(w, c.scale);
         let cw = w - pad * 2.0;
+
+        // Big Clock + Date header
+        c.draw_text(clock, pad + c.dp(4.0), c.dp(26.0), c.dp(34.0), pal.text_primary, true);
+        c.draw_text(date_zh, pad + c.dp(108.0), c.dp(41.0), c.dp(13.5), pal.text_secondary, false);
 
         if self.is_hyperos() {
             // Authentic HyperOS Control Center: 2x1 Big Hero Toggle Pills + 3x2 Squircle Pills
@@ -4459,7 +4467,7 @@ impl App {
             ];
 
             let cols = 4usize;
-            let pad_x = c.dp(20.0);
+            let pad_x = pad + c.dp(4.0);
             let cell_w = (w - pad_x * 2.0) / cols as f32;
             let tile_y0 = c.dp(92.0);
             let row_gap = c.dp(88.0);
@@ -6950,8 +6958,8 @@ impl App {
             .unwrap_or(is_ab);
         let show_slots = is_ab && sel_is_slotted;
 
-        let pad = c.dp(14.0);
-        let cw = w - pad * 2.0;
+        let cw = (w - c.dp(28.0)).min(c.dp(500.0));
+        let pad = (w - cw) * 0.5;
         let cols = 2usize;
         let rows = (parts.len().max(1) + 1) / cols;
         let btn_h = c.dp(40.0);
@@ -7027,8 +7035,8 @@ impl App {
         c.fill_round_rect(0.0, 0.0, w, h, 0.0, Color::from_rgba8(0, 0, 0, 145));
         self.hitboxes.push(HitBox { x: 0.0, y: 0.0, w, h, action: Action::RestorePickerCancel });
 
-        let pad = c.dp(14.0);
-        let cw = w - pad * 2.0;
+        let cw = (w - c.dp(28.0)).min(c.dp(500.0));
+        let pad = (w - cw) * 0.5;
         let count = rp.snapshot.partitions.len().max(1);
         let row_h = c.dp(50.0).min((h - c.dp(210.0)) / count as f32);
         let list_h = count as f32 * row_h;
@@ -7115,8 +7123,8 @@ impl App {
             Action::SubmitTextModal,
         );
 
-        let pad = c.dp(14.0);
-        let cw = w - pad * 2.0;
+        let cw = (w - c.dp(28.0)).min(c.dp(500.0));
+        let pad = (w - cw) * 0.5;
         let sub_lines = c.wrap_text(&modal.subtitle, cw - c.dp(40.0), c.dp(12.5), false);
         let sub_h = (sub_lines.len().max(1) as f32) * c.dp(17.5);
         let sheet_h = c.dp(142.0) + sub_h;
@@ -8103,5 +8111,25 @@ mod tests {
         // Built-in terminal `fbe-diag` outputs FBE diagnostic summary without touching shell
         app.exec_terminal_command("fbe-diag", &mut b);
         assert!(app.term_lines.iter().any(|l| l.contains("FBE State")));
+    }
+
+    #[test]
+    fn foldable_responsive_dp_scale_keeps_quick_panel_operable() {
+        // Candybar phones stay bit-for-bit identical to width / 360.0
+        assert!((dp_scale_for(1440.0, 3088.0) - 4.0).abs() < 1e-4);
+        assert!((dp_scale_for(1080.0, 2316.0) - 3.0).abs() < 1e-4);
+        assert!((dp_scale_for(968.0, 2376.0) - (968.0 / 360.0)).abs() < 1e-4);
+
+        // Galaxy Z Fold6 unfolded (both 2160x1856 landscape and 1856x2160 portrait)
+        // must clamp height >= 720dp so Quick Panel never clips sliders or traps user
+        let s_land = dp_scale_for(2160.0, 1856.0);
+        assert!((1856.0 / s_land - 720.0).abs() < 0.5);
+        let s_port = dp_scale_for(1856.0, 2160.0);
+        assert!((2160.0 / s_port - 720.0).abs() < 0.5);
+
+        // Quick Panel height on Fold6 2160x1856 must fit well within screen height
+        // leaving >= 25% dimmed dismiss area at bottom
+        let sheet_h = (468.0 * s_land).min(1856.0 * 0.82);
+        assert!(sheet_h < 1856.0 * 0.70, "Quick Panel sheet_h={sheet_h} too tall for Fold6");
     }
 }

@@ -383,7 +383,7 @@ impl TouchInput {
         let mut buf = vec![0u8; ev_size * 128];
         let sw = self.screen_w;
         let sh = self.screen_h;
-        let tap_slop = (sw / 360.0) * 10.0;
+        let tap_slop = (sw / 360.0).min(sh / 720.0).max(1.0) * 10.0;
 
         for dev in &mut self.devices {
             while let Ok(n) = dev.file.read(&mut buf) {

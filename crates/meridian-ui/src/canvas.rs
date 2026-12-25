@@ -85,16 +85,35 @@ impl FontPack {
     }
 }
 
+/// Compute responsive pixels-per-dp density scale.
+/// - Standard phones (`h / w >= 2.0`, e.g. 1080×2316, 1440×3088, 1200×2608, Fold6 cover 968×2376):
+///   returns exact `width / 360.0` (100% pixel-identical to existing candybar phone layouts).
+/// - Unfolded foldables & landscape tablets (e.g. Galaxy Z Fold6 inner 2160×1856 or 1856×2160):
+///   clamps by `height / 720.0` so logical viewport height stays `>= 720 dp`, preventing
+///   oversized UI and bottom-clipped Quick Panel / keyboards / modals.
+#[inline]
+pub fn dp_scale_for(width: f32, height: f32) -> f32 {
+    let by_w = width / 360.0;
+    let by_h = height / 720.0;
+    by_w.min(by_h).max(1.0)
+}
+
 pub struct Canvas<'a> {
     pub pixmap: &'a mut Pixmap,
     pub fonts: &'a FontPack,
-    pub scale: f32, // pixels per dp (width / 360.0)
+    pub scale: f32, // pixels per dp
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(pixmap: &'a mut Pixmap, fonts: &'a FontPack) -> Self {
-        let scale = pixmap.width() as f32 / 360.0;
+        let scale = dp_scale_for(pixmap.width() as f32, pixmap.height() as f32);
         Self { pixmap, fonts, scale }
+    }
+
+    /// Construct a Canvas with an explicit pixels-per-dp `scale` (used for offscreen sheets
+    /// whose pixmap height is smaller than the full display height, e.g. Quick Panel).
+    pub fn with_scale(pixmap: &'a mut Pixmap, fonts: &'a FontPack, scale: f32) -> Self {
+        Self { pixmap, fonts, scale: scale.max(1.0) }
     }
 
     #[inline]

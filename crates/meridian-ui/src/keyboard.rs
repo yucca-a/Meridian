@@ -190,7 +190,8 @@ pub fn render_soft_keyboard(
             }
         };
 
-    let kb_w = screen_w - kb_pad_x * 2.0;
+    let kb_w = (screen_w - kb_pad_x * 2.0).min(c.dp(620.0));
+    let kb_left = (screen_w - kb_w) * 0.5;
     let rows: [(&[&'static str], f32); 3] = [(row0, 0.0), (row1, row1_inset), (row2, 0.0)];
 
     for (r_idx, (row, inset)) in rows.iter().enumerate() {
@@ -198,7 +199,7 @@ pub fn render_soft_keyboard(
         let rw = kb_w - inset * 2.0;
         let kw = (rw - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
         for (c_idx, &key) in row.iter().enumerate() {
-            let kx = kb_pad_x + inset + c_idx as f32 * (kw + gap);
+            let kx = kb_left + inset + c_idx as f32 * (kw + gap);
             match key {
                 "DEL" => {
                     fill_key(c, kx, ky, kw, key_h, key_r, key_fn_bg);
@@ -305,7 +306,7 @@ pub fn render_soft_keyboard(
     let go_w = kb_w * 0.22;
     let sp_w = kb_w - sym_w - aux_w - go_w - gap * 3.0;
 
-    let x0 = kb_pad_x;
+    let x0 = kb_left;
     fill_key(c, x0, r3_y, sym_w, key_h, key_r, key_fn_bg);
     c.draw_text_centered(
         if state.layer == 0 { "123" } else { "ABC" },

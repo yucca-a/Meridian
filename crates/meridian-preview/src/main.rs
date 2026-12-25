@@ -362,5 +362,31 @@ fn main() -> anyhow::Result<()> {
             "[错误] 槽位切换失败: 检测到未完成的 Virtual A/B 快照合并，请先重启进入系统完成合并。".into(),
         ];
     })?;
+
+    // Galaxy Z Fold6 (q6q) unfolded inner display previews (2160x1856 native landscape & 1856x2160)
+    for (fname, w, h, page, qp) in [
+        ("46-fold6-home-oneui-dark.png", 2160u32, 1856u32, Page::Home, false),
+        ("47-fold6-quick-panel-oneui-dark.png", 2160, 1856, Page::Home, true),
+        ("48-fold6-decrypt-pin-oneui-dark.png", 2160, 1856, Page::Decrypt, false),
+        ("49-fold6-portrait-qp-oneui-dark.png", 1856, 2160, Page::Home, true),
+    ] {
+        let mut pix = Pixmap::new(w, h).unwrap();
+        let mut app = App {
+            page,
+            skin: SkinStyle::OneUi,
+            mode: ColorMode::Dark,
+            quick_panel_open: qp,
+            qp_anim: if qp { 1.0 } else { 0.0 },
+            ..App::default()
+        };
+        if app.page == Page::Decrypt {
+            app.decrypt.mode = meridian_core::fbe::CredentialType::Pin { expected_len: Some(6) };
+            app.decrypt.summary = "FBEv2 (ICE wrappedkey) · Weaver".into();
+            app.decrypt.input = "2580".into();
+        }
+        app.render(&mut pix, &fonts, &backend);
+        pix.save_png(out_dir.join(fname))?;
+        println!("Rendered {}", out_dir.join(fname).display());
+    }
     Ok(())
 }
