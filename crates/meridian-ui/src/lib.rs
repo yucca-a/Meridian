@@ -83,6 +83,7 @@ pub struct UiCache {
     ab: Option<(bool, Option<String>)>,
     samsung: Option<bool>,
     mtp: Option<bool>,
+    web: Option<meridian_core::WebServerStatus>,
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +332,7 @@ pub struct App {
     pub term_interrupt_requested: bool,
     pub pending_term_cmd: Option<(PathBuf, String)>,
     pub pending_job: Option<BgJob>,
+    pub pending_web_toggle: bool,
     pub flash_post_actions: bool,
     pub ui_cache: UiCache,
     pub text_modal: Option<TextInputModal>,
@@ -477,6 +479,7 @@ impl Default for App {
             term_interrupt_requested: false,
             pending_term_cmd: None,
             pending_job: None,
+            pending_web_toggle: false,
             flash_post_actions: true,
             ui_cache: UiCache::default(),
             text_modal: None,
@@ -1497,6 +1500,9 @@ impl App {
                 }
                 Err(e) => self.toast = Some(format!("MTP 切换失败: {e}")),
             },
+            Action::ToggleWebServer if self.async_jobs => {
+                self.pending_web_toggle = true;
+            }
             Action::ToggleWebServer => match backend.toggle_web_server() {
                 Ok(st) => {
                     self.toast = Some(if st.running {
@@ -2258,6 +2264,10 @@ impl App {
 
     fn c_samsung(&mut self, b: &dyn PlatformBackend) -> bool {
         *self.ui_cache.samsung.get_or_insert_with(|| b.is_samsung_device())
+    }
+
+    fn c_web(&mut self, b: &dyn PlatformBackend) -> meridian_core::WebServerStatus {
+        self.ui_cache.web.get_or_insert_with(|| b.web_server_status()).clone()
     }
 
     fn c_mtp(&mut self, b: &dyn PlatformBackend) -> bool {
@@ -5144,11 +5154,14 @@ impl App {
         let pad = c.dp(16.0);
         let cw = c.pixmap.width() as f32 - pad * 2.0;
         let mtp_sub = if self.c_mtp(backend) { "已开启" } else { "已关闭" };
-        let web_st = backend.web_server_status();
-        let web_sub = if web_st.running {
-            web_st.url.as_str()
+        let web_st = self.c_web(backend);
+        let web_title = if web_st.running { &web_st.url } else { "无线文件传输 (HTTP)" };
+        let web_sub = if self.pending_web_toggle {
+            "正在切换服务…".to_string()
+        } else if web_st.running {
+            format!("用户 meridian · 密码 {}", web_st.password)
         } else {
-            "已关闭"
+            "已关闭 · 明文传输，仅限可信 Wi-Fi".into()
         };
 
         y = self.render_settings_group(
@@ -5161,7 +5174,7 @@ impl App {
                 (IconKind::Shield, Color::from_rgba8(99, 102, 241, 255), "模块管理", "", Action::Navigate(Page::Modules)),
                 (IconKind::Wipe, Color::from_rgba8(239, 68, 68, 255), "清除锁屏密码", "", Action::ClearLockCredentials),
                 (IconKind::Mount, Color::from_rgba8(14, 165, 233, 255), "MTP 文件传输", mtp_sub, Action::ToggleMtp),
-                (IconKind::Info, Color::from_rgba8(16, 185, 129, 255), "无线文件传输 (HTTP)", web_sub, Action::ToggleWebServer),
+                (IconKind::Info, Color::from_rgba8(16, 185, 129, 255), web_title, &web_sub, Action::ToggleWebServer),
                 (IconKind::Info, Color::from_rgba8(34, 197, 94, 255), "Wi-Fi", "", Action::Navigate(Page::Wifi)),
                 (IconKind::Tools, Color::from_rgba8(75, 85, 99, 255), "终端", "", Action::Navigate(Page::Terminal)),
                 (IconKind::Files, Color::from_rgba8(59, 130, 246, 255), "文件管理器", "", Action::Navigate(Page::Files)),
@@ -6694,18 +6707,20 @@ impl App {
             y += ch + c.dp(14.0);
 
             // LAN HTTP File Server Card (zero-driver Wi-Fi ROM & backup transfer)
-            let ws = backend.web_server_status();
-            let wh = c.dp(74.0);
+            let ws = self.c_web(backend);
+            let wh = c.dp(if ws.running { 96.0 } else { 74.0 });
             c.fill_round_rect(pad, y, cw, wh, r, pal.card);
             let wtitle = if ws.running {
                 ws.url.as_str()
             } else {
                 "无线文件传输 (HTTP)"
             };
-            let wsub = if ws.running {
-                format!("浏览器访问 · 共享 {} · 上传 {} / 下载 {}", ws.root_dir, ws.uploads, ws.downloads)
+            let wsub = if self.pending_web_toggle {
+                "正在切换服务…".to_string()
+            } else if ws.running {
+                format!("用户 meridian · 密码 {}", ws.password)
             } else {
-                "开启后可用电脑或手机浏览器直传 ROM 与备份".to_string()
+                "共享内置存储 · 明文传输，仅限可信 Wi-Fi".to_string()
             };
             c.draw_text(
                 wtitle,
@@ -6723,6 +6738,10 @@ impl App {
                 pal.text_secondary,
                 false,
             );
+            if ws.running {
+                let stats = format!("内置存储 · 上传 {} / 下载 {} · HTTP 明文", ws.uploads, ws.downloads);
+                c.draw_text(&stats, pad + c.dp(20.0), y + c.dp(64.0), c.dp(11.5), pal.text_secondary, false);
+            }
             self.draw_oneui_switch(c, pal, pad + cw - c.dp(20.0), y + wh * 0.5, ws.running);
             if self.wifi_selected_ssid.is_none() {
                 self.hitboxes.push(HitBox {
@@ -7956,7 +7975,8 @@ mod tests {
         let mut app = App { async_jobs: true, ..App::default() };
 
         app.execute_action(Action::ToggleWebServer, &mut b);
-        assert!(app.toast.as_deref().unwrap_or("").contains("http://"));
+        assert!(app.pending_web_toggle);
+        assert!(app.toast.is_none());
 
         app.execute_action(Action::SyncRecoveryToInactiveSlot, &mut b);
         assert_eq!(app.page, Page::FlashConsole);

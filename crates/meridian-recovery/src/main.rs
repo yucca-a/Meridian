@@ -2930,6 +2930,7 @@ fn run() -> Result<()> {
     let mut term_rx: Option<mpsc::Receiver<TermEvent>> = None;
     let mut inspect_rx: Option<mpsc::Receiver<Result<files::Inspection>>> = None;
     let mut backup_rx = None;
+    let mut web_rx = None;
     let mut backup_refresh = None::<Instant>;
     let mut dir_rx = None;
     let mut requested_dir = std::path::PathBuf::new();
@@ -3216,6 +3217,31 @@ fn run() -> Result<()> {
                 term_pid = None;
                 term_kill_at = None;
                 app.term_running = false;
+            }
+        }
+
+        // Network setup and draining active transfers stay off the render thread.
+        if app.pending_web_toggle && web_rx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            web_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(web_server::toggle().map_err(|e| e.to_string()));
+            });
+        }
+        if let Some(rx) = &web_rx {
+            let message = match rx.try_recv() {
+                Ok(Ok(st)) if st.running => Some(format!("无线传输已开启，浏览器访问 {}", st.url)),
+                Ok(Ok(_)) => Some("无线文件服务已关闭".into()),
+                Ok(Err(e)) => Some(e),
+                Err(mpsc::TryRecvError::Disconnected) => Some("无线文件服务异常退出".into()),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(msg) = message {
+                app.pending_web_toggle = false;
+                web_rx = None;
+                app.invalidate_caches();
+                app.toast = Some(msg);
+                dirty = true;
             }
         }
 
@@ -3656,7 +3682,7 @@ fn run() -> Result<()> {
             boost.maybe_relax();
             // Sleep in kernel poll() until touch/key arrives (0% idle CPU, <0.1ms wakeup;
             // long timeout lets Qualcomm LPM enter C4 / cluster power collapse cleanly)
-            let mut wait_ms = if dir_rx.is_some() || inspect_rx.is_some() || backup_rx.is_some() {
+            let mut wait_ms = if dir_rx.is_some() || inspect_rx.is_some() || backup_rx.is_some() || web_rx.is_some() {
                 30
             } else if flash_rx.is_some() || term_rx.is_some() {
                 100

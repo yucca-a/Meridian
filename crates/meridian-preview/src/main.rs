@@ -31,7 +31,7 @@ fn render_shot(
 }
 
 fn render_variants(
-    out_dir: &std::path::Path, name: &str, fonts: &FontPack, backend: &MockBackend,
+    out_dir: &std::path::Path, name: &str, fonts: &FontPack, backend: &dyn PlatformBackend,
     setup: impl Fn(&mut App),
 ) -> anyhow::Result<()> {
     for (skin, brand) in [(SkinStyle::OneUi, "oneui"), (SkinStyle::HyperOs, "hyperos")] {
@@ -290,6 +290,7 @@ fn main() -> anyhow::Result<()> {
             meridian_core::WebServerStatus {
                 running: true,
                 url: "http://192.168.1.88:8080".into(),
+                password: "a2f807c6e931".into(),
                 root_dir: "/sdcard".into(),
                 uploads: 2,
                 downloads: 5,
@@ -297,6 +298,8 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let ab_wifi = ConnectedAbMock(MockBackend::default());
+    render_variants(&out_dir, "46-wifi-sharing", &fonts, &ab_wifi, |app| app.page = Page::Wifi)?;
+    render_variants(&out_dir, "47-tools-sharing", &fonts, &ab_wifi, |app| app.page = Page::Tools)?;
     for (name, page, skin, mode) in [
         ("36-wifi-http-oneui9-light.png", Page::Wifi, SkinStyle::OneUi, ColorMode::Light),
         ("37-wifi-http-hyperos-dark.png", Page::Wifi, SkinStyle::HyperOs, ColorMode::Dark),

@@ -134,10 +134,12 @@ pub struct WifiNetwork {
     pub secured: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Default)]
 pub struct WebServerStatus {
     pub running: bool,
     pub url: String,
+    /// Ephemeral access password for local display only. Keep out of logs and URLs.
+    pub password: String,
     pub root_dir: String,
     pub uploads: u64,
     pub downloads: u64,
@@ -537,18 +539,13 @@ pub trait PlatformBackend {
         Ok(format!("已尝试连接 {ssid}（模拟模式）"))
     }
     fn web_server_status(&self) -> WebServerStatus {
-        WebServerStatus {
-            running: false,
-            url: "http://192.168.1.88:8080".into(),
-            root_dir: "/sdcard".into(),
-            uploads: 0,
-            downloads: 0,
-        }
+        WebServerStatus::default()
     }
     fn toggle_web_server(&mut self) -> anyhow::Result<WebServerStatus> {
         Ok(WebServerStatus {
             running: true,
             url: "http://192.168.1.88:8080".into(),
+            password: "a2f807c6e931".into(),
             root_dir: "/sdcard".into(),
             uploads: 0,
             downloads: 0,
