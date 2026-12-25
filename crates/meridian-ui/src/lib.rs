@@ -53,6 +53,7 @@ pub enum FileSortMode {
 pub enum BgJob {
     Wipe(Vec<String>),
     Fsck(String),
+    DeleteBackup(PathBuf),
     Delete(Vec<PathBuf>),
     Rename(PathBuf, String),
     Hash(PathBuf),
@@ -83,6 +84,7 @@ pub enum TextModalKind {
     RenameFile(PathBuf),
     NewFolder,
     FormatDataConfirm,
+    RestoreData(PathBuf, Vec<String>),
     BackupName,
 }
 
@@ -95,6 +97,20 @@ pub struct TextInputModal {
     pub confirm_label: String,
     pub destructive: bool,
     pub text: String,
+}
+
+impl TextInputModal {
+    pub fn restore_data(path: PathBuf, selected: Vec<String>) -> Self {
+        Self {
+            kind: TextModalKind::RestoreData(path, selected),
+            title: "覆盖 Data 文件？".into(),
+            subtitle: "输入 restore 覆盖同名文件。仅限本机可信备份，保留媒体及其他文件。".into(),
+            placeholder: "输入 restore".into(),
+            confirm_label: "确认恢复".into(),
+            destructive: true,
+            text: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1204,6 +1220,18 @@ impl App {
                                 self.toast = Some("请输入 yes 以确认格式化 Data".into());
                             }
                         }
+                        TextModalKind::RestoreData(path, selected) => {
+                            if val != "restore" {
+                                self.toast = Some("请输入 restore 确认恢复".into());
+                                return;
+                            }
+                            self.text_modal = None;
+                            self.kb.reset();
+                            self.enter_flash_console("恢复 Data".into(),
+                                vec!["[Meridian] 校验完成后将覆盖所选数据".into()], false);
+                            self.flash_post_actions = false;
+                            self.pending_restore = Some((path, selected));
+                        }
                         TextModalKind::BackupName => {
                             if val.contains('/') || val.contains("..") {
                                 self.toast = Some("备份名称不能包含 / 或 ..".into());
@@ -1373,7 +1401,7 @@ impl App {
                 self.toast = Some(if self.backup_compress {
                     "已开启 gzip 压缩备份 + SHA256 校验".into()
                 } else {
-                    "已切换为原始镜像备份 + SHA256 校验".into()
+                    "已关闭压缩，仍校验 SHA256".into()
                 });
             }
             Action::ToggleBackupToOtg => {
@@ -1465,6 +1493,9 @@ impl App {
             Action::CreateBackup => {
                 self.execute_action(Action::OpenBackupNameModal, backend);
             }
+            Action::DeleteBackup(dir) if self.async_jobs => {
+                self.start_bg_job("删除备份".into(), BgJob::DeleteBackup(dir));
+            }
             Action::DeleteBackup(dir) => match backend.delete_backup(&dir) {
                 Ok(msg) => self.toast = Some(msg),
                 Err(e) => self.toast = Some(format!("删除失败: {e}")),
@@ -1492,6 +1523,11 @@ impl App {
             Action::RestorePickerConfirm => {
                 if let Some(rp) = self.restore_picker.take() {
                     let selected = rp.selected_parts;
+                    if selected.iter().any(|p| p == "data") {
+                        self.kb.reset();
+                        self.text_modal = Some(TextInputModal::restore_data(rp.snapshot.path, selected));
+                        return;
+                    }
                     let name = rp.snapshot.name;
                     self.enter_flash_console(
                         format!("恢复 · {name}"),
@@ -1871,6 +1907,8 @@ impl App {
     pub fn invalidate_caches(&mut self) {
         let previous = std::mem::take(&mut self.ui_cache);
         if self.async_jobs {
+            self.ui_cache.backups = previous.backups;
+            self.ui_cache.backup_parts = previous.backup_parts;
             self.ui_cache.raw_dir = previous.raw_dir;
             self.ui_cache.sorted_dir = previous.sorted_dir;
         }
@@ -1940,12 +1978,18 @@ impl App {
         v
     }
 
+    pub fn cache_backups(&mut self, parts: Vec<BackupPartition>, snapshots: Vec<BackupSnapshot>) {
+        self.backup_selected.retain(|name| parts.iter().any(|p| &p.name == name));
+        self.ui_cache.backup_parts = Some(Rc::new(parts));
+        self.ui_cache.backups = Some(Rc::new(snapshots));
+    }
+
     fn c_backups(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<BackupSnapshot>> {
-        self.ui_cache.backups.get_or_insert_with(|| Rc::new(b.list_backups())).clone()
+        self.ui_cache.backups.get_or_insert_with(|| Rc::new(if self.async_jobs { Vec::new() } else { b.list_backups() })).clone()
     }
 
     fn c_backup_parts(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<BackupPartition>> {
-        self.ui_cache.backup_parts.get_or_insert_with(|| Rc::new(b.backup_partitions_info())).clone()
+        self.ui_cache.backup_parts.get_or_insert_with(|| Rc::new(if self.async_jobs { Vec::new() } else { b.backup_partitions_info() })).clone()
     }
 
     fn c_modules(&mut self, b: &dyn PlatformBackend) -> Rc<Vec<ModuleEntry>> {
@@ -6470,10 +6514,9 @@ impl App {
 
         let pad = c.dp(14.0);
         let cw = w - pad * 2.0;
-        let row_h = c.dp(50.0);
         let count = rp.snapshot.partitions.len().max(1);
-        let max_list_h = (h * 0.45).max(c.dp(180.0));
-        let list_h = (count as f32 * row_h).min(max_list_h);
+        let row_h = c.dp(50.0).min((h - c.dp(210.0)) / count as f32);
+        let list_h = count as f32 * row_h;
         let sheet_h = c.dp(150.0) + list_h;
         let sy = h - sheet_h - c.dp(18.0);
         let r = c.dp(pal.card_radius_dp);
@@ -6493,8 +6536,7 @@ impl App {
         c.draw_text("勾选需要恢复的分区（支持单分区恢复）", pad + c.dp(20.0), sy + c.dp(44.0), c.dp(12.0), pal.text_secondary, false);
 
         let list_y = sy + c.dp(70.0);
-        let max_rows = (list_h / row_h).floor().max(1.0) as usize;
-        for (i, (pname, size_mb)) in rp.snapshot.partitions.iter().take(max_rows).enumerate() {
+        for (i, (pname, size_mb)) in rp.snapshot.partitions.iter().enumerate() {
             let ry = list_y + i as f32 * row_h;
             if i > 0 {
                 c.fill_round_rect(pad + c.dp(52.0), ry, cw - c.dp(72.0), 1.0, 0.0, pal.divider);
@@ -6507,8 +6549,8 @@ impl App {
                 c.stroke_line(cx - c.dp(4.2), cy + c.dp(0.5), cx - c.dp(1.0), cy + c.dp(3.5), c.dp(1.9), Color::WHITE);
                 c.stroke_line(cx - c.dp(1.0), cy + c.dp(3.5), cx + c.dp(4.8), cy - c.dp(3.2), c.dp(1.9), Color::WHITE);
             }
-            c.draw_text(pname, pad + c.dp(54.0), ry + c.dp(15.0), c.dp(15.0), pal.text_primary, checked);
-            c.draw_text_right(&format!("{size_mb} MB"), pad + cw - c.dp(20.0), ry + c.dp(16.5), c.dp(12.5), pal.text_secondary, false);
+            c.draw_text(if pname == "data" { "Data · 文件恢复" } else { pname }, pad + c.dp(54.0), cy - c.dp(10.0), c.dp(15.0), pal.text_primary, checked);
+            c.draw_text_right(&format!("{size_mb} MB"), pad + cw - c.dp(20.0), cy - c.dp(8.5), c.dp(12.5), pal.text_secondary, false);
             self.hitboxes.push(HitBox {
                 x: pad,
                 y: ry,
@@ -6601,6 +6643,7 @@ impl App {
 
         let cx = pad + c.dp(30.0) + half;
         let confirm_ready = match modal.kind {
+            TextModalKind::RestoreData(..) => modal.text.trim() == "restore",
             TextModalKind::FormatDataConfirm => modal.text.trim().eq_ignore_ascii_case("yes"),
             _ => !modal.text.trim().is_empty(),
         };
@@ -7089,8 +7132,8 @@ impl App {
         // Section 0: Backup Options (gzip compression + USB-OTG destination)
         let opt_h = c.dp(60.0);
         self.fill_surface(c, pad, y, cw, opt_h * 2.0, r, pal.card);
-        c.draw_text("启用 gzip 压缩与 SHA256 校验", pad + c.dp(18.0), y + c.dp(11.0), c.dp(14.5), pal.text_primary, false);
-        c.draw_text("大幅减小备份体积并自动校验完整性", pad + c.dp(18.0), y + c.dp(33.0), c.dp(11.5), pal.text_secondary, false);
+        c.draw_text("启用 gzip 压缩", pad + c.dp(18.0), y + c.dp(11.0), c.dp(14.5), pal.text_primary, false);
+        c.draw_text("所有备份均生成 SHA-256 校验值", pad + c.dp(18.0), y + c.dp(33.0), c.dp(11.5), pal.text_secondary, false);
         self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), y + opt_h * 0.5, self.backup_compress);
         self.hitboxes.push(HitBox { x: pad, y, w: cw, h: opt_h, action: Action::ToggleBackupCompress });
 
@@ -7184,7 +7227,12 @@ impl App {
                 }
                 let selected = self.backup_selected.iter().any(|s| s == &p.name);
                 c.draw_text(&p.label, pad + c.dp(18.0), ry + c.dp(12.0), c.dp(15.0), pal.text_primary, false);
-                c.draw_text(&format!("{} · {} MB", p.name, p.size_mb), pad + c.dp(18.0), ry + c.dp(35.0), c.dp(12.0), pal.text_secondary, false);
+                let subtitle = if p.name == "data" {
+                    "不含媒体和缓存 · 备份未加密".into()
+                } else {
+                    format!("{} · {} MB", p.name, p.size_mb)
+                };
+                c.draw_text(&subtitle, pad + c.dp(18.0), ry + c.dp(35.0), c.dp(12.0), pal.text_secondary, false);
                 self.draw_oneui_switch(c, pal, pad + cw - c.dp(18.0), ry + row_h * 0.5, selected);
                 self.hitboxes.push(HitBox { x: pad, y: ry, w: cw, h: row_h, action: Action::ToggleBackupPart(p.name.clone()) });
             }
@@ -7345,6 +7393,24 @@ mod tests {
         assert!(app.term_lines.last().unwrap().contains("^C"));
         app.execute_action(Action::TermInterrupt, &mut backend);
         assert!(app.term_interrupt_requested);
+    }
+
+    #[test]
+    fn restore_data_requires_typed_confirmation() {
+        let mut app = App { page: Page::Backup, async_jobs: true, ..App::default() };
+        let mut b = MockBackend::default();
+        let mut snap = b.list_backups().remove(0);
+        snap.partitions = vec![("data".into(), 50)];
+        app.execute_action(Action::OpenRestorePicker(snap.clone()), &mut b);
+        app.execute_action(Action::RestorePickerConfirm, &mut b);
+        assert!(app.pending_restore.is_none());
+        app.text_modal.as_mut().unwrap().text = "yes".into();
+        app.execute_action(Action::SubmitTextModal, &mut b);
+        assert!(app.pending_restore.is_none());
+        app.text_modal.as_mut().unwrap().text = "restore".into();
+        app.execute_action(Action::SubmitTextModal, &mut b);
+        assert_eq!(app.pending_restore, Some((snap.path, vec!["data".into()])));
+        assert_eq!(app.page, Page::FlashConsole);
     }
 
     #[test]

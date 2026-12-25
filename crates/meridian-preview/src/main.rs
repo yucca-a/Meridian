@@ -212,5 +212,41 @@ fn main() -> anyhow::Result<()> {
         app.page = Page::Files;
         app.file_selected = Some("/sdcard/KernelSU_Next_v3.3.1.zip".into());
     })?;
+    render_variants(&out_dir, "29-data", &fonts, &backend, |app| {
+        app.page = Page::Backup;
+        app.backup_selected = vec!["data".into()];
+    })?;
+    render_variants(&out_dir, "30-select", &fonts, &backend, |app| {
+        app.page = Page::Backup;
+        let mut snap = backend.list_backups().remove(0);
+        snap.partitions.push(("data".into(), 8270));
+        app.restore_picker = Some(meridian_ui::RestorePickerState {
+            snapshot: snap,
+            selected_parts: vec!["data".into()],
+        });
+    })?;
+    render_variants(&out_dir, "31-confirm", &fonts, &backend, |app| {
+        app.page = Page::Backup;
+        let mut modal = meridian_ui::TextInputModal::restore_data(
+            "/sdcard/Meridian/Backups/PreFlash".into(), vec!["data".into()]);
+        modal.text = "restore".into();
+        app.text_modal = Some(modal);
+    })?;
+    render_variants(&out_dir, "32-pack", &fonts, &backend, |app| {
+        app.page = Page::FlashConsole;
+        app.flash_running = true;
+        app.flash_post_actions = false;
+        app.flash_progress = Some(0.5);
+        app.flash_title = "备份 · PreFlash".into();
+        app.flash_logs = vec![
+            "[Data] 备份未加密，请妥善保存。跳过媒体和缓存目录".into(),
+            "[Data] 已归档 5000 项".into(),
+        ];
+    })?;
+    render_variants(&out_dir, "33-data-bottom", &fonts, &backend, |app| {
+        app.page = Page::Backup;
+        app.scroll_y = 450.0;
+        app.backup_selected = vec!["data".into()];
+    })?;
     Ok(())
 }
