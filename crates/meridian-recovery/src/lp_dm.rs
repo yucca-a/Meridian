@@ -207,12 +207,15 @@ pub fn unmap_all_super_partitions() -> (usize, usize) {
         "/mnt/system",
         "/system_dlkm",
         "/vendor_dlkm",
+        "/odm_dlkm",
         "/system_ext",
         "/system_root",
         "/mi_ext",
         "/product",
         "/vendor",
         "/odm",
+        "/optics",
+        "/prism",
         "/system",
     ] {
         force_umount_point(mp);

@@ -1552,6 +1552,156 @@ fn auto_mount_data() {
     }
 }
 
+fn auto_mount_cache() {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    if mounts.lines().any(|l| l.split_whitespace().nth(1) == Some("/cache")) {
+        let _ = Command::new("mount").args(["-o", "remount,rw", "/cache"]).status();
+        return;
+    }
+    let _ = std::fs::create_dir_all("/cache");
+    for dev in ["/dev/block/by-name/cache", "/dev/block/bootdevice/by-name/cache"] {
+        if !Path::new(dev).exists() {
+            continue;
+        }
+        for fs in ["ext4", "f2fs"] {
+            if Command::new("mount")
+                .args(["-t", fs, "-o", "rw", dev, "/cache"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                log_line(&format!("auto-mounted /cache ({fs}, {dev})"));
+                return;
+            }
+        }
+    }
+}
+
+fn path_available_bytes(path: &Path) -> u64 {
+    let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return 0;
+    };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+    if rc != 0 {
+        return 0;
+    }
+    (st.f_bavail as u64).saturating_mul(st.f_frsize as u64)
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".meridian_probe_{}", std::process::id()));
+    match OpenOptions::new().create(true).write(true).truncate(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+struct CacheStashGuard {
+    bind_mounted: bool,
+}
+
+impl Drop for CacheStashGuard {
+    fn drop(&mut self) {
+        if !self.bind_mounted {
+            return;
+        }
+        let ok = Command::new("umount")
+            .arg("/cache")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            if let Ok(mp) = CString::new("/cache") {
+                unsafe {
+                    libc::umount2(mp.as_ptr(), libc::MNT_DETACH);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all("/data/ota_stash");
+    }
+}
+
+fn ensure_cache_stash_for_ota(
+    zip_path: &Path,
+    required_cache: u64,
+    emit: &mut dyn FnMut(String),
+) -> Result<(std::path::PathBuf, CacheStashGuard)> {
+    auto_mount_cache();
+    let needed = required_cache
+        .saturating_add(16 * 1024 * 1024)
+        .max(32 * 1024 * 1024);
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let cache_mounted = mounts
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some("/cache"));
+    if cache_mounted
+        && is_dir_writable(Path::new("/cache/recovery"))
+        && path_available_bytes(Path::new("/cache")) >= needed
+    {
+        return Ok((
+            zip_path.to_path_buf(),
+            CacheStashGuard { bind_mounted: false },
+        ));
+    }
+
+    auto_mount_data();
+    let mounts2 = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let data_mounted = mounts2
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some("/data"));
+    if !data_mounted {
+        anyhow::bail!("/cache 不可用或空间不足（需要 {} MiB），且 /data 未挂载", needed / (1024 * 1024));
+    }
+    let stash_root = Path::new("/data/ota_stash");
+    let stash_rec = stash_root.join("recovery");
+    if !is_dir_writable(&stash_rec) {
+        anyhow::bail!("无法创建或写入 /data/ota_stash/recovery");
+    }
+    let avail_data = path_available_bytes(Path::new("/data"));
+    if avail_data < needed {
+        anyhow::bail!(
+            "/data 剩余空间不足以提供 OTA stash（可用 {} MiB，需要 {} MiB）",
+            avail_data / (1024 * 1024),
+            needed / (1024 * 1024)
+        );
+    }
+
+    // If the source ZIP itself lives inside /cache, copy it into /data/ota_stash before
+    // bind-mounting /data/ota_stash over /cache so the package remains reachable.
+    let mut effective_zip = zip_path.to_path_buf();
+    if zip_path.starts_with("/cache") {
+        let fname = zip_path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("无法解析 OTA 文件名"))?;
+        let relocated = stash_root.join(fname);
+        std::fs::copy(zip_path, &relocated)?;
+        effective_zip = Path::new("/cache").join(fname);
+    }
+
+    let _ = std::fs::create_dir_all("/cache");
+    let st = Command::new("mount")
+        .args(["--bind", "/data/ota_stash", "/cache"])
+        .status()?;
+    if !st.success() {
+        anyhow::bail!("绑定挂载 /data/ota_stash -> /cache 失败 ({st})");
+    }
+    emit(format!(
+        "[OTA] /cache 不可用或空间不足，已自动回退绑定 /data/ota_stash -> /cache（可用 {} MiB）",
+        avail_data / (1024 * 1024)
+    ));
+    Ok((
+        effective_zip,
+        CacheStashGuard { bind_mounted: true },
+    ))
+}
+
 fn detect_default_skin() -> SkinStyle {
     let brand = Command::new("getprop")
         .arg("ro.product.brand")
@@ -1769,6 +1919,7 @@ fn flash_package_stream_impl(
         if ota::try_flash(path, &mut emit)? {
             return Ok(logs);
         }
+        let reqs = ota::inspect_zip_requirements(path);
         let ub = Path::new("/tmp/meridian_update_binary");
         emit("[Meridian] 正在从 ZIP 提取 update-binary...".into());
         let unzip = ota::tool("unzip");
@@ -1780,17 +1931,36 @@ fn flash_package_stream_impl(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(ub, std::fs::Permissions::from_mode(0o755))?;
         let is_elf = meridian_core::is_elf_binary(&bytes);
+
+        let mut effective_zip = path.to_path_buf();
+        let mut _cache_guard: Option<CacheStashGuard> = None;
+        if is_elf {
+            fbe::teardown_for_reboot();
+            let (unmapped, remaining) = lp_dm::unmap_all_super_partitions();
+            if unmapped > 0 || remaining > 0 || reqs.has_dynamic_partitions_op_list {
+                emit(format!(
+                    "[OTA] 已释放 {unmapped} 个 super 动态分区映射（剩余占用 {remaining}）"
+                ));
+            }
+            if reqs.required_cache_bytes > 0 || reqs.has_dynamic_partitions_op_list {
+                let (zip_for_ub, guard) =
+                    ensure_cache_stash_for_ota(path, reqs.required_cache_bytes, &mut emit)?;
+                effective_zip = zip_for_ub;
+                _cache_guard = Some(guard);
+            }
+        }
+
         let mut child = if is_elf {
             emit("[Meridian] 检测到原生 ELF update-binary，直接执行...".into());
             Command::new(ub)
-                .args(["3", "1", &path.to_string_lossy()])
+                .args(["3", "1", &effective_zip.to_string_lossy()])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?
         } else {
             emit("[Meridian] 检测到 Shell 脚本 update-binary，通过 /system/bin/sh 执行...".into());
             Command::new("/system/bin/sh")
-                .args(["/tmp/meridian_update_binary", "3", "1", &path.to_string_lossy()])
+                .args(["/tmp/meridian_update_binary", "3", "1", &effective_zip.to_string_lossy()])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?
@@ -1804,29 +1974,31 @@ fn flash_package_stream_impl(
             String::from_utf8_lossy(&buf).into_owned()
         }));
         if let Some(stdout) = child.stdout.take() {
+            let mut progress = ota::Progress::default();
+            let mut last_pct: Option<u32> = None;
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                if let Some(msg) = line.strip_prefix("ui_print ") {
+                if let Some(pct) = progress.parse(&line) {
+                    if last_pct != Some(pct) {
+                        last_pct = Some(pct);
+                        emit(format!("[进度] {pct}%"));
+                    }
+                } else if let Some(rest) = line.strip_prefix("ui_print") {
+                    let msg = rest.strip_prefix(' ').unwrap_or(rest);
                     if !msg.trim().is_empty() {
                         emit(msg.to_string());
                     }
-                } else if let Some(prog) = line.strip_prefix("set_progress ") {
-                    if let Ok(v) = prog.trim().parse::<f32>() {
-                        emit(format!("[进度] {:.0}%", v.clamp(0.0, 1.0) * 100.0));
-                    }
-                } else if let Some(rest) = line.strip_prefix("progress ") {
-                    if let Some(tok) = rest.split_whitespace().next() {
-                        if let Ok(v) = tok.parse::<f32>() {
-                            emit(format!("[进度] {:.0}%", v.clamp(0.0, 1.0) * 100.0));
-                        }
-                    }
-                } else if !line.trim().is_empty() {
+                } else if !line.trim().is_empty()
+                    && !line.starts_with("log ")
+                    && !line.starts_with("clear_display")
+                {
                     emit(line);
                 }
             }
         }
         let status = child.wait()?;
         let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+        drop(_cache_guard);
         if !status.success() {
             if !err.trim().is_empty() {
                 emit(format!("STDERR: {}", err.trim()));
@@ -2837,6 +3009,7 @@ fn run() -> Result<()> {
     let boot_fastboot = read_and_clear_bcb_boot_fastboot();
     sync_qualcomm_rtc_clock();
     if !boot_fastboot {
+        auto_mount_cache();
         auto_mount_data();
     } else {
         log_line("boot-fastboot detected: deferring /data mount & entering fastbootd directly");
@@ -2940,6 +3113,21 @@ fn run() -> Result<()> {
     let mut term_kill_at: Option<Instant> = None;
     let mut fbd_last_poll = Instant::now();
     let mut fbd_last_state: Option<bool> = None;
+    let boot_probe_started = Instant::now();
+    let mut pending_unattended_ota: Option<Result<ota::UnattendedOtaJob>> = if !boot_fastboot {
+        let claimed = ota::claim_unattended_trigger_in(&[
+            Path::new("/cache/recovery"),
+            Path::new("/data/cache/recovery"),
+        ]);
+        if claimed.is_some() {
+            log_line("claimed unattended OTA trigger at boot");
+        }
+        claimed
+    } else {
+        None
+    };
+    let mut active_unattended_ota: Option<ota::UnattendedOtaJob> = None;
+    let mut unattended_decrypt_notified = false;
     loop {
         let now = Instant::now();
         let dt_secs = (now - last_tick).as_secs_f32();
@@ -3035,11 +3223,131 @@ fn run() -> Result<()> {
             if fbe::orchestrator::take_just_unlocked() {
                 load_persisted_settings(&mut app, &mut backend);
                 app.invalidate_caches();
+                if pending_unattended_ota.is_none() && active_unattended_ota.is_none() && !boot_fastboot {
+                    if let Some(claimed) = ota::claim_unattended_trigger_in(&[
+                        Path::new("/cache/recovery"),
+                        Path::new("/data/cache/recovery"),
+                    ]) {
+                        log_line("claimed unattended OTA trigger after FBE unlock");
+                        pending_unattended_ota = Some(claimed);
+                    }
+                }
             }
             if app.page != Page::Splash {
                 app.sync_fbe_from_backend(&backend);
             }
             dirty = true;
+        }
+        // Unattended OTA boot hook: waits for Splash & FBE unlock (if encrypted), then
+        // verifies SHA-256 + built-in ota.x509.pem signature and runs flashing on FlashConsole.
+        if app.page != Page::Splash && flash_rx.is_none() && pending_unattended_ota.is_some() {
+            let fbe_st = backend.fbe_state();
+            let waiting_probe = matches!(fbe_st, meridian_core::fbe::FbeState::Probing)
+                && boot_probe_started.elapsed() < Duration::from_secs(8);
+            if matches!(fbe_st, meridian_core::fbe::FbeState::LockedNeedsCredential(_)) {
+                if !unattended_decrypt_notified {
+                    unattended_decrypt_notified = true;
+                    app.sync_fbe_from_backend(&backend);
+                    app.toast = Some("检测到自动 OTA 更新任务，请先解锁 Data".into());
+                    dirty = true;
+                }
+            } else if !waiting_probe {
+                if let Some(trigger_res) = pending_unattended_ota.take() {
+                    auto_mount_data();
+                    match trigger_res {
+                        Err(e) => {
+                            app.enter_flash_console(
+                                "自动系统更新 (OTA)".into(),
+                                vec![format!("[错误] 自动 OTA 触发文件无效: {e:#}")],
+                                false,
+                            );
+                            app.flash_running = false;
+                            app.flash_finished_ok = Some(false);
+                            app.flash_progress = Some(0.0);
+                            app.toast = Some(format!("自动 OTA 失败: {e}"));
+                            dirty = true;
+                        }
+                        Ok(job) => {
+                            let initial_msg = format!(
+                                "[OTA] 自动更新目标: {}",
+                                job.zip_path.display()
+                            );
+                            app.enter_flash_console(
+                                "自动系统更新 (OTA)".into(),
+                                vec![initial_msg],
+                                false,
+                            );
+                            active_unattended_ota = Some(job.clone());
+                            let (tx, rx) = mpsc::channel();
+                            flash_rx = Some(rx);
+                            flash_cancel = Arc::new(AtomicBool::new(false));
+                            std::thread::spawn(move || {
+                                let res: Result<String> = (|| {
+                                    let resolved_zip = if job.zip_path.is_file() {
+                                        job.zip_path.clone()
+                                    } else if let Ok(rel) = job.zip_path.strip_prefix("/sdcard") {
+                                        let alt = Path::new("/data/media/0").join(rel);
+                                        if alt.is_file() { alt } else { job.zip_path.clone() }
+                                    } else {
+                                        job.zip_path.clone()
+                                    };
+                                    if !resolved_zip.is_file() {
+                                        anyhow::bail!("找不到 OTA 更新包: {}", resolved_zip.display());
+                                    }
+                                    let _ = tx.send(FlashWorkerEvent::Line(
+                                        "[OTA] 正在校验 SHA-256 与内置 ota.x509.pem 签名...".into(),
+                                    ));
+                                    let _ = tx.send(FlashWorkerEvent::Progress(0.0));
+                                    let mut last_vpct = 0u32;
+                                    ota::verify_ota_package(
+                                        &resolved_zip,
+                                        job.sha256.as_deref(),
+                                        ota::BUILTIN_OTA_CERT_PEM,
+                                        &mut |pct| {
+                                            if pct >= last_vpct + 5 || pct == 100 {
+                                                last_vpct = pct;
+                                                let _ = tx.send(FlashWorkerEvent::Progress(
+                                                    (pct as f32 / 100.0).clamp(0.0, 1.0),
+                                                ));
+                                            }
+                                        },
+                                    )?;
+                                    let _ = tx.send(FlashWorkerEvent::Line(
+                                        "[OTA] 签名与 SHA-256 校验通过，开始刷入...".into(),
+                                    ));
+                                    let _ = tx.send(FlashWorkerEvent::Progress(0.0));
+                                    flash_package_stream_impl(&resolved_zip, &mut |line| {
+                                        let _ = tx.send(FlashWorkerEvent::Line(line.to_string()));
+                                    })?;
+                                    if job.wipe_cache {
+                                        let _ = tx.send(FlashWorkerEvent::Line(
+                                            "[OTA] 正在清理 Cache / Dalvik...".into(),
+                                        ));
+                                        let _ = wipe_target_impl("Dalvik / Cache");
+                                    }
+                                    let _ = std::fs::remove_file(&resolved_zip);
+                                    let _ = std::fs::remove_file(format!("{}.sha256", resolved_zip.display()));
+                                    let _ = std::fs::remove_file(&job.claimed_trigger);
+                                    clear_bcb_misc();
+                                    let _ = Command::new("sync").status();
+                                    Ok("自动 OTA 更新完成，正在重启进入系统...".into())
+                                })();
+                                match res {
+                                    Ok(msg) => {
+                                        let _ = tx.send(FlashWorkerEvent::Done(Ok(msg)));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(FlashWorkerEvent::Done(Err(format!(
+                                            "自动 OTA 失败: {e:#}"
+                                        ))));
+                                    }
+                                }
+                            });
+                            dirty = true;
+                        }
+                    }
+                }
+            }
         }
         // Adaptive Auto-Brightness (iOS-style logarithmic + hysteresis + smooth asymmetric easing)
         if app.brightness_user_adjusted {
@@ -3362,11 +3670,19 @@ fn run() -> Result<()> {
                             }
                         }
                         finished = true;
+                        let was_unattended = active_unattended_ota.take().is_some();
                         match res {
                             Ok(msg) => {
                                 app.flash_finished_ok = Some(true);
                                 app.flash_progress = Some(1.0);
                                 app.toast = Some(msg);
+                                if was_unattended {
+                                    app.flash_logs.push("[OTA] 更新成功，即将自动重启进入系统...".into());
+                                    app.render(&mut pixmap, &fonts, &backend);
+                                    display.present(&pixmap);
+                                    std::thread::sleep(Duration::from_millis(600));
+                                    let _ = backend.reboot(RebootTarget::System);
+                                }
                             }
                             Err(e) => {
                                 app.flash_finished_ok = Some(false);

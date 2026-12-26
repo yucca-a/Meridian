@@ -2280,7 +2280,7 @@ impl App {
         self.pending_job = Some(job);
     }
 
-    fn enter_flash_console(&mut self, title: String, initial_logs: Vec<String>, is_sideload: bool) {
+    pub fn enter_flash_console(&mut self, title: String, initial_logs: Vec<String>, is_sideload: bool) {
         if self.page != Page::FlashConsole {
             self.start_page_transition(1);
             self.page_stack.push(self.page.clone());
