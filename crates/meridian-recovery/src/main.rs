@@ -2620,32 +2620,30 @@ fn wipe_target_impl(target: &str) -> Result<String> {
             .ok_or_else(|| anyhow::anyhow!("未找到 userdata 分区设备节点"))?;
 
             let formatted = if Path::new("/system/bin/make_f2fs").exists() {
-                // TWRP / OrangeFox standard Android F2FS formatting (-g android sets quota/project_quota/extra_attr/etc.)
-                let st = Command::new("/system/bin/make_f2fs")
-                    .args(["-g", "android", "-f", dev])
-                    .status();
-                if st.map(|s| s.success()).unwrap_or(false) {
-                    true
-                } else {
-                    let st2 = Command::new("/system/bin/make_f2fs")
-                        .args(["-f", "-O", "extra_attr,inode_checksum,sb_checksum,compression", dev])
-                        .status();
-                    if st2.map(|s| s.success()).unwrap_or(false) {
-                        true
-                    } else {
-                        Command::new("/system/bin/make_f2fs")
-                            .args(["-f", dev])
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false)
+                // Match AOSP fs_mgr_format.cpp: `-g android` alone does NOT enable
+                // extra_attr/project_quota/quota in f2fs-tools, which causes vold's
+                // FS_IOC_FSSETXATTR on /data/media/0/Android/data/* to fail with EOPNOTSUPP.
+                let mut ok = false;
+                for args in f2fs_format_arg_variants(dev) {
+                    let st = Command::new("/system/bin/make_f2fs").args(&args).status();
+                    if st.map(|s| s.success()).unwrap_or(false) {
+                        log_line(&format!("Format Data: make_f2fs {}", args.join(" ")));
+                        ok = true;
+                        break;
                     }
                 }
+                ok
             } else if Path::new("/system/bin/mke2fs").exists() {
-                Command::new("/system/bin/mke2fs")
-                    .args(["-t", "ext4", "-F", dev])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
+                let mut ok = false;
+                for args in ext4_format_arg_variants(dev) {
+                    let st = Command::new("/system/bin/mke2fs").args(&args).status();
+                    if st.map(|s| s.success()).unwrap_or(false) {
+                        log_line(&format!("Format Data: mke2fs {}", args.join(" ")));
+                        ok = true;
+                        break;
+                    }
+                }
+                ok
             } else {
                 false
             };
@@ -4031,9 +4029,62 @@ fn main() {
     }
 }
 
+fn f2fs_format_arg_variants(dev: &str) -> Vec<Vec<&str>> {
+    vec![
+        vec![
+            "-g",
+            "android",
+            "-f",
+            "-O",
+            "extra_attr,project_quota,quota,inode_checksum,sb_checksum,compression",
+            dev,
+        ],
+        vec![
+            "-g",
+            "android",
+            "-f",
+            "-O",
+            "extra_attr,project_quota,quota,inode_checksum,sb_checksum",
+            dev,
+        ],
+        vec![
+            "-f",
+            "-O",
+            "extra_attr,project_quota,quota,inode_checksum,sb_checksum,compression",
+            dev,
+        ],
+        vec!["-f", "-O", "extra_attr,project_quota,quota", dev],
+        vec!["-f", dev],
+    ]
+}
+
+fn ext4_format_arg_variants(dev: &str) -> Vec<Vec<&str>> {
+    vec![
+        vec!["-t", "ext4", "-O", "project,quota", "-F", dev],
+        vec!["-t", "ext4", "-F", dev],
+    ]
+}
+
 #[cfg(test)]
 mod backup_tests {
     use super::*;
+
+    #[test]
+    fn format_data_f2fs_enables_project_quota_and_extra_attr() {
+        let variants = f2fs_format_arg_variants("/dev/block/by-name/userdata");
+        assert!(variants.len() >= 4);
+        // Primary and first three fallbacks must explicitly enable extra_attr + project_quota + quota.
+        for args in &variants[..4] {
+            let o_idx = args.iter().position(|&a| a == "-O").expect("missing -O flag");
+            let features = args[o_idx + 1];
+            assert!(features.contains("extra_attr"), "missing extra_attr in {features}");
+            assert!(features.contains("project_quota"), "missing project_quota in {features}");
+            assert!(features.contains(",quota"), "missing quota in {features}");
+            assert_eq!(args.last().copied(), Some("/dev/block/by-name/userdata"));
+        }
+        let ext4_variants = ext4_format_arg_variants("/dev/block/by-name/userdata");
+        assert!(ext4_variants[0].contains(&"project,quota"));
+    }
 
     #[test]
     fn data_requires_explicit_selection_and_checksum() -> Result<()> {
